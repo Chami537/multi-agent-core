@@ -18,6 +18,7 @@ export interface RunnerSession {
   readonly child: ChildProcessWithoutNullStreams;
   readonly identity: Identity;
   readonly events: RunnerEvent[];
+  readonly eventTimes: number[];
   readonly rawLines: string[];
   getStderr(): string;
   isGroupAlive(): boolean;
@@ -99,6 +100,7 @@ export function createProcessSession(
   let nextId = 0;
   const replies = new Map<number, RpcReply>();
   const events: RunnerEvent[] = [];
+  const eventTimes: number[] = [];
   const rawLines: string[] = [];
   let stderr = '';
   let exited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
@@ -120,6 +122,7 @@ export function createProcessSession(
       replies.set(frame.id, frame as RpcReply);
     } else if (frame.method === 'event' && frame.params) {
       events.push(frame.params);
+      eventTimes.push(Date.now());
     }
   });
 
@@ -127,6 +130,7 @@ export function createProcessSession(
     child,
     identity: procIdentity,
     events,
+    eventTimes,
     rawLines,
     getStderr: () => stderr,
     isGroupAlive: () => groupAlive(pgid),
@@ -205,7 +209,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
       steps: [
         { op: 'step' },
         { op: 'usage', input_tokens: 12, output_tokens: 4 },
-        { op: 'sleep', ms: 20 },
+        { op: 'sleep', ms: 300 },
         { op: 'step' },
         { op: 'usage', input_tokens: 25, output_tokens: 9 },
         { op: 'complete', final_message: 'done' },
