@@ -5,11 +5,11 @@ import { dirname } from 'node:path';
 export interface Identity { pid: number; start: string; boot: string }
 export interface GroupIdentity { leader: Identity; members: Identity[] }
 export function bootId(): string { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); }
-export function processInfo(pid: number): { state: string; group: number; session: number; start: string } | null {
+export function processInfo(pid: number): { state: string; parent: number; group: number; session: number; start: string } | null {
   try {
     const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
-    return { state: fields[0]!, group: Number(fields[2]), session: Number(fields[3]), start: fields[19]! };
+    return { state: fields[0]!, parent: Number(fields[1]), group: Number(fields[2]), session: Number(fields[3]), start: fields[19]! };
   } catch { return null; }
 }
 export function identity(pid: number): Identity {

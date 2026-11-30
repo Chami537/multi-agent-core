@@ -14,6 +14,8 @@ const flag = name => { const i = argv.indexOf(name); return i < 0 ? null : argv[
 const out = line => process.stdout.write(`${line}\n`);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const forever = () => new Promise(() => { setInterval(() => {}, 60_000); });
+// stdout may be an asynchronous pipe: exiting before the queue drains would truncate long lines.
+const exit = code => process.stdout.write('', () => process.exit(code));
 
 if (argv.includes('--version')) {
   if (own.version !== 'none') out(own.version ?? '2.1.310 (Claude Code)');
@@ -51,7 +53,7 @@ process.on('SIGTERM', async () => {
   if (ignoreTerm) return;
   const tail = script.on_sigterm;
   if (tail) await replay(tail.from, tail.to);
-  process.exit(tail?.exit ?? 143);
+  exit(tail?.exit ?? 143);
 });
 
 for (const step of script.steps) {
@@ -62,10 +64,13 @@ for (const step of script.steps) {
     case 'sleep': await sleep(step.ms); break;
     case 'hang': await forever(); break;
     case 'ignore_sigterm': ignoreTerm = true; break;
-    case 'spawn_orphan':
-      spawn(process.execPath, ['-e', `process.on('SIGTERM',()=>{}); setTimeout(()=>{}, ${step.ms ?? 60_000})`],
-        { stdio: 'ignore', detached: Boolean(step.detached) }).unref();
+    case 'spawn_orphan': {
+      const orphan = spawn(process.execPath, ['-e', `process.on('SIGTERM',()=>{}); setTimeout(()=>{}, ${step.ms ?? 60_000})`],
+        { stdio: 'ignore', detached: Boolean(step.detached) });
+      orphan.unref();
+      if (own['launch-log']) appendFileSync(own['launch-log'], `${JSON.stringify({ orphan: orphan.pid, detached: Boolean(step.detached) })}\n`);
       break;
+    }
     case 'large_text':
       out(JSON.stringify({ type: 'assistant', message: { model: 'claude-haiku-5-5', id: 'msg_large_text', type: 'message', role: 'assistant',
         content: [{ type: 'text', text: (step.char ?? 'x').repeat(step.chars) }], stop_reason: null,
@@ -78,9 +83,9 @@ for (const step of script.steps) {
       out(JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_large', content: 'z'.repeat(step.chars), is_error: false }] },
         parent_tool_use_id: null, session_id: sid }));
       break;
-    case 'kill': process.kill(process.pid, step.signal); await forever(); break;
-    case 'exit': process.exit(step.code ?? 0); break;
+    case 'kill': process.stdout.write('', () => process.kill(process.pid, step.signal)); await forever(); break;
+    case 'exit': exit(step.code ?? 0); await forever(); break;
     default: process.stderr.write(`claude-native-stub: unknown op ${step.op}\n`); process.exit(2);
   }
 }
-process.exit(0);
+exit(0);

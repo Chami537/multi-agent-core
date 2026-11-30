@@ -1,8 +1,14 @@
-import { readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { createInterface } from 'node:readline';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { Finished, RunnerEvent, StartParams, Usage } from '../../dist/core/types.js';
+import { processInfo } from '../../dist/host/process.js';
 import { capabilities, checkStart, clip, nativeArgs, nativeEnv, RpcError, Translator, type BridgeOptions, type NativeExit } from '../../dist/runners/claude-map.js';
+import { createProcessSession, type RunnerSession } from '../conformance/adapter.js';
+import { until } from '../helpers/runtime.js';
 
 const fixtures = resolve('tests/conformance/fixtures/claude');
 const SID = '11111111-2222-4333-8444-555555555555';
@@ -272,4 +278,240 @@ describe('Claude bridge declaration and command construction', () => {
     expect(env).toEqual({ PATH: '/bin', HOME: '/h', ANTHROPIC_AUTH_TOKEN: 't', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/hooks', EXTRA_SECRET: 's',
       CLAUDE_CONFIG_DIR: '/acct', DISABLE_AUTOUPDATER: '1', TMPDIR: '/run/scratch', MAC_RUN_ID: 'run-claude', MAC_ARTIFACTS_DIR: '/run/artifacts', MAC_CONFORMANCE_SCENARIO: '"ok_simple"' });
   });
+});
+
+// Bridge process tests: the real dist/runners/claude.js, with the native tool replaced by the stub
+// (MAC_CONFORMANCE_NATIVE_CMD). --claude-bin points nowhere, so nothing here can reach the real CLI.
+const BRIDGE = resolve('dist/runners/claude.js');
+const STUB = [process.execPath, resolve('tests/conformance/claude-native-stub.mjs')];
+const sessions: RunnerSession[] = [];
+const dirs: string[] = [];
+afterEach(async () => {
+  for (const s of sessions.splice(0)) { s.killGroup('SIGKILL'); await s.waitForExit().catch(() => {}); }
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+function scratch(): string { const d = mkdtempSync(join(tmpdir(), 'mac-claude-')); dirs.push(d); return d; }
+function bridge(opts: { stub?: string[]; env?: Record<string, string>; conformance?: boolean } = {}): RunnerSession {
+  const env: Record<string, string> = { MAC_SESSION_KIND: 'run', ...(opts.conformance === false ? { MAC_CONFORMANCE: '0' } : { MAC_CONFORMANCE: '1', MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify([...STUB, ...(opts.stub ?? [])]) }), ...opts.env };
+  const s = createProcessSession(process.execPath, [BRIDGE, '--mac-runner', '--claude-bin', '/nonexistent/claude'], env);
+  sessions.push(s); return s;
+}
+const init = { protocol_versions: ['0.2'], host: { name: 'claude-tests', version: '0', instance_id: 't' }, session_kind: 'run', conformance: true };
+function runStart(scenario: unknown, overrides: Partial<StartParams> = {}): StartParams {
+  const d = scratch();
+  return start({ workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] }, conformance: scenario === undefined ? null : { scenario }, ...overrides });
+}
+async function finished(s: RunnerSession, ms = 5_000): Promise<Finished> {
+  return (await s.waitForEvent(e => e.type === 'run.finished', ms)).data as unknown as Finished;
+}
+function frames(s: RunnerSession): void {
+  const seqs = s.events.map(e => e.seq);
+  expect(seqs).toEqual(seqs.map((_, i) => i + 1));
+  expect(s.events[0]?.type).toBe('session.started');
+  expect(s.events.filter(e => e.type === 'run.finished')).toHaveLength(1);
+  expect(s.events.at(-1)?.type).toBe('run.finished');
+  for (const line of s.rawLines) expect(Buffer.byteLength(line)).toBeLessThan(1_048_576);
+}
+// §16.2 golden rule: identical type sequence, every field equal, "<any>" matches anything, text trimmed.
+function normalize(actual: unknown, expected: unknown): unknown {
+  if (expected === '<any>') return '<any>';
+  if (typeof actual === 'string') return actual.trim();
+  if (Array.isArray(actual) && Array.isArray(expected)) return actual.map((v, i) => normalize(v, expected[i]));
+  if (actual && typeof actual === 'object' && expected && typeof expected === 'object') return Object.fromEntries(Object.entries(actual).map(([k, v]) => [k, normalize(v, (expected as Record<string, unknown>)[k])]));
+  return actual;
+}
+const trimmed = (v: unknown): unknown => (typeof v === 'string' ? v.trim() : Array.isArray(v) ? v.map(trimmed) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trimmed(x)])) : v);
+const goldens: [string, Partial<StartParams>][] = [
+  ['ok_simple', {}], ['ok_tools', {}], ['auth_failed', {}], ['model_unavailable', {}], ['background_task', {}],
+  ['resume_turn2', { segment: 2, interaction: 'interactive', resume: { token: 'a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d', input: { input_id: 'm-2', text: 'Now reply with exactly the word: pong2' }, usage_baseline: null } }],
+  ['cancel_midtool', {}],
+];
+
+describe('Claude bridge process over the native stub', () => {
+  it.each(goldens)('RC-13 golden replay (native_recording): %s', async (name, overrides) => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    expect((await s.rpc('run.start', runStart(name, overrides))).result?.accepted).toBe(true);
+    if (name === 'cancel_midtool') { await s.waitForEvent(e => e.type === 'tool.call'); await s.rpc('run.cancel', { reason: 'supervisor', grace_s: 2 }); }
+    await finished(s);
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+    frames(s);
+    const expected = readFileSync(join(fixtures, name, 'expected.ndjson'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as RunnerEvent);
+    expect(s.events.map(e => e.type)).toEqual(expected.map(e => e.type));
+    expect(s.events.map((e, i) => normalize(e, expected[i]))).toEqual(trimmed(expected));
+  });
+
+  it('native argv, prompt on stdin, cwd and env allowlist as seen by the native process', async () => {
+    const log = join(scratch(), 'launch.log'), home = scratch();
+    const s = bridge({ stub: ['--stub-launch-log', log], env: { CLAUDE_EFFORT: 'max', ANTHROPIC_MODEL: 'other', MAC_ACCOUNT_HOME: home } });
+    await s.rpc('initialize', init);
+    const params = runStart('ok_simple', { prompt: { text: 'the task prompt', format: 'markdown' }, reasoning_effort: { effort: 'xhigh', native: 'xhigh' } });
+    const accepted = (await s.rpc('run.start', params)).result!;
+    const fin = await finished(s);
+    const [entry, ...more] = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { argv: string[]; prompt: string; cwd: string; env: string[] });
+    expect(more).toHaveLength(0);
+    expect(entry!.argv).toEqual(['-p', '--output-format', 'stream-json', '--verbose', '--model', 'claude-haiku-5-5', '--effort', 'xhigh', '--session-id', accepted.native_session_id,
+      '--permission-mode', 'bypassPermissions', '--permission-prompts', 'none', '--add-dir', params.workspace.artifacts_dir, params.workspace.scratch_dir]);
+    expect(entry!.prompt).toBe('the task prompt');
+    expect(entry!.cwd).toBe(params.workspace.cwd);
+    expect(entry!.env).toEqual(expect.arrayContaining(['CLAUDE_CONFIG_DIR', 'MAC_RUN_ID', 'MAC_ARTIFACTS_DIR', 'TMPDIR', 'DISABLE_AUTOUPDATER', 'MAC_CONFORMANCE_SCENARIO', 'PATH']));
+    for (const hidden of ['MAC_CONFORMANCE', 'MAC_CONFORMANCE_NATIVE_CMD', 'MAC_SESSION_KIND', 'MAC_ACCOUNT_HOME', 'CLAUDE_EFFORT', 'ANTHROPIC_MODEL']) expect(entry!.env).not.toContain(hidden);
+    expect(fin).toMatchObject({ outcome: 'completed', native_session_id: accepted.native_session_id, reasoning_effort: { requested: 'xhigh', requested_native: 'xhigh', effective: null } });
+  });
+
+  it('resume segment: --resume <token>, the input text as prompt, and awaiting_input with the same token', async () => {
+    const log = join(scratch(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log] });
+    await s.rpc('initialize', init);
+    const token = '0f0e0d0c-0b0a-4908-8706-050403020100';
+    await s.rpc('run.start', runStart(undefined, { segment: 3, interaction: 'interactive', resume: { token, input: { input_id: 'msg-7', text: 'second turn' }, usage_baseline: { input_tokens: 9 } } }));
+    const fin = await finished(s);
+    const entry = JSON.parse(readFileSync(log, 'utf8').trim()) as { argv: string[]; prompt: string };
+    expect(entry.argv.slice(entry.argv.indexOf('--resume'), entry.argv.indexOf('--resume') + 2)).toEqual(['--resume', token]);
+    expect(entry.argv).not.toContain('--session-id');
+    expect(entry.prompt).toBe('second turn');
+    expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: token, native_session_id: token, usage: { native_cumulative: null, basis: { native_scope: 'segment' } } });
+  });
+
+  it('RC-28: run.cancel kills a native that ignores SIGTERM inside the grace period and leaves the group empty', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_ignored'));
+    await s.waitForEvent(e => e.type === 'usage');
+    // Input arrives as a new resume segment, never on this process's stdin.
+    expect((await s.rpc('run.input', { input_id: 'x', text: 'y' })).error?.code).toBe(-32004);
+    expect((await s.rpc('run.complete', {})).error?.code).toBe(-32004);
+    const t0 = Date.now();
+    expect((await s.rpc('run.cancel', { reason: 'supervisor', grace_s: 2 })).result).toEqual({ accepted: true });
+    const fin = await finished(s);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(fin).toMatchObject({ outcome: 'cancelled', error: null, native_exit: { code: null, signal: 'SIGKILL' }, usage: { completeness: 'partial', input_tokens: 2 } });
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+  });
+
+  it('RC-27/RC-36: SIGTERM to the bridge is the same cancellation; it reports, then exits 0', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_midtool'));
+    await s.waitForEvent(e => e.type === 'tool.call');
+    s.kill('SIGTERM');
+    expect((await s.waitForExit()).code).toBe(0);
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+    expect(s.events.at(-2)).toMatchObject({ type: 'tool.result', data: { exit_code: 137 } });
+    expect(s.events.at(-1)!.data).toMatchObject({ outcome: 'cancelled', native_exit: { code: 143 } });
+  });
+
+  it('RC-30: stdin EOF mid-run cancels the native and exits within the grace period', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_ignored'));
+    await s.waitForEvent(e => e.type === 'usage');
+    s.closeStdin();
+    expect((await s.waitForExit(12_000)).code).toBe(0);
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+    expect(s.events.at(-1)!.data).toMatchObject({ outcome: 'cancelled' });
+  }, 20_000);
+
+  it('RC-29: grandchildren the native leaves behind, in-group or setsid-detached, are gone when the bridge exits', async () => {
+    const log = join(scratch(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log] });
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('orphan_attempt'));
+    expect((await finished(s)).outcome).toBe('completed');
+    s.closeStdin();
+    await s.waitForExit();
+    const orphans = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { orphan?: number; detached?: boolean }).filter(e => e.orphan);
+    expect(orphans.map(o => o.detached)).toEqual([false, true]);
+    await until(() => orphans.every(o => { const p = processInfo(o.orphan!); return !p || p.state === 'Z'; }), 2_000);
+    expect(s.isGroupAlive()).toBe(false);
+  });
+
+  it('RC-41: with MAC_RAW_FD=3 the native bytes go to fd 3 only; stdout carries protocol lines only', async () => {
+    const d = scratch();
+    const child = spawn(process.execPath, [BRIDGE, '--claude-bin', '/nonexistent/claude'], { detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      env: { PATH: process.env.PATH!, MAC_CONFORMANCE: '1', MAC_RAW_FD: '3', MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB) } });
+    const rawBytes: Buffer[] = [], out: string[] = [];
+    let stderr = '';
+    (child.stdio[3] as NodeJS.ReadableStream).on('data', (c: Buffer) => rawBytes.push(c));
+    child.stderr!.on('data', (c: Buffer) => { stderr += c.toString(); });
+    createInterface({ input: child.stdout! }).on('line', l => out.push(l));
+    const exit = new Promise<number | null>(r => child.once('exit', code => r(code)));
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: init })}\n`);
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'run.start', params: runStart('ok_tools', { workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } }) })}\n`);
+    await until(() => out.some(l => l.includes('"run.finished"')));
+    child.stdin!.end();
+    expect(await exit).toBe(0);
+    const sid = (JSON.parse(out.find(l => l.includes('"id":2'))!) as { result: { native_session_id: string } }).result.native_session_id;
+    const native = readFileSync(join(fixtures, 'ok_tools', 'native.stdout'), 'utf8').split('<session-id>').join(sid).split('<cwd>').join(d);
+    expect(Buffer.concat(rawBytes).toString('utf8')).toBe(native);
+    for (const line of out) expect((JSON.parse(line) as { jsonrpc: string }).jsonrpc).toBe('2.0');
+    expect(stderr).toBe('');
+  });
+
+  it('RC-10: probe auth is answered by `claude auth status`, never billable; other levels are refused', async () => {
+    const ok = bridge();
+    await ok.rpc('initialize', { ...init, session_kind: 'control' });
+    expect((await ok.rpc('probe', { level: 'auth' })).result).toMatchObject({ level: 'auth', status: 'ok', billable: false, observed: null,
+      components: [{ id: 'auth', status: 'ok', error: null }] });
+    expect((await ok.rpc('probe', { level: 'minimal' })).error).toMatchObject({ code: -32005, data: { violations: [{ rule: 'PROBE_LEVEL_UNSUPPORTED' }] } });
+    const out = bridge({ stub: ['--stub-auth', 'logged_out'] });
+    await out.rpc('initialize', { ...init, session_kind: 'control' });
+    expect((await out.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'failed', billable: false,
+      components: [{ id: 'auth', status: 'failed', error: { code: 'auth_failed', category: 'auth', scope: 'account', evidence: { classified_by: 'structured' } } }] });
+    expect(ok.events).toHaveLength(0);
+  });
+
+  it('without MAC_CONFORMANCE=1 the override is ignored: a missing native binary is a runner_internal failure before work', async () => {
+    const s = bridge({ conformance: false, env: { MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB) } });
+    expect((await s.rpc('initialize', init)).result?.runner).toMatchObject({ id: 'claude', native_version: null });
+    await s.rpc('run.start', runStart(undefined));
+    const fin = await finished(s);
+    expect(fin).toMatchObject({ outcome: 'failed', work_started: false, error: { code: 'runner_internal', category: 'runner', native: { excerpt: expect.stringContaining('ENOENT') } } });
+    frames(s);
+  });
+
+  it('crash before any output and oversized native lines', async () => {
+    const crash = bridge({ stub: ['--stub-crash', '42'] });
+    await crash.rpc('initialize', init);
+    await crash.rpc('run.start', runStart('ok_simple'));
+    expect(await finished(crash)).toMatchObject({ outcome: 'failed', error: { code: 'runner_crash' }, native_exit: { code: 42, signal: null }, work_started: false });
+    frames(crash);
+    const large = bridge();
+    await large.rpc('initialize', init);
+    await large.rpc('run.start', runStart('large_output'));
+    expect((await finished(large)).outcome).toBe('completed');
+    frames(large);
+    expect(large.events.find(e => e.type === 'message')!.data.truncated).toBe(true);
+  });
+});
+
+// Real CLI, real account, billable (a few thousand tokens on the cheapest model). Opt in with
+// MAC_CLAUDE_LIVE=1; MAC_CLAUDE_BIN and MAC_CLAUDE_LIVE_HOME (account config dir) are optional.
+const liveBin = process.env.MAC_CLAUDE_BIN ?? (spawnSync('sh', ['-c', 'command -v claude'], { encoding: 'utf8' }).stdout.trim() || 'claude');
+describe.skipIf(process.env.MAC_CLAUDE_LIVE !== '1')('Claude bridge live smoke (RC-44/45/46, manual)', () => {
+  it('drives the real claude CLI through one minimal run', async () => {
+    const env: Record<string, string> = { MAC_SESSION_KIND: 'run', MAC_CONFORMANCE: '0', ...(process.env.MAC_CLAUDE_LIVE_HOME ? { MAC_ACCOUNT_HOME: process.env.MAC_CLAUDE_LIVE_HOME } : {}) };
+    const s = createProcessSession(process.execPath, [BRIDGE, '--claude-bin', liveBin], env);
+    sessions.push(s);
+    const hello = await s.rpc('initialize', { ...init, conformance: false });
+    expect((hello.result!.runner as { native_version: string | null }).native_version).toMatch(/^\d+\.\d+\.\d+/);
+    expect((await s.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'ok', billable: false });
+    await s.rpc('run.start', runStart(undefined, { prompt: { text: 'Reply with exactly the word: pong', format: 'markdown' }, reasoning_effort: { effort: 'low', native: 'low' } }));
+    const fin = await finished(s, 120_000);
+    s.closeStdin();
+    expect((await s.waitForExit(15_000)).code).toBe(0);
+    frames(s);
+    expect(fin).toMatchObject({ outcome: 'completed', work_started: true, model: { effective: 'claude-haiku-5-5', effective_source: 'native_reported' },
+      reasoning_effort: { requested: 'low', requested_native: 'low', effective: null, effective_source: 'unknown' }, usage: { completeness: 'exact' } });
+    expect(fin.final_message).toMatch(/pong/i);
+    for (const k of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'] as const) expect(fin.usage[k]).toEqual(expect.any(Number));
+    expect(fin.usage.native_cost_usd).toEqual(expect.any(Number));
+    expect(existsSync(BRIDGE)).toBe(true);
+  }, 180_000);
 });

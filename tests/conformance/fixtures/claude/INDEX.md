@@ -60,5 +60,5 @@ argv 与拉起真实 `claude` 时完全相同。有 golden 的场景另含 `expe
 对象可以带 `fixture`，并覆盖 `steps`、`on_sigterm`、`vars`。没有场景时，`--resume` 回放 `resume_turn2`，否则回放 `ok_simple`。
 
 替身自身的前置选项（写在 `MAC_CONFORMANCE_NATIVE_CMD` 里，桥追加的 claude argv 之前）：
-`--stub-launch-log <file>` 每次 `-p` 启动追加一行 `{argv, prompt, cwd, env}`（`env` 只记变量名）；`--stub-crash <code>` 启动后立即以该码退出；
+`--stub-launch-log <file>` 每次 `-p` 启动追加一行 `{argv, prompt, cwd, env}`（`env` 只记变量名），`spawn_orphan` 另追加 `{orphan, detached}`；`--stub-crash <code>` 启动后立即以该码退出；
 `--stub-auth logged_out` 让 `auth status` 报未登录；`--stub-version <text|none>` 控制 `--version` 输出。
