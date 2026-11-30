@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -474,6 +474,28 @@ describe('Claude bridge process over the native stub', () => {
     const fin = await finished(s);
     expect(fin).toMatchObject({ outcome: 'failed', work_started: false, error: { code: 'runner_internal', category: 'runner', native: { excerpt: expect.stringContaining('ENOENT') } } });
     frames(s);
+  });
+
+  it('spawn failure stops the process-tree poll before the terminal event', async () => {
+    // The 'close' that follows a failed spawn comes only after stdio is flushed, so the poll is counted from inside
+    // the bridge at the moment run.finished is written.
+    const d = scratch(), log = join(d, 'intervals.json'), hook = join(d, 'intervals.cjs');
+    writeFileSync(hook, `const live = new Set(); let created = 0; const { setInterval: set, clearInterval: clear } = globalThis;
+globalThis.setInterval = (...args) => { const t = set(...args); live.add(t); created++; return t; };
+globalThis.clearInterval = t => { live.delete(t); clear(t); };
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => {
+  if (String(chunk).includes('"run.finished"')) require('node:fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify({ created, live: live.size }));
+  return write(chunk, ...rest);
+};\n`);
+    const s = createProcessSession(process.execPath, ['--require', hook, BRIDGE, '--mac-runner', '--claude-bin', '/nonexistent/claude'], { MAC_SESSION_KIND: 'run', MAC_CONFORMANCE: '0' });
+    sessions.push(s);
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart(undefined));
+    expect(await finished(s)).toMatchObject({ outcome: 'failed', error: { code: 'runner_internal', native: { excerpt: expect.stringContaining('ENOENT') } } });
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+    expect(JSON.parse(readFileSync(log, 'utf8'))).toEqual({ created: 1, live: 0 });
   });
 
   it('crash before any output and oversized native lines', async () => {

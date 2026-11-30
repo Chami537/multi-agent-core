@@ -86,8 +86,10 @@ function launch(s: StartParams, sessionId: string): void {
   const proc = spawn(command[0]!, [...command.slice(1), ...nativeArgs(s, sessionId, options)], { cwd: s.workspace.cwd, env: nativeEnvironment, stdio: ['pipe', 'pipe', 'pipe'] });
   child = proc;
   let closed = false;
+  const poll = setInterval(() => track(), 200);
   const done = () => { if (nativeExit) void nativeDone(nativeExit.code, nativeExit.signal); };
-  proc.on('error', error => { spawnError = String(error.message); if (!proc.pid) { nativeExit = { code: null, signal: null }; done(); } });
+  // A failed spawn emits no 'exit', and its 'close' trails the terminal event; stop the poll here.
+  proc.on('error', error => { spawnError = String(error.message); if (!proc.pid) { clearInterval(poll); nativeExit = { code: null, signal: null }; done(); } });
   proc.stdin.on('error', () => { /* native exited before reading its prompt; its exit is reported instead */ });
   proc.stdin.end(s.resume ? s.resume.input.text : s.prompt.text);
   proc.stdout.on('data', raw);
@@ -96,7 +98,6 @@ function launch(s: StartParams, sessionId: string): void {
     if (rawFd === null) process.stderr.write(redact(chunk.toString('utf8')));
   });
   createInterface({ input: proc.stdout, crlfDelay: Infinity }).on('line', line => { if (!finished) translator!.line(line); });
-  const poll = setInterval(() => track(), 200);
   // Wait for stdout to drain, but a grandchild holding the pipe must not delay the terminal event.
   proc.on('close', () => { closed = true; clearInterval(poll); done(); });
   proc.on('exit', (code, signal) => {
