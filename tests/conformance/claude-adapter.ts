@@ -85,20 +85,26 @@ export class ClaudeRunnerAdapter implements RunnerAdapter {
     return this.makeStart({ conformance: { scenario }, ...overrides });
   }
 
+  createNativeCrashStub(exitCode = 42): NativeStubHandle {
+    return this.launchCountingStub(['--stub-crash', String(exitCode)]);
+  }
+
+  // Like the fake's MAC_FAKE_NATIVE_STUB, the probe only counts launches: an accepted start replays its
+  // scenario normally, so the run still completes.
+  createZeroLaunchProbeStub(): NativeStubHandle {
+    return this.launchCountingStub([]);
+  }
+
   // Counts agent launches (`claude -p`) only: the bridge also asks the stub for `--version` at
   // initialize and `auth status` for probes, which are local, non-billable queries.
-  createNativeCrashStub(exitCode = 42): NativeStubHandle {
+  private launchCountingStub(stubOptions: string[]): NativeStubHandle {
     const dir = mkdtempSync(join(tmpdir(), 'mac-claude-stub-'));
     const log = join(dir, 'launches.log');
     return {
-      env: { MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify([...STUB, '--stub-launch-log', log, '--stub-crash', String(exitCode)]) },
+      env: { MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify([...STUB, '--stub-launch-log', log, ...stubOptions]) },
       scenario: 'ok_simple',
       getLaunchCount: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(l => l.includes('"argv"')).length : 0),
       cleanup: () => rmSync(dir, { recursive: true, force: true }),
     };
-  }
-
-  createZeroLaunchProbeStub(): NativeStubHandle {
-    return this.createNativeCrashStub(1);
   }
 }
