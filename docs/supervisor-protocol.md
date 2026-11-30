@@ -2171,6 +2171,8 @@ Phase 1 实现事件落盘与 JSON 补收页，SSE 在 Phase 4 实现；Phase 1 
 
 ### 19.2 难度等级 `task_class`
 
+**【设计决定 SD-24】**
+
 **词汇**：`mechanical` < `standard` < `complex` < `expert`，按此顺序加入词汇表（`vocabulary.task_classes`）。
 
 `task_class` 描述 run 所承担工作需要多强的推理。它由客户端判定并显式给出；服务端不判定难度，只校验取值，并按它查策略表。分级是否如实，由审查、台账与按档位的返工率复盘（[§14.2](#142-get-v0usage)）约束。
@@ -2211,6 +2213,287 @@ Phase 1 实现事件落盘与 JSON 补收页，SSE 在 Phase 4 实现；Phase 1 
 - **审查不低于被审**：review/audit run 的 `task_class` 低于被审 run 时，返回警告 `REVIEW_CLASS_BELOW_SUBJECT`。它不拒绝请求，记入台账，与 `REVIEW_TIER_BELOW_SUBJECT`（[§7.5](#75-校验规则)）并列。被审 run 未分级时不判定。
 
 **`MODEL_POLICY_UNCLASSIFIED`**：选型操作涉及的 run 没有 `task_class`。kind `policy`，`path` 指向缺失的位置（`runs[i].task_class`、`overrides.task_class`，或 `PATCH` 的 `task_class`）。这条规则同样适用于按 `0.2` 声明的请求：严格请求校验（[§2.4](#24-前向兼容must-ignore)）使 `0.2` 请求体不能携带 `task_class`，所以在实现 A1 的实例上，按 `0.2` 声明的新建 run 的选型操作，所建的 run 一律未分级，一律被拒。对已分级 run 的 `0.2` `PATCH` 与 `continue` 沿用该 run 已有的 `task_class`。
+
+### 19.3 策略表
+
+**【设计决定 SD-25】** 策略表是实例配置，不是协议常量。协议只规定它的结构、合法性与判定语义；表中的取值由部署决定，经 capabilities 只读暴露。模型属于哪一档由能力目录的 `tier` 决定（[§6.2](#62-runner--账号能力条目)），策略表只按档位与强度设界，不列模型 ID。
+
+**ModelPolicy**（`GET /v0/capabilities` 新增顶层字段 `model_policy`）
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `id` | slug | 是 | 策略表标识，来自实例配置 |
+| `version` | int | 是 | 实例每启用一张新表加 1，永不回退 |
+| `sha256` | string | 是 | 表内容的 SHA-256（小写十六进制）。输入是 `{"classes": <classes>}` 按 RFC 8785（JCS）规范化后的 UTF-8 字节 |
+| `activated_at` | time | 是 | 本版本的启用时间 |
+| `classes` | ClassRule[] | 是 | 每个 `task_class` 恰好一项 |
+
+**ClassRule**
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `task_class` | enum | 是 | |
+| `tier` | Bound | 是 | 模型档位的界 `{floor, ceiling}`，取值 `low`、`mid`、`high` |
+| `effort` | Bound | 是 | 思考强度的界 `{floor, ceiling}`，取值在 `effort_ladder` 内，不能取 `default` |
+| `uncontrolled_effort` | enum | 是 | `allow` 或 `deny`：所选模型没有强度控制（`efforts` 恰为 `["default"]`）时，本档是否接受 |
+| `on_effective_breach` | enum | 是 | `alert` 或 `pause`：运行中实际生效值越出准入范围时的处置（[§19.7](#197-实际生效值核对)） |
+| `runners` | object | 是 | 按 runner 细化：`{<runner_id>: RuleDelta}`。RuleDelta 只含与本项不同的字段，可选字段为 `tier`、`effort`、`uncontrolled_effort`、`on_effective_breach`；没有细化时为 `{}` |
+
+**生效规则**：一个 placement 的生效规则，等于该 run 的 `task_class` 对应的 ClassRule，再按该 placement 的 runner 在 `runners` 中的 RuleDelta 逐字段覆盖（与 `features_delta` 的覆盖方式相同，[§6.2](#62-runner--账号能力条目)）。细化只按 runner，不按账号、模型或角色。按 runner 细化是因为档位是同一 runner 内的相对概念（[§6.5](#65-词汇表)），各 runner 同一强度的代价也不同。
+
+**合法性**：实例加载策略表时校验，不合法的表不得启用。
+
+1. 每个 `task_class` 恰好一项，没有词汇表之外的 `task_class`。
+2. `tier`、`effort` 的取值都在词汇表内，`effort` 不取 `default`；`floor ≤ ceiling`。按 `runners` 覆盖之后的每条生效规则同样满足。
+3. `runners` 的键都是实例已登记的 runner ID（是否准入不论）。
+4. 表中只有本节列出的字段。出现未知字段即不合法。
+
+**启用与变更**
+
+- 实现 A1 的实例必须有一张启用中的策略表。没有合法的表时实例不得启动，也不得以「没有策略」为由放行任何选型操作。
+- 运行中重新加载：新表合法时，在一个事务中启用，`version` 加 1，capabilities 的 `ETag` 随之变化，发 `capabilities.changed`（`changed.fields` 含 `model_policy`）。新表不合法时保留原表，发 `alert`（kind `model_policy_rejected`）。
+- **不追溯**：判定只在选型操作的事务中进行（[§19.4](#194-准入判定与拒绝码)），结论绑定当时的策略版本。之后的策略变更不改变已准入 run 的状态，也不触发重新判定，只作用于之后的选型操作，包括对已有 run 的 `PATCH`、`continue` 与批量调档。要让排队中的 run 服从新表，客户端对它们执行 `PATCH` 或批量调档。
+- 策略表不是可降级能力，也不是可豁免规则：`degrade` 与 `waivers` 都不能放宽它。越界只能经 [§19.5](#195-越界放行override) 的 override 放行。
+
+**示例**（示意值，不是推荐配置）：
+
+```json
+{
+  "id": "default",
+  "version": 3,
+  "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+  "activated_at": "2026-11-30T09:00:00.000Z",
+  "classes": [
+    { "task_class": "mechanical", "tier": { "floor": "low", "ceiling": "mid" }, "effort": { "floor": "minimal", "ceiling": "medium" },
+      "uncontrolled_effort": "allow", "on_effective_breach": "pause", "runners": {} },
+    { "task_class": "standard", "tier": { "floor": "mid", "ceiling": "high" }, "effort": { "floor": "low", "ceiling": "high" },
+      "uncontrolled_effort": "allow", "on_effective_breach": "alert", "runners": {} },
+    { "task_class": "complex", "tier": { "floor": "high", "ceiling": "high" }, "effort": { "floor": "medium", "ceiling": "high" },
+      "uncontrolled_effort": "deny", "on_effective_breach": "pause",
+      "runners": { "codex": { "effort": { "floor": "medium", "ceiling": "xhigh" } } } },
+    { "task_class": "expert", "tier": { "floor": "high", "ceiling": "high" }, "effort": { "floor": "high", "ceiling": "max" },
+      "uncontrolled_effort": "deny", "on_effective_breach": "pause", "runners": {} }
+  ]
+}
+```
+
+### 19.4 准入判定与拒绝码
+
+**判定对象**：每个选型操作中，涉及的每个 run 的每个 placement（主目标与每个 fallback）。判定与 [§7.5](#75-校验规则) 的其他规则在同一个事务中进行，违规一并收集、一次返回；任一违规都使整个请求被拒，不创建或修改任何资源（批量调档按 [§10.7](#107-批量调档-post-v0runsbatch-adjust) 逐项判定，越界的项记为跳过）。
+
+**判定步骤**（对一个 placement）：
+
+1. 取 run 的 `task_class`。缺失时，该 run 记一条 `MODEL_POLICY_UNCLASSIFIED`（每个 run 一条，不按 placement 重复），不再判定以下各步。
+2. 取该 placement 的生效规则（[§19.3](#193-策略表)）。
+3. **档位**：档位别名取别名本身的档位；模型 ID 取能力目录中该模型的 `tier`。`account: null` 时，对每个能通过其他校验的候选账号分别取，任一候选账号上越界即判该 placement 越界。准入结论不依赖调度时才确定的账号，因此不按「剔除越界的候选账号」处理。模型无法解析（`MODEL_UNAVAILABLE`、`TIER_UNRESOLVABLE`）时跳过本步，由已有规则拒绝。
+4. **强度**：
+   - 阶梯上的取值：低于 `effort.floor` 或高于 `effort.ceiling` 即越界；
+   - `default`，且所选模型没有强度控制（`efforts` 恰为 `["default"]`）：按生效规则的 `uncontrolled_effort` 判定，`deny` 即越界；
+   - `default`，且所选模型有强度控制（`efforts` 中有阶梯上的取值）：这等于让 runner 按本地配置自选强度，判 `MODEL_POLICY_DEFAULT_INHERITED`，不可放行。
+5. 越界项与该 run 的 `policy_override` 逐界对照（[§19.5](#195-越界放行override)）。被放行的越界不报违规，记入判定段（[§19.6](#196-选型台账)）。
+
+**规则**（追加到 [§7.5](#75-校验规则) 的规则表；kind 都是 `policy`，与 `LEVEL_*`、`WAIVER_INVALID` 同属策略类拒绝）：
+
+| 规则 ID | kind | 可放行（`policy_override.bounds` 中的值） | 条件 |
+|---|---|---|---|
+| `MODEL_POLICY_UNCLASSIFIED` | policy | 否 | run 没有 `task_class`（[§19.2](#192-难度等级-task_class)） |
+| `MODEL_POLICY_TIER_BELOW_FLOOR` | policy | `tier_floor` | 档位低于生效规则的 `tier.floor` |
+| `MODEL_POLICY_TIER_ABOVE_CEILING` | policy | `tier_ceiling` | 档位高于生效规则的 `tier.ceiling` |
+| `MODEL_POLICY_EFFORT_BELOW_FLOOR` | policy | `effort_floor` | 强度低于生效规则的 `effort.floor` |
+| `MODEL_POLICY_EFFORT_ABOVE_CEILING` | policy | `effort_ceiling` | 强度高于生效规则的 `effort.ceiling` |
+| `MODEL_POLICY_EFFORT_UNCONTROLLED` | policy | `uncontrolled_effort` | 所选模型没有强度控制，生效规则的 `uncontrolled_effort` 为 `deny` |
+| `MODEL_POLICY_DEFAULT_INHERITED` | policy | 否 | `reasoning_effort: default`，而所选模型有强度控制 |
+| `MODEL_POLICY_OVERRIDE_REASON_REQUIRED` | policy | 否 | 给了 `policy_override`，但缺少有效的 `override_reason`（[§19.5](#195-越界放行override)） |
+| `MODEL_POLICY_OVERRIDE_INVALID` | policy | 否 | `policy_override` 列出了不需要放行的界，或令牌缺少 `decide` scope（[§19.5](#195-越界放行override)） |
+
+**HTTP 状态**：以上违规都以 `422 validation_failed` 返回（[§15.2](#152-http-状态与错误码) 的既有错误码，A1 不新增 HTTP 错误码）。与 `SCHEMA_INVALID` 同时出现时按 v0.2 的既有处理方式返回。`task_class` 取值不在词汇表内、`policy_override` 结构不合法（见 §19.5）属于 `SCHEMA_INVALID`，以 `400 invalid_request` 返回。`POST /v0/runs/validate` 照常返回 `200`，违规列在 `violations` 中。
+
+**违规项的附加字段**：v0.2 的违规项为 `{rule, kind, path, message}`。`MODEL_POLICY_*` 违规另带下列字段，客户端只能依据这些字段（和 `rule`）处置，不能解析 `message`：
+
+| 字段 | 出现于 | 说明 |
+|---|---|---|
+| `task_class` | 除 `MODEL_POLICY_UNCLASSIFIED` 外的全部 | 判定所用的难度等级 |
+| `placement` | 越界类、`MODEL_POLICY_DEFAULT_INHERITED` | `primary` 或 `fallback:<i>` |
+| `dimension` | 越界类 | `tier` 或 `effort` |
+| `value` | 越界类 | 判定所用的档位或强度。`account: null` 且候选账号的档位不一致时，取越界的那个值 |
+| `bound` | 越界类 | 生效规则在该维度上的 `{floor, ceiling}`；`MODEL_POLICY_EFFORT_UNCONTROLLED` 为 `null` |
+| `override_bound` | 可放行的规则 | 放行这条违规需要在 `policy_override.bounds` 中列出的值 |
+| `policy` | 全部 | `{id, version}`：判定所用的策略表版本 |
+| `reason` | `MODEL_POLICY_OVERRIDE_INVALID` | `redundant`（多余放行）或 `scope`（缺少 `decide`） |
+
+`path` 指向取值在请求中的位置，比如 `runs[1].model`、`runs[1].reasoning_effort`、`runs[1].fallbacks[0].model`、`overrides.model`。取值不在请求中、而是沿用自 run 已有选型的（`continue` 没有覆盖的字段、`PATCH` 没有修改的字段、批量调档），`path` 指向 run 资源中的字段，比如 `model.requested`。
+
+**示例**：`complex` 级的复核 run 选了 `@mid`：
+
+```json
+{
+  "error": {
+    "code": "validation_failed",
+    "message": "1 项校验未通过，未创建任何资源",
+    "retryable": false,
+    "retry_after_s": null,
+    "request_id": "req_01JDS2A7B8C9D0E1F2G3H4J5K6",
+    "details": {},
+    "violations": [
+      { "rule": "MODEL_POLICY_TIER_BELOW_FLOOR", "kind": "policy", "path": "runs[1].model",
+        "message": "task_class complex 的档位地板为 high，请求为 mid；确需例外，请在 policy_override 中列出 tier_floor 并给出理由",
+        "task_class": "complex", "placement": "primary", "dimension": "tier", "value": "mid",
+        "bound": { "floor": "high", "ceiling": "high" }, "override_bound": "tier_floor",
+        "policy": { "id": "default", "version": 3 } }
+    ]
+  }
+}
+```
+
+### 19.5 越界放行（override）
+
+**【设计决定 SD-26】** 越界默认拒绝。确需例外时，客户端在 RunSpec 中逐界放行并写明理由。
+
+**RunSpec 增补字段**：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `policy_override` | PolicyOverride\|null | 否 | `null` | 对本 run 选型越界的逐界放行 |
+
+**PolicyOverride**
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `bounds` | enum[]（1–5 项，不重复） | 是 | 放行的界：`tier_floor`、`tier_ceiling`、`effort_floor`、`effort_ceiling`、`uncontrolled_effort` |
+| `override_reason` | string（≤500） | 是 | 放行理由，记入台账。去掉首尾空白后不得为空 |
+
+**规则**
+
+1. **逐界放行**：只放行 `bounds` 列出的界上的越界，没有列出的照常拒绝。override 属于 run，对该 run 的主目标与全部 fallback 一并生效，因为 `task_class` 属于 run；这一点与按 placement 授权的 `degrade` 不同。
+2. **理由必填**：给了 `policy_override`，而 `override_reason` 缺失、为 `null`，或去掉首尾空白后为空，以 `MODEL_POLICY_OVERRIDE_REASON_REQUIRED` 拒绝（`path` 为 `…policy_override.override_reason`）。这种情形不按 `SCHEMA_INVALID` 处理。此时整个 override 不生效，它列出的界上的越界照常各自报告，客户端从一次响应中就能看到全部问题。`override_reason` 超长，或 `bounds` 为空、含未知取值、有重复，属于 `SCHEMA_INVALID`。
+3. **不允许多余放行**：`bounds` 中的某个界，在该 run 的所有 placement 上（`account: null` 时包括全部候选账号）都没有越界，以 `MODEL_POLICY_OVERRIDE_INVALID`（`reason: redundant`）拒绝。与 `DEGRADE_INVALID` 拒绝多余授权同理：不允许「保险起见全部放行」。
+4. **权限**：override 是策略例外，与 `waivers` 一样需要令牌有 `decide` scope（[§16.2](#162-令牌作用域)）；没有时以 `MODEL_POLICY_OVERRIDE_INVALID`（`reason: scope`）拒绝。
+5. **不可放行的规则**：`MODEL_POLICY_UNCLASSIFIED`、`MODEL_POLICY_DEFAULT_INHERITED` 与两条 override 规则没有对应的界，任何 override 都不能放行它们。override 也不放宽 [§7.5](#75-校验规则) 的任何其他规则。
+6. **放行即留痕**：有越界被放行的判定，结论为 `admitted_with_override`；放行的界、`override_reason`、放行主体与时间都记入判定段与台账（[§19.6](#196-选型台账)）。
+
+**沿用**：对已有 run 的选型操作，override 的来源如下：
+
+| 操作 | override 的来源 |
+|---|---|
+| `PATCH` | 请求不含 `policy_override` 时，沿用 run 当前的 override；含对象时以它替换；为 `null` 时移除 |
+| `continue` | 新 run 沿用源 run 的 override；`overrides.policy_override` 可以替换（对象）或移除（`null`） |
+| `auto_continue`、批量调档 | 沿用 |
+
+- 请求中显式给出的 override，按本节规则 2–4 完整校验。
+- 沿用的 override 只放行它列出、并且在本次判定中仍然越界的界。已经不越界的界从沿用的 override 中去掉，**不**构成多余放行；全部去掉时 override 失效，判定段中为 `null`。沿用的 override 不重新检查 scope，保留最初的放行主体、时间与理由，并在判定段中标出它来自哪一次判定（`carried_from`）。
+- 批量调档把某个 run 调出它的界，而沿用的 override 没有放行时，该项以 `skipped`（`reason: validation_failed`，附违规）跳过，其他项不受影响（[§10.7](#107-批量调档-post-v0runsbatch-adjust)）。
+
+### 19.6 选型台账
+
+**【设计决定 SD-27】** R24 的三段记录（[§8.2](#82-模型与强度的三段记录)）回答「请求了什么、解析成什么、实际跑的是什么」。A1 的台账在它旁边记录准入：**请求段**（客户端给出的选型）、**判定段**（策略对它的结论，含 override 理由）、**生效段**（runner 回报的实际值与准入值的核对，[§19.7](#197-实际生效值核对)）。三段都在 run 资源上可见，也都写入台账。
+
+**Run 资源增补字段**（[§8.1](#81-字段表)）：`model_policy`
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `task_class` | enum\|null | 本 run 的难度等级 |
+| `requested` | object\|null | 请求段 |
+| `policy_decision` | object\|null | 判定段 |
+| `effective` | object\|null | 生效段，见 [§19.7](#197-实际生效值核对) |
+
+A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 `null`。
+
+**请求段** `requested`：最近一次判定所依据的选型原值，包括沿用的值。
+
+| 字段 | 说明 |
+|---|---|
+| `placements` | `[{placement, runner, account, model, reasoning_effort}]`：主目标与各 fallback。`model` 是原值，可能是别名；`account` 可能为 `null` |
+| `policy_override` | 判定时适用的 override 原值（请求给出的或沿用的）；没有时为 `null` |
+
+**判定段** `policy_decision`
+
+| 字段 | 说明 |
+|---|---|
+| `decision_id` | `mpd_` + ULID（增补到 [§2.3](#23-标识符) 的标识符） |
+| `previous_decision_id` | 同一 run 上一次判定的 ID；首次判定为 `null`。`continue` 新建的 run 指向源 run 最近一次判定 |
+| `outcome` | `admitted` 或 `admitted_with_override`。被拒的请求不创建、不修改任何资源（[§7.5](#75-校验规则)），因此没有「被拒」的判定段 |
+| `operation` | `create`、`append`、`patch`、`continue`、`auto_continue`、`batch_adjust` |
+| `policy` | `{id, version, sha256}`：判定所用的策略表版本 |
+| `placements` | 逐 placement 的结论 `{placement, runner, tiers, reasoning_effort, rule, result, overridden}`。`tiers` 是判定所用的档位（候选账号上的档位去重后升序排列）；`rule` 是覆盖后的生效规则 `{tier, effort, uncontrolled_effort, on_effective_breach}`；`result` 为 `{tier, effort}`，`tier` 取 `within`、`below_floor`、`above_ceiling`，`effort` 另可取 `uncontrolled`（没有强度控制且本档接受）；`overridden` 是本 placement 上被放行的界 |
+| `override` | `{bounds, override_reason, by, at, carried_from}` 或 `null`。`bounds` 是本次实际放行的界（沿用时已去掉不再需要的界）；`by`、`at` 是最初给出它的主体与时间；`carried_from` 是最初给出它的判定 ID，由本次请求给出时为 `null` |
+| `decided_at`、`decided_by` | 本次判定的时间与主体 |
+
+**写入**：
+
+- 判定段与选型操作的资源变更（新建 run 或改档）在**同一个事务**中提交，台账的 `decision` 条目也在这个事务中写入；事务回滚时它们都不存在。每次判定都使 run 的 `version` 加 1，随新建发 `run.created`，随修改发 `run.updated`。
+- 生效段按 [§19.7](#197-实际生效值核对) 更新。
+
+**台账条目**（[§14.3](#143-台账-post-v0taskstask_idjournal)）：服务端自动写入 `kind: model_policy` 的条目。客户端不能提交这个 kind，提交时返回 `400 invalid_request`。
+
+| `data.stage` | 写入时机 | `data` 的其余字段 |
+|---|---|---|
+| `decision` | 每次判定，与判定段同一事务 | `run_id`、`task_class`、`requested`、`policy_decision`（`override_reason` 在其 `override` 中） |
+| `effective` | 生效段的结论第一次得出或发生变化时，与更新生效段同一事务 | `run_id`、`decision_id`、`effective` |
+
+台账只增不改：同一 run 的每次判定、每次结论变化各成一条，按 `decision_id` 串联。run 资源给出当前的三段，台账给出全部历史。被拒的选型请求不写台账，它们的结论保存在幂等记录（[§2.6](#26-提交幂等p3)）和请求审计日志（[§16.3](#163-其他要求)）中。
+
+### 19.7 实际生效值核对
+
+**【设计决定 SD-28】** v0.2 只在 `effective` 与 `resolved` 不等价时标 `mismatch` 并告警（[§8.2](#82-模型与强度的三段记录)）。A1 把 runner 回报的实际生效值同时与**准入值**和**准入范围**对照，按结论分级处置。
+
+**准入值与准入范围**：run 派单（或改派）选定 placement 之后确定。
+
+- **准入值**：`model.resolved` 及其在所选账号目录中的 `tier`，以及请求的 `reasoning_effort`。
+- **准入范围**：每个维度上取生效规则的界与准入值的并：下限为 `min(floor, 准入值)`，上限为 `max(ceiling, 准入值)`。经 override 放行的准入值因此在范围内，比它更越界的值不在。所选模型没有强度控制时，强度维度没有范围。
+
+**逐维度结论** `check`
+
+| 结论 | 条件 |
+|---|---|
+| `pending` | 尚未派单；或者本段还没有该维度的回报，且段尚未结束 |
+| `consistent` | 回报值与准入值等价。模型按目录的 `id` 与 `aliases` 比较，强度按归一化值比较 |
+| `divergent` | 回报值与准入值不等价，但仍在准入范围内 |
+| `out_of_policy` | 回报值在准入范围之外；或者回报值定位不到目录档位：模型既不是所选账号目录中任何模型的 `id`，也不在其 `aliases` 中（`reason: uncatalogued`），或者强度只有 `effective_native`、按目录反向映射不到归一化值（`reason: unmapped`） |
+| `unverified` | 段已结束（`run.finished` 已消费），本段始终没有该维度的回报（`effective_source: unknown`） |
+| `not_applicable` | 仅强度维度：所选模型没有强度控制 |
+
+整体结论取两个维度中更严重的一个，严重程度依次为 `out_of_policy` > `divergent` > `unverified` > `pending` > `consistent` > `not_applicable`。run 的结论取各段中最严重的一个：后续段恢复一致，不撤销之前的结论。
+
+**生效段** `model_policy.effective`
+
+| 字段 | 说明 |
+|---|---|
+| `decision_id` | 核对所依据的判定 |
+| `placement` | 实际执行的 placement，`primary` 或 `fallback:<i>`；未派单时为 `null` |
+| `admitted` | `{model, tier, reasoning_effort}`：准入值；未派单时为 `null` |
+| `admitted_range` | `{tier: {min, max}, effort: {min, max} 或 null}`；未派单时为 `null` |
+| `model` | `{effective, tier, source, check, reason}`。`effective`、`source` 取自 §8.2 的 `model.effective`、`model.effective_source`；`tier` 是回报值在目录中的档位，定位不到时为 `null`；`reason` 只在 `out_of_policy` 时不为 `null` |
+| `reasoning_effort` | `{effective, effective_native, source, check, reason}`，规则同上 |
+| `check` | 整体结论 |
+| `action` | `none`、`alerted` 或 `paused`：已采取的处置 |
+| `checked_at` | time\|null：最近一次核对的时间 |
+
+**禁止用准入值填充**：与 §8.2 相同，没有回报时 `effective` 为 `null`，结论只能是 `pending` 或 `unverified`，不得是 `consistent`。
+
+**核对时机**：宿主在消费 runner 回报（`session.started`、`model.changed`、`run.finished`；Runner Protocol §14）的同一个事务中，同时更新 §8.2 的三段记录与生效段。结论变化时写台账的 `effective` 条目；`run.model_effective` 事件的 `data` 增补 `model_policy`（生效段）。
+
+**处置**
+
+| 结论 | 告警 | 处置 |
+|---|---|---|
+| `consistent`、`not_applicable`、`pending` | 无 | 无 |
+| `divergent` | v0.2 的 `model_mismatch` 或 `effort_mismatch` 照发（§8.2），其 `detail` 增补 `policy_check: "divergent"` | 不打断 run |
+| `out_of_policy` | 除 mismatch 告警外，另发 `alert`（kind `model_policy_breach`），`detail` 为 `{decision_id, dimension, admitted, effective, admitted_range, reason, action}` | 按实际执行 placement 的生效规则的 `on_effective_breach`：`alert` 只告警。`pause` 时在同一事务中提交 `guard` 停止请求（[§9.6](#96-停止请求完成候选与收尾)），run 经 T15 转 `paused`，`state_reason.code` 为 `model_policy_breach`，WIP 照常保全，并打开 `paused_run` 审批。与结局候选的竞争按 §9.6 裁定：结局候选已先提交时不再提交停止请求，告警与台账照记，`action` 为 `alerted` |
+| `unverified` | 只有实际执行的目标声明了该维度的回报（`model_reporting` 或 `effort_reporting` 不为 `none`，[§6.2](#62-runner--账号能力条目)）时，发 `alert`（kind `model_policy_unverified`）；声明为 `none` 时不告警 | 不打断 run，台账照记 |
+
+**新增 run 原因码**（追加到 [§15.4](#154-run-终止原因码)）：
+
+| `code` | `category` | `source` | 结果状态 | `retryable` | 说明 |
+|---|---|---|---|---|---|
+| `model_policy_breach` | `guard` | framework | `paused` | 否 | runner 回报的实际生效模型或强度越出准入范围，生效规则要求暂停 |
+
+因 `model_policy_breach` 暂停的 run 经 `continue`（`mode: resume`）恢复时，新 run 是一次新的选型操作，按当前策略表重新判定；客户端可以在 `overrides` 中换目标或调档。
+
+**禁止继承本地缺省**：A1 用三道关保证 run 不按执行机本地配置的缺省模型或强度运行。
+
+1. **准入**：选型三项必须显式给出（[§19.1](#191-范围与选型操作)）。对有强度控制的模型使用 `reasoning_effort: default`，以 `MODEL_POLICY_DEFAULT_INHERITED` 拒绝，不可放行。
+2. **下发**：Runner Protocol 要求端点把 `model.id` 与强度的原生取值原样传给原生工具（Runner Protocol §9.2），本地配置不能替换它们。
+3. **运行**：原生工具若仍按本地配置运行，回报值与准入值不符，按本节判为 `divergent` 或 `out_of_policy` 并处置。runner 不能回报的维度如实记为 `unverified`，不推定一致。
 
 ## 附录 A：端到端示例
 
