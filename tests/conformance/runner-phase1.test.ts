@@ -171,6 +171,11 @@ export function definePhase1ConformanceSuite(
       const startReply = await runSess.rpc('run.start', adapter.makeStart());
       expect(startReply.error?.code).toBe(-32002);
       expect(runSess.events).toHaveLength(0);
+
+      await ctrl.rpc('initialize', adapter.makeInit('control'));
+      const ctrlStart = await ctrl.rpc('run.start', adapter.makeStart());
+      expect(ctrlStart.error?.code).toBe(-32601);
+      expect(ctrl.events).toHaveLength(0);
     });
 
     it('RC-04: stdout framing is valid JSON-RPC 2.0, <= 1 MiB per line, and line-flushed before exit', async () => {
@@ -374,53 +379,59 @@ export function definePhase1ConformanceSuite(
       const ctrl = track(adapter.spawn({ sessionKind: 'control' }));
       await ctrl.rpc('initialize', adapter.makeInit('control'));
       const caps = (await ctrl.rpc('capabilities')).result as Record<string, any>;
-      if (!caps.features.usage.streaming) return;
+      const streamingEnabled = Boolean(caps.features.usage.streaming);
 
       const s = track(adapter.spawn({ sessionKind: 'run' }));
       await s.rpc('initialize', adapter.makeInit('run'));
       const t0 = Date.now();
       await s.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.usageStream()));
-      await s.waitForEvent(e => e.type === 'usage', 30_000);
-      const firstUsageLatency = Date.now() - t0;
-      expect(firstUsageLatency).toBeLessThan(30_000);
-      expect(s.events.some(e => e.type === 'run.finished')).toBe(false);
+      if (streamingEnabled) {
+        await s.waitForEvent(e => e.type === 'usage', 30_000);
+        const firstUsageLatency = Date.now() - t0;
+        expect(firstUsageLatency).toBeLessThan(30_000);
+        expect(s.events.some(e => e.type === 'run.finished')).toBe(false);
+      }
 
       const fin = await assertSingleTerminal(s, 'completed');
 
-      const usageEvents = s.events.filter(e => e.type === 'usage');
-      const usages = usageEvents.map(e => e.data as unknown as Usage);
-      expect(usages.length).toBeGreaterThanOrEqual(2);
-      const firstUsageObs = s.eventTimes[s.events.findIndex(e => e.type === 'usage')]!;
-      const finishedObs = s.eventTimes[s.events.findIndex(e => e.type === 'run.finished')]!;
-      expect(finishedObs - firstUsageObs).toBeGreaterThanOrEqual(200);
-      const startedTs = Date.parse(s.events.find(e => e.type === 'session.started')!.ts);
-      const finishedTs = Date.parse(s.events.find(e => e.type === 'run.finished')!.ts);
-      expect(Date.parse(usageEvents[0]!.ts) - startedTs).toBeLessThanOrEqual(30_000);
-      expect(finishedTs - Date.parse(usageEvents.at(-1)!.ts)).toBeLessThanOrEqual(30_000);
-      for (let i = 1; i < usages.length; i++) {
-        const prev = usages[i - 1]!;
-        const curr = usages[i]!;
-        const dt = Date.parse(usageEvents[i]!.ts) - Date.parse(usageEvents[i - 1]!.ts);
-        const stepAdvanced = prev.steps !== null && curr.steps !== null && curr.steps > prev.steps;
-        expect(stepAdvanced || dt <= 30_000).toBe(true);
-        if (prev.input_tokens !== null && curr.input_tokens !== null) {
-          expect(curr.input_tokens).toBeGreaterThanOrEqual(prev.input_tokens);
+      if (streamingEnabled) {
+        const usageEvents = s.events.filter(e => e.type === 'usage');
+        const usages = usageEvents.map(e => e.data as unknown as Usage);
+        expect(usages.length).toBeGreaterThanOrEqual(2);
+        const firstUsageObs = s.eventTimes[s.events.findIndex(e => e.type === 'usage')]!;
+        const finishedObs = s.eventTimes[s.events.findIndex(e => e.type === 'run.finished')]!;
+        expect(finishedObs - firstUsageObs).toBeGreaterThanOrEqual(200);
+        const startedTs = Date.parse(s.events.find(e => e.type === 'session.started')!.ts);
+        const finishedTs = Date.parse(s.events.find(e => e.type === 'run.finished')!.ts);
+        expect(Date.parse(usageEvents[0]!.ts) - startedTs).toBeLessThanOrEqual(30_000);
+        expect(finishedTs - Date.parse(usageEvents.at(-1)!.ts)).toBeLessThanOrEqual(30_000);
+        for (let i = 1; i < usages.length; i++) {
+          const prev = usages[i - 1]!;
+          const curr = usages[i]!;
+          const dt = Date.parse(usageEvents[i]!.ts) - Date.parse(usageEvents[i - 1]!.ts);
+          const stepAdvanced = prev.steps !== null && curr.steps !== null && curr.steps > prev.steps;
+          expect(stepAdvanced || dt <= 30_000).toBe(true);
+          if (prev.input_tokens !== null && curr.input_tokens !== null) {
+            expect(curr.input_tokens).toBeGreaterThanOrEqual(prev.input_tokens);
+          }
+          if (prev.output_tokens !== null && curr.output_tokens !== null) {
+            expect(curr.output_tokens).toBeGreaterThanOrEqual(prev.output_tokens);
+          }
+          if (prev.steps !== null && curr.steps !== null) {
+            expect(curr.steps).toBeGreaterThanOrEqual(prev.steps);
+          }
         }
-        if (prev.output_tokens !== null && curr.output_tokens !== null) {
-          expect(curr.output_tokens).toBeGreaterThanOrEqual(prev.output_tokens);
+        if (fin.usage.steps !== null && fin.usage.steps > 0) {
+          const reportedSteps = new Set(usages.map(u => u.steps).filter((n): n is number => n !== null));
+          for (let stepNum = 1; stepNum <= fin.usage.steps; stepNum++) {
+            expect(reportedSteps.has(stepNum)).toBe(true);
+          }
         }
-        if (prev.steps !== null && curr.steps !== null) {
-          expect(curr.steps).toBeGreaterThanOrEqual(prev.steps);
-        }
-      }
-      if (fin.usage.steps !== null && fin.usage.steps > 0) {
-        const reportedSteps = new Set(usages.map(u => u.steps).filter((n): n is number => n !== null));
-        for (let stepNum = 1; stepNum <= fin.usage.steps; stepNum++) {
-          expect(reportedSteps.has(stepNum)).toBe(true);
-        }
+        const lastUsage = usages.at(-1)!;
+        expect(fin.usage.input_tokens!).toBeGreaterThanOrEqual(lastUsage.input_tokens!);
       }
 
-      const lastUsage = usages.at(-1)!;
+      // Core RC-15 assertions (independent of usage.streaming capability):
       // Cumulative check: 25 (not 12+25=37) and 9 (not 4+9=13)
       expect(fin.usage.completeness).toBe('exact');
       expect(fin.usage.input_tokens).toBe(25);
@@ -429,7 +440,6 @@ export function definePhase1ConformanceSuite(
       expect(fin.usage.cache_read_tokens).toBeNull();
       expect(fin.usage.cache_write_tokens).toBeNull();
       expect(fin.usage.native_cost_usd).toBeNull();
-      expect(fin.usage.input_tokens!).toBeGreaterThanOrEqual(lastUsage.input_tokens!);
       expect(fin.usage.basis).toMatchObject({
         native_scope: expect.stringMatching(/^(segment|session|unknown)$/),
         aggregation: 'cumulative',
