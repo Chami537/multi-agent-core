@@ -1,7 +1,7 @@
 import { appendFileSync, closeSync, fdatasyncSync, openSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { Store } from '../../dist/store/database.js';
-import { ingest } from '../../dist/store/ingest.js';
+import { cursor, ingest } from '../../dist/store/ingest.js';
 import { Runtime } from '../../dist/core/runtime.js';
 import { emptyUsage } from '../../dist/core/types.js';
 import { bootId, durableJson, tryLock } from '../../dist/host/process.js';
@@ -105,17 +105,21 @@ if (mode === 'wal_write_mid_tx') {
   });
   const run = runtime.create({
     workspace,
-    prompt: '```mac-fake\n{"schema":"mac.fake-scenario/0.2","steps":[{"op":"sleep","ms":30000},{"op":"complete"}]}\n```',
+    prompt: '```mac-fake\n{"schema":"mac.fake-scenario/0.2","steps":[{"op":"step"},{"op":"usage","input_tokens":42,"output_tokens":7},{"op":"message","text":"pre-takeover-event","final":false},{"op":"sleep","ms":30000},{"op":"complete"}]}\n```',
   });
   runtime.start(run.id);
+  let readyWritten = false;
   const timer = setInterval(async () => {
     await runtime.tick();
     const facts = runtime.host.facts(run.runDir, 1);
-    if (facts.endpointAlive && facts.shimAlive && runtime.store.meta().high >= 3) {
+    const consumedSeq = cursor(runtime.store, run.id, 1).lastSeq;
+    if (!readyWritten && facts.endpointAlive && facts.shimAlive && consumedSeq >= 4) {
+      readyWritten = true;
       durableJson(join(root, 'ready.json'), {
         runId: run.id,
         shim: facts.status.shim,
         endpoint: facts.status.endpoint,
+        preTakeoverLastSeq: consumedSeq,
       });
     }
   }, 20);

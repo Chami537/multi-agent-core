@@ -292,9 +292,9 @@ describe('SQLite & NDJSON SIGKILL fault injection', () => {
     const ws = join(root, 'workspace');
     mkdirSync(ws, { recursive: true });
 
-    // Daemon 1 launches a live run and is SIGKILLed.
+    // Daemon 1 launches a live run, consumes real runner events, and is SIGKILLed.
     const daemon1 = spawn(process.execPath, [workerPath, 'daemon_live_run', root, ws], { stdio: 'ignore' });
-    let info: { runId: string; shim: { pid: number; start: string; boot: string }; endpoint: { pid: number; start: string; boot: string } };
+    let info: { runId: string; shim: { pid: number; start: string; boot: string }; endpoint: { pid: number; start: string; boot: string }; preTakeoverLastSeq: number };
     let exit1: { code: number | null; signal: NodeJS.Signals | null };
     try {
       await until(() => existsSync(join(root, 'ready.json')), 5_000);
@@ -304,6 +304,7 @@ describe('SQLite & NDJSON SIGKILL fault injection', () => {
       if (daemon1.exitCode === null && daemon1.signalCode === null) daemon1.kill('SIGKILL');
     }
     expect(exit1.signal).toBe('SIGKILL');
+    expect(info.preTakeoverLastSeq).toBeGreaterThanOrEqual(4);
 
     // Daemon 2 enters recover() takeover critical window and is SIGKILLed before committing.
     const takeoverReadyPath = join(root, 'takeover-ready.json');
@@ -340,15 +341,12 @@ describe('SQLite & NDJSON SIGKILL fault injection', () => {
 
     // Verify no duplicate consumption via actual activity & global event side effects (never primary-key consumed table)
     const ndjsonPath = join(run.runDir, 'segments', '1', 'protocol.ndjson');
-    if (existsSync(ndjsonPath)) {
-      ingest(recovered.store, info.runId, ndjsonPath);
-    }
-    const beforeReingest = assertNoDuplicateSideEffects(recovered.store, info.runId, 1);
-    if (existsSync(ndjsonPath)) {
-      expect(ingest(recovered.store, info.runId, ndjsonPath)).toBe(0);
-    }
+    expect(existsSync(ndjsonPath)).toBe(true);
+    const afterRecover = assertNoDuplicateSideEffects(recovered.store, info.runId, 1);
+    expect(afterRecover.lastSeq).toBeGreaterThanOrEqual(info.preTakeoverLastSeq);
+    expect(ingest(recovered.store, info.runId, ndjsonPath)).toBe(0);
     const afterReingest = assertNoDuplicateSideEffects(recovered.store, info.runId, 1);
-    expect(afterReingest).toEqual(beforeReingest);
+    expect(afterReingest).toEqual(afterRecover);
 
     recovered.stop(info.runId);
     const cancelled = await state(recovered, info.runId, 'cancelled');
