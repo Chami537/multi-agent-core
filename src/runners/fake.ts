@@ -354,6 +354,20 @@ lines.on('line', line => {
     send({ jsonrpc: '2.0', id, error: { code: error.code, message: error.message, data: error.data } });
   }
 });
-lines.on('close', () => { if (!finished && started) finish('cancelled'); if (!started && process.exitCode === 64) return; process.exit(0); });
-process.on('SIGTERM', () => { if (!ignoreTerm) { finish('cancelled'); process.exit(0); } });
+let shuttingDown = false;
+async function shutdownCancel(graceS: number): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (!started) {
+    if (process.exitCode === 64) return;
+    process.exit(0);
+  }
+  const nativeExit = await terminateActiveChildren(graceS);
+  if (!finished) finish('cancelled', null, null, null, nativeExit);
+  lines.close();
+  process.stdin.destroy();
+  process.exit(0);
+}
+lines.on('close', () => { void shutdownCancel(10); });
+process.on('SIGTERM', () => { if (!ignoreTerm) void shutdownCancel(10); });
 process.stdout.on('error', () => process.exit(0));

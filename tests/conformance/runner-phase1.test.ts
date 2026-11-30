@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Finished, RunnerEvent, Usage } from '../../dist/core/types.js';
-import { FakeRunnerAdapter, type NativeStubHandle, type RunnerAdapter, type RunnerSession } from './adapter.js';
+import { createProcessSession, FakeRunnerAdapter, type NativeStubHandle, type RunnerAdapter, type RunnerSession } from './adapter.js';
 
 const sessions: RunnerSession[] = [];
 const stubs: NativeStubHandle[] = [];
@@ -545,10 +545,11 @@ export function definePhase1ConformanceSuite(
       const graceS = Math.min(2, Number(caps.features.cancel.grace_s ?? 1));
       const cancelReply = await s1.rpc('run.cancel', { reason: 'test', grace_s: graceS });
       expect(cancelReply.result?.accepted).toBe(true);
-      await s1.waitForExit(graceS * 1000 + 2_000);
+      // RC-28: endpoint must force-terminate uncooperative native process and exit within cancel.grace_s
+      await s1.waitForExit(graceS * 1000 + 250);
       const cancelElapsed = Date.now() - tCancel;
       expect(cancelElapsed).toBeGreaterThanOrEqual(80);
-      expect(cancelElapsed).toBeLessThan(graceS * 1000 + 1_500);
+      expect(cancelElapsed).toBeLessThanOrEqual(graceS * 1000);
       const fin1 = assertTerminalEvents(s1.events, 'cancelled');
       expect(fin1.error).toBeNull();
       expect(fin1.work_started).toBe(true);
@@ -558,25 +559,25 @@ export function definePhase1ConformanceSuite(
       expect(fin1.native_exit).toEqual({ code: null, signal: 'SIGKILL' });
       expect(s1.isGroupAlive()).toBe(false);
 
-      // SIGTERM (RC-27 & RC-36 equivalence)
+      // SIGTERM with live native child (RC-27 & RC-36 equivalence)
       const s2 = track(adapter.spawn({ sessionKind: 'run' }));
       await s2.rpc('initialize', adapter.makeInit('run'));
-      await s2.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlow(5)));
-      await s2.waitForEvent(e => e.type === 'session.started');
+      await s2.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlowWithChild(10)));
+      await s2.waitForEvent(e => e.type === 'usage');
       s2.kill('SIGTERM');
-      await s2.waitForExit();
+      await s2.waitForExit(graceS * 1000 + 2_000);
       const fin2 = assertTerminalEvents(s2.events, 'cancelled');
       expect(fin2.error).toBeNull();
       expect(s2.isGroupAlive()).toBe(false);
 
-      // stdin EOF (RC-30, when stdin interaction / stdin control is supported)
+      // stdin EOF with live native child (RC-30, when stdin interaction / stdin control is supported)
       if (caps.features.interaction.input === 'stdin') {
         const s3 = track(adapter.spawn({ sessionKind: 'run' }));
         await s3.rpc('initialize', adapter.makeInit('run'));
-        await s3.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlow(5)));
-        await s3.waitForEvent(e => e.type === 'session.started');
+        await s3.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlowWithChild(10)));
+        await s3.waitForEvent(e => e.type === 'usage');
         s3.closeStdin();
-        const exit3 = await s3.waitForExit();
+        const exit3 = await s3.waitForExit(graceS * 1000 + 2_000);
         expect(exit3.code).toBe(0);
         const fin3 = assertTerminalEvents(s3.events, 'cancelled');
         expect(fin3.error).toBeNull();
@@ -782,5 +783,19 @@ describe('Fake runner specific branches (non-conformance / env-gated)', () => {
         message: expect.any(String),
       },
     });
+  });
+
+  it('createProcessSession waitForExit waits for stdio close (not just process exit) so trailing grandchild stdout is drained', async () => {
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'spawn(process.execPath, ["-e", "setTimeout(() => { process.stdout.write(JSON.stringify({ jsonrpc: \\"2.0\\", method: \\"event\\", params: { seq: 1, ts: new Date().toISOString(), type: \\"session.started\\", data: {} } }) + \\"\\\\n\\"); }, 150);"], { stdio: ["ignore", "inherit", "ignore"] });',
+      'process.exit(0);',
+    ].join('');
+    const t0 = Date.now();
+    const sess = track(createProcessSession(process.execPath, ['-e', script], {}));
+    const exit = await sess.waitForExit(5_000);
+    expect(exit.code).toBe(0);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(120);
+    expect(sess.events.map(e => e.type)).toEqual(['session.started']);
   });
 });

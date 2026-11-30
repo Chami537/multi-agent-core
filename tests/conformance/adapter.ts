@@ -39,6 +39,7 @@ export interface NativeStubHandle {
 export interface AdapterScenarios {
   ok(): unknown;
   okSlow(seconds: number): unknown;
+  okSlowWithChild(seconds: number): unknown;
   ignoreTerm(): unknown;
   cancelIgnored(): unknown;
   interactive(turns: number): unknown;
@@ -178,6 +179,15 @@ export class FakeRunnerAdapter implements RunnerAdapter {
   readonly scenarios: AdapterScenarios = {
     ok: () => 'ok',
     okSlow: seconds => `ok_slow:${seconds}`,
+    okSlowWithChild: seconds => ({
+      schema: 'mac.fake-scenario/0.2',
+      steps: [
+        { op: 'spawn_child', sleep_ms: Math.round(seconds * 1000), wait_ready: true },
+        { op: 'step' },
+        { op: 'sleep', ms: Math.round(seconds * 1000) },
+        { op: 'complete', final_message: 'done' },
+      ],
+    }),
     ignoreTerm: () => 'ignore_term',
     cancelIgnored: () => 'cancel_ignored',
     interactive: turns => `interactive:${turns}`,
