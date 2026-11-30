@@ -25,8 +25,8 @@ export class ClaudeRunnerAdapter implements RunnerAdapter {
   readonly scenarios: AdapterScenarios = {
     ok: () => 'ok_simple',
     okSlow: seconds => ({ fixture: 'ok_simple', steps: [{ op: 'replay', from: 0, to: 1 }, { op: 'sleep', ms: seconds * 1000 }, { op: 'replay', from: 1 }, { op: 'exit', code: 0 }] }),
-    // A grandchild that ignores SIGTERM and outlives the native unless the bridge clears the tree; the
-    // first model call (usage) comes after it, then the native sleeps and completes.
+    // As the fake's okSlowWithChild: a SIGTERM-ignoring grandchild lives as long as the native's sleep, so a
+    // cancel must clear it; the first model call (usage) comes after it, then the native sleeps and completes.
     okSlowWithChild: seconds => ({ fixture: 'ok_simple', steps: [{ op: 'spawn_orphan', ms: Math.round(seconds * 1000) }, { op: 'replay', from: 0, to: 2 },
       { op: 'sleep', ms: Math.round(seconds * 1000) }, { op: 'replay', from: 2 }, { op: 'exit', code: 0 }] }),
     ignoreTerm: () => 'cancel_ignored',
