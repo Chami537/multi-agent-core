@@ -25,7 +25,13 @@ export class ClaudeRunnerAdapter implements RunnerAdapter {
   readonly scenarios: AdapterScenarios = {
     ok: () => 'ok_simple',
     okSlow: seconds => ({ fixture: 'ok_simple', steps: [{ op: 'replay', from: 0, to: 1 }, { op: 'sleep', ms: seconds * 1000 }, { op: 'replay', from: 1 }, { op: 'exit', code: 0 }] }),
+    // A grandchild that ignores SIGTERM and outlives the native unless the bridge clears the tree; the
+    // first model call (usage) comes after it, then the native sleeps and completes.
+    okSlowWithChild: seconds => ({ fixture: 'ok_simple', steps: [{ op: 'spawn_orphan', ms: Math.round(seconds * 1000) }, { op: 'replay', from: 0, to: 2 },
+      { op: 'sleep', ms: Math.round(seconds * 1000) }, { op: 'replay', from: 2 }, { op: 'exit', code: 0 }] }),
     ignoreTerm: () => 'cancel_ignored',
+    // As the fake's cancel_ignored: the native ignores SIGTERM, keeps a SIGTERM-ignoring grandchild, and hangs after its first model call.
+    cancelIgnored: () => ({ fixture: 'cancel_ignored', steps: [{ op: 'ignore_sigterm' }, { op: 'spawn_orphan' }, { op: 'replay' }, { op: 'hang' }] }),
     // Interactive turns are resume segments: each one ends awaiting_input.
     interactive: () => 'ok_simple',
     lineFlushProbe: () => ({ fixture: 'ok_simple', steps: [{ op: 'replay', from: 0, to: 2 }, { op: 'sleep', ms: 5000 }, { op: 'replay', from: 2 }, { op: 'exit', code: 0 }] }),
