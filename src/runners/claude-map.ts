@@ -208,7 +208,9 @@ export function classify(f: NativeFailure): ErrorObject {
   if (authText.test(text)) return by('auth_failed', 'text_pattern');
   if (/overloaded/i.test(text)) return by('upstream_unavailable', 'text_pattern');
   if (/\b(?:API Error: )?5\d\d\b.*(?:status|error)/i.test(text)) return unavailable('text_pattern');
-  return by('runner_internal', 'structured');
+  // Nothing recognised the failure: runner_internal rests only on the native having failed, so the evidence names
+  // the HTTP status it gave, or else its failing exit, never a structured code.
+  return by('runner_internal', f.status !== null ? 'http_status' : 'exit_code');
 }
 function relative(text: string): number | null {
   const m = /(?:retry after|try again in|resets? in)\s+(\d+)\s*(s|sec|seconds?|m|min|minutes?|h|hours?)\b/i.exec(text);

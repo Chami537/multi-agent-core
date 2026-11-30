@@ -194,6 +194,18 @@ describe('Claude bridge mapping: synthetic faults (mapping logic only, evidence:
     expect(fin.outcome).toBe('completed');
   });
 
+  it('unrecognised failures are runner_internal and never claim structured evidence', () => {
+    const head = nativeLines('ok_simple')[0]!;
+    const result = (extra: Record<string, unknown> = {}) => JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['something new went wrong'], ...extra });
+    expect(translate([head, result()], { exit: { code: 1 } }).fin.error).toMatchObject({ code: 'runner_internal', category: 'runner',
+      native: { code: 'error_during_execution', status: null, excerpt: 'something new went wrong' }, evidence: { classified_by: 'exit_code' } });
+    expect(translate([head, result({ api_error_status: 418 })], { exit: { code: 1 } }).fin.error).toMatchObject({ code: 'runner_internal', native: { status: 418 },
+      evidence: { classified_by: 'http_status' } });
+    const retry = JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, retry_delay_ms: 1000, error_status: 418, error: 'unknown' });
+    expect(translate([head, retry]).events.find(e => e.type === 'error')!.data.error).toMatchObject({ code: 'runner_internal', retryable: true,
+      evidence: { classified_by: 'http_status' } });
+  });
+
   it('native_crash: no result line after work maps to runner_crash with the native exit', () => {
     const { fin } = translate(nativeLines('native_crash'), { exit: { code: null, signal: 'SIGKILL', stderr: 'boom\n' } });
     expect(fin).toMatchObject({ outcome: 'failed', work_started: true, native_exit: { code: null, signal: 'SIGKILL' },
