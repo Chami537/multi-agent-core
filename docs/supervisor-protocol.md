@@ -2505,6 +2505,76 @@ A1 **不修改** [Runner Protocol](runner-protocol.md)：条款、能力声明�
 
 收紧回报义务不是 A1 的必要条件，本增补不做。
 
+### 19.9 HTTP API 变更清单
+
+**【设计决定 SD-29】** A1 定稿后以协议 `0.3` 发布：`0.3` = `0.2` + §19 的全部内容。
+
+**版本**
+
+- 实现 A1 的实例在发现端点中列出 `"versions": ["0.2", "0.3"]`（[§3.2](#32-发现端点)）。实例只有完整实现 §19 才能声明支持 `0.3`，不得部分实现。
+- 读请求按 [§3.3](#33-请求协商) 取 min。按 `0.2` 读取的客户端照常收到新增字段与枚举值，按 must-ignore 处理（[§2.4](#24-前向兼容must-ignore)）。
+- 写请求不降级（§3.3）：按 `0.3` 声明的写请求发往只支持 `0.2` 的服务端，返回 `400 protocol_version_unsupported`。A1 字段因此不会被旧服务端静默忽略。
+- 策略闸门不按客户端版本放宽：实现 A1 的实例对按 `0.2` 声明的写请求同样执行 A1 准入（见下文「`0.2` 客户端」）。
+
+**端点影响总览**：A1 不新增、不删除端点，也不改任何端点的路径、方法、scope 与幂等类别（[§5](#5-操作清单) 的 O-01–O-33，包括 D2a 已实现的 28 个端点）。全部变更都是新增字段、新增枚举值，以及已有端点上的新增校验规则。
+
+| 端点 | 请求变更 | 响应变更 |
+|---|---|---|
+| O-03 `GET /v0/capabilities` | — | `vocabulary.task_classes`；顶层 `model_policy`（[§19.3](#193-策略表)）；策略表变化时 `ETag` 随之变化 |
+| O-05 `POST /v0/runs/validate` | RunSpec 增补 `task_class`、`policy_override` | `violations` 可含 `MODEL_POLICY_*`；`resolved[i]` 增补 `model_policy`，即预判定 `{outcome, policy, placements}`。预判定不预留、不绑定，提交时按当时的策略表重新判定 |
+| O-06 `POST /v0/tasks`、O-09 `POST /v0/tasks/{task_id}/runs` | RunSpec 增补 `task_class`（必填）、`policy_override` | run 增补 `model_policy`（[§19.6](#196-选型台账)）；`warnings` 可含 `REVIEW_CLASS_BELOW_SUBJECT` |
+| O-12 `GET /v0/runs`、`GET /v0/runs/{run_id}` | — | run 增补 `model_policy`；`state_reason.code` 可为 `model_policy_breach` |
+| O-13 `PATCH /v0/runs/{run_id}` | 可改字段增补 `task_class`、`policy_override` | 同 O-12；判定段 `operation: patch` |
+| O-16 `POST /v0/runs/{run_id}/continue` | `overrides` 增补 `task_class`、`policy_override` | 新 run 带 `model_policy`（`operation: continue`） |
+| O-20 `POST /v0/runs/batch-adjust` | 不变 | 越界的项为 `outcome: skipped`、`reason: validation_failed`，附 `MODEL_POLICY_*` 违规 |
+| O-22 `GET /v0/runs/{run_id}/result` | — | `code` 可为 `model_policy_breach` |
+| O-29 `POST /v0/tasks/{task_id}/journal` | `kind: model_policy` 保留给服务端，客户端提交时返回 `400 invalid_request` | — |
+| O-30 `GET /v0/tasks/{task_id}/journal` | — | 可含 `kind: model_policy` 条目 |
+| O-31 `GET /v0/approvals` | — | `paused_run` 的 `reason.code` 可为 `model_policy_breach` |
+| O-32 `GET /v0/events` | — | `run.model_effective` 的 `data` 增补 `model_policy`（生效段）；`alert.kind` 增补 `model_policy_breach`、`model_policy_unverified`、`model_policy_rejected`；`model_mismatch`、`effort_mismatch` 告警的 `detail` 增补 `policy_check`；`capabilities.changed` 的 `changed.fields` 可含 `model_policy` |
+| O-33 `GET /v0/usage` | `group_by` 增补 `task_class` | 行的 `group` 可含 `task_class`，用于按难度复盘返工率 |
+
+不受影响的端点：O-01、O-02、O-04、O-07、O-08、O-10、O-11、O-14、O-15、O-17、O-18、O-19、O-21、O-23–O-28。其中 O-17 上下文包的 `suggested`（[§10.3](#103-续做-post-v0runsrun_idcontinue)）仍是只读提示，不受策略表约束；客户端按它提交时照常判定。
+
+**拒绝的 HTTP 状态与错误体**：A1 不新增 HTTP 状态码，也不新增 §15.2 的错误码；新增的只是 `validation_failed` 中的违规规则。错误体格式按 [§15.1](#151-错误体)，`MODEL_POLICY_*` 违规的附加字段见 [§19.4](#194-准入判定与拒绝码)。
+
+| 情形 | HTTP | `code` | 违规 `rule` |
+|---|---|---|---|
+| run 没有 `task_class` | 422 | `validation_failed` | `MODEL_POLICY_UNCLASSIFIED` |
+| 越界且没有放行 | 422 | `validation_failed` | `MODEL_POLICY_TIER_BELOW_FLOOR`、`MODEL_POLICY_TIER_ABOVE_CEILING`、`MODEL_POLICY_EFFORT_BELOW_FLOOR`、`MODEL_POLICY_EFFORT_ABOVE_CEILING`、`MODEL_POLICY_EFFORT_UNCONTROLLED` |
+| 对有强度控制的模型用 `default` | 422 | `validation_failed` | `MODEL_POLICY_DEFAULT_INHERITED` |
+| override 缺理由 | 422 | `validation_failed` | `MODEL_POLICY_OVERRIDE_REASON_REQUIRED`，连同它本想放行的越界 |
+| override 多余，或令牌缺 `decide` | 422 | `validation_failed` | `MODEL_POLICY_OVERRIDE_INVALID`（`reason`） |
+| `task_class` 取值非法；`policy_override` 结构非法 | 400 | `invalid_request` | `SCHEMA_INVALID` |
+| `model` 或 `reasoning_effort` 缺失 | 400 | `invalid_request` | `SCHEMA_INVALID`（v0.2 不变） |
+| 按 `0.2` 声明的请求带 `task_class` 或 `policy_override` | 400 | `invalid_request` | —（`details.unknown_fields`，§2.4） |
+
+**与 D2a 幂等、台账语义的衔接**
+
+1. **指纹**：`task_class` 与 `policy_override` 是请求体的一部分，进入 [§2.6](#26-提交幂等p3) 的请求指纹。协议版本也在指纹内，同一请求体分别按 `0.2` 与 `0.3` 提交，指纹不同。
+2. **拒绝可回放、不随策略变化**：`MODEL_POLICY_*` 拒绝是确定性拒绝，与校验在同一事务中记录（§2.6）。同键重试回放同一个 `422`，即使策略表之后放宽。客户端修正请求（补 `task_class`、补理由、换档）必须换新的幂等键；同键异体返回 `409 idempotency_conflict`。
+3. **准入可回放、不重判**：成功的选型操作，同键重试回放首次的响应与判定段，不按当前策略表重新判定。创建任务、追加 run、续做、批量调档属于永久保留类（§2.6），任何时候重试都不会再判定一次。
+4. **`client_ref`**：任务 `client_ref` 同体定位返回原任务、原 run 及其判定段，不重新判定，策略表收紧之后也一样；异体照常返回 `409 duplicate_client_ref`。run `client_ref` 的 `same_body` 按创建规格比较，规格包括 `task_class` 与 `policy_override`。
+5. **同一事务**：判定、资源变更、判定段与台账 `decision` 条目，和 §2.6「记录与变更同事务」中的幂等记录在同一个 SQLite 事务中提交。事务没有提交时它们都不存在；此时返回的 5xx 不被记录，同键重试按新请求执行，并按重试当时的策略表判定。批量调档按 [§10.7](#107-批量调档-post-v0runsbatch-adjust) 逐项提交，每项的判定与该项进度在同一事务中。
+6. **validate**：不写幂等记录，不写台账，它的预判定不约束之后的提交。
+7. **版本与事件**：判定与生效段的每次更新都使 run 的 `version` 加 1，相关事件的 `data.version` 按 [§13.4](#134-事件类型) 给出。[§13.6](#136-快照与订阅衔接算法) 的合并算法不变。
+
+**`0.2` 客户端**（对实现 A1 的实例）
+
+| 情形 | 结果 |
+|---|---|
+| 读请求 | 新字段与新枚举值按 must-ignore 处理（§2.4）：不认识的告警种类原样呈现给人；`model_policy_breach` 的 `category` 是已有的 `guard`，按类别处置即可 |
+| 非选型写操作（取消、暂停、消息、完成、调整任务、取消任务、关闭任务、裁决、台账、释放 worktree） | 不受影响 |
+| 不带 run 的 `POST /v0/tasks` | 不受影响 |
+| 新建 run 的选型操作（O-05、带 run 的 O-06、O-09） | 请求体不能携带 `task_class`，所建 run 一律未分级，以 `MODEL_POLICY_UNCLASSIFIED` 被拒（validate 返回 `ok: false`）。这是有意的：未分级的选型不进入调度 |
+| 对已分级 run 的 `PATCH`、`continue` | 沿用该 run 的 `task_class` 与 override 照常判定；不能新给 override，越界即被拒 |
+| 对未分级 run（A1 之前创建）的 `PATCH`、`continue` | 以 `MODEL_POLICY_UNCLASSIFIED` 被拒 |
+| 批量调档 | 已分级的 run 照常逐项判定；未分级的 run 以 `skipped`（`reason: validation_failed`）跳过 |
+
+A1 没有「兼容模式」：实例不得为了旧客户端放行未分级的选型，也不得替它补缺省。旧客户端升级到 `0.3` 之前不能新建 run。A1 部署时已经准入、尚未开工的 run 不受影响（不追溯，[§19.3](#193-策略表)）。
+
+**与 §3.1、§3.4 兼容性承诺的关系（待主管裁决）**：上表使 `0.2` 下原本合法的新建 run 请求，在实现 A1 的实例上被拒；`0.3` 的 RunSpec 也多了一个必填字段。[§3.1](#31-版本号) 规定 MINOR 只做加法（新增**可选**字段等），改语义要升 MAJOR。本草案按「实例策略收紧」处理这一点，理由是：在 v0.2 中，请求是否合法本来就取决于实例配置（项目降低 `max_level`、把禁止事项的 `enforcement` 提高到 `runtime` 之后，原本合法的请求同样以 `422` 被拒）；A1 的策略表也是实例配置；被接受的请求，执行语义不变。如果主管认定这属于改语义，A1 只能随下一个 MAJOR 发布，或者在那之前对 `0.2` 放行未分级的选型。后者等于给闸门留下一条绕过通道，本草案不采用。
+
 ## 附录 A：端到端示例
 
 开发 → 交叉审查 → 返工新 run → 再审 → 主管裁决 → 关闭任务（计划 Phase 4 验收闭环）。请求头省略 `Authorization` 与 `Supervisor-Protocol`。
