@@ -142,11 +142,14 @@ function toolSummary(name: string, input: Record<string, unknown>): string {
 }
 
 type Category = 'quota' | 'auth' | 'gateway' | 'upstream' | 'service' | 'access' | 'request' | 'limit' | 'agent' | 'runner';
+// The codes this bridge can emit. No gateway component is declared, so never gateway_unavailable; and
+// `--permission-prompts none` turns every prompt into a denied tool result, so the native never blocks on one
+// and permission_blocked cannot occur.
 const codes: Record<string, [Category, 'account' | 'runner' | 'run', boolean]> = {
   quota_exhausted: ['quota', 'account', true], rate_limited: ['quota', 'account', true], auth_failed: ['auth', 'account', true],
   upstream_unavailable: ['upstream', 'runner', true], service_unavailable: ['service', 'runner', true], region_restricted: ['access', 'runner', false],
   invalid_request: ['request', 'run', false], model_unavailable: ['request', 'account', false], step_limit_reached: ['limit', 'run', false],
-  context_overflow: ['agent', 'run', false], permission_blocked: ['agent', 'run', false], runner_crash: ['runner', 'run', true], runner_internal: ['runner', 'run', false] };
+  context_overflow: ['agent', 'run', false], runner_crash: ['runner', 'run', true], runner_internal: ['runner', 'run', false] };
 export type ErrorObject = Finished['error'] & {};
 export interface Evidence { classified_by: 'structured' | 'http_status' | 'text_pattern' | 'exit_code'; resets_at_from: 'structured' | 'text' | 'relative' | null }
 export function errorObject(code: string, message: string, native: { code: string | null; status: number | null; excerpt: string | null }, evidence: Evidence,
