@@ -9,6 +9,7 @@ if (unsupportedFlag) { process.stderr.write(`not_implemented: ${unsupportedFlag}
 const runner = { id: 'fake', name: 'Fake Runner', impl_version: '0.1.0', native_version: null };
 const mode = process.argv.includes('--resume') ? 'resume' : 'stdin';
 let initialized = false, started = false, finished = false, waiting = false, ignoreTerm = false;
+let sessionKind: 'control' | 'run' = process.env.MAC_SESSION_KIND === 'run' ? 'run' : 'control';
 let seq = 0, steps = 0, turns = 0, workStarted = false, inputResolve: (() => void) | null = null;
 let params: StartParams, script: Scenario, usage = emptyUsage();
 let previousNativeSessionId: string | null = null;
@@ -275,6 +276,9 @@ lines.on('line', line => {
       if (!Array.isArray(p.protocol_versions) || !p.protocol_versions.includes('0.2')) {
         send({ jsonrpc: '2.0', id, error: { code: -32001, message: 'version unsupported', data: { supported: ['0.2'] } } }); process.exitCode = 64; lines.close(); process.stdin.destroy(); return;
       }
+      if (p.session_kind === 'control' || p.session_kind === 'run') {
+        sessionKind = p.session_kind;
+      }
       initialized = true; result = { protocol_version: '0.2', runner, extensions: [] };
     } else {
       if (!initialized) throw new RpcError(-32002, 'not initialized');
@@ -294,6 +298,7 @@ lines.on('line', line => {
             : { level: 'auth', status: 'ok', billable: false, components: [{ id: 'auth', status: 'ok', detail: 'synthetic fake account', error: null }], observed: null, checked_at: new Date().toISOString() };
           break;
         case 'run.start': {
+          if (sessionKind === 'control') throw new RpcError(-32601, 'run.start not allowed on control session');
           if (started) throw new RpcError(-32003, 'already_started');
           validate(p); params = p as unknown as StartParams;
           const embedded = /```mac-fake\s*\n([\s\S]*?)```/.exec(params.prompt.text)?.[1]?.trim();
@@ -313,6 +318,7 @@ lines.on('line', line => {
           void execute(index).catch(error => finish('failed', { code: 'runner_internal', message: String(error) })); return;
         }
         case 'run.input': {
+          if (sessionKind === 'control') throw new RpcError(-32601, 'run.input not allowed on control session');
           strict(p, ['input_id', 'text']);
           if (typeof p.input_id !== 'string' || typeof p.text !== 'string') throw new RpcError(-32602, 'invalid input');
           if (inputs.has(p.input_id)) { if (inputs.get(p.input_id) !== p.text) throw new RpcError(-32007, 'input_conflict'); result = { accepted: true, duplicate: true }; break; }
@@ -320,8 +326,9 @@ lines.on('line', line => {
           inputs.set(p.input_id, p.text); result = { accepted: true, duplicate: false };
           send({ jsonrpc: '2.0', id, result }); inputResolve?.(); return;
         }
-        case 'run.complete': strict(p, []); if (!waiting) throw new RpcError(-32004, 'not waiting'); send({ jsonrpc: '2.0', id, result: { accepted: true } }); finish('completed'); return;
+        case 'run.complete': if (sessionKind === 'control') throw new RpcError(-32601, 'run.complete not allowed on control session'); strict(p, []); if (!waiting) throw new RpcError(-32004, 'not waiting'); send({ jsonrpc: '2.0', id, result: { accepted: true } }); finish('completed'); return;
         case 'run.cancel': {
+          if (sessionKind === 'control') throw new RpcError(-32601, 'run.cancel not allowed on control session');
           strict(p, ['reason', 'grace_s']);
           const graceS = typeof p.grace_s === 'number' && p.grace_s > 0 ? p.grace_s : 1;
           send({ jsonrpc: '2.0', id, result: { accepted: true } });

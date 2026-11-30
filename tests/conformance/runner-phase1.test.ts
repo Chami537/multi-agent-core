@@ -156,17 +156,21 @@ export function definePhase1ConformanceSuite(
 
     it('RC-03: rejects capabilities, validate, probe, and run.start before initialize with -32002', async () => {
       const adapter = createAdapter();
-      const s = track(adapter.spawn({ sessionKind: 'control' }));
+      const ctrl = track(adapter.spawn({ sessionKind: 'control' }));
       for (const [method, params] of [
         ['capabilities', {}],
         ['validate', { start: adapter.makeStart() }],
         ['probe', { level: 'auth' }],
-        ['run.start', adapter.makeStart()],
       ] as const) {
-        const reply = await s.rpc(method, params);
+        const reply = await ctrl.rpc(method, params);
         expect(reply.error?.code).toBe(-32002);
       }
-      expect(s.events).toHaveLength(0);
+      expect(ctrl.events).toHaveLength(0);
+
+      const runSess = track(adapter.spawn({ sessionKind: 'run' }));
+      const startReply = await runSess.rpc('run.start', adapter.makeStart());
+      expect(startReply.error?.code).toBe(-32002);
+      expect(runSess.events).toHaveLength(0);
     });
 
     it('RC-04: stdout framing is valid JSON-RPC 2.0, <= 1 MiB per line, and line-flushed before exit', async () => {
@@ -243,17 +247,19 @@ export function definePhase1ConformanceSuite(
 
     it('RC-06: strict command parsing rejects unknown fields with -32602 and emits no events', async () => {
       const adapter = createAdapter();
-      const s = track(adapter.spawn({ sessionKind: 'control' }));
-      await s.rpc('initialize', adapter.makeInit('control'));
+      const ctrl = track(adapter.spawn({ sessionKind: 'control' }));
+      await ctrl.rpc('initialize', adapter.makeInit('control'));
 
-      const vReply = await s.rpc('validate', { start: { ...adapter.makeStart(), unexpected_field: 1 } });
+      const vReply = await ctrl.rpc('validate', { start: { ...adapter.makeStart(), unexpected_field: 1 } });
       expect(vReply.error?.code).toBe(-32602);
       expect(vReply.error?.data?.unknown_fields).toContain('unexpected_field');
 
-      const sReply = await s.rpc('run.start', { ...adapter.makeStart(), unexpected_field: 1 });
+      const runSess = track(adapter.spawn({ sessionKind: 'run' }));
+      await runSess.rpc('initialize', adapter.makeInit('run'));
+      const sReply = await runSess.rpc('run.start', { ...adapter.makeStart(), unexpected_field: 1 });
       expect(sReply.error?.code).toBe(-32602);
       expect(sReply.error?.data?.unknown_fields).toContain('unexpected_field');
-      expect(s.events).toHaveLength(0);
+      expect(runSess.events).toHaveLength(0);
     });
 
     it('RC-07, RC-08, RC-09: validate and run.start enforce declared capabilities with zero native launches on rejection', async () => {
@@ -294,14 +300,17 @@ export function definePhase1ConformanceSuite(
         });
       }
 
+      const runReject = track(adapter.spawn({ sessionKind: 'run', env: probeStub.env }));
+      await runReject.rpc('initialize', adapter.makeInit('run'));
       for (const { start, rule } of rejections) {
         const vReply = await ctrl.rpc('validate', { start });
         expect(vReply.result).toMatchObject({ ok: false, violations: [{ rule }] });
-        const sReply = await ctrl.rpc('run.start', start);
+        const sReply = await runReject.rpc('run.start', start);
         expect(sReply.error?.code).toBe(-32005);
       }
       expect(Date.now() - t0).toBeLessThan(5_000);
       expect(ctrl.events).toHaveLength(0);
+      expect(runReject.events).toHaveLength(0);
       expect(probeStub.getLaunchCount()).toBe(0);
 
       // RC-09: validate-accepted start succeeds without -32005 and launches native stub once
@@ -362,6 +371,11 @@ export function definePhase1ConformanceSuite(
 
     it('RC-15 & RC-37: usage events are cumulative, streamed before completion, non-null only for reported fields, with exact basis', async () => {
       const adapter = createAdapter();
+      const ctrl = track(adapter.spawn({ sessionKind: 'control' }));
+      await ctrl.rpc('initialize', adapter.makeInit('control'));
+      const caps = (await ctrl.rpc('capabilities')).result as Record<string, any>;
+      if (!caps.features.usage.streaming) return;
+
       const s = track(adapter.spawn({ sessionKind: 'run' }));
       await s.rpc('initialize', adapter.makeInit('run'));
       const t0 = Date.now();
