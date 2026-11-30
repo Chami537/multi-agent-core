@@ -2575,6 +2575,38 @@ A1 没有「兼容模式」：实例不得为了旧客户端放行未分级的�
 
 **与 §3.1、§3.4 兼容性承诺的关系（待主管裁决）**：上表使 `0.2` 下原本合法的新建 run 请求，在实现 A1 的实例上被拒；`0.3` 的 RunSpec 也多了一个必填字段。[§3.1](#31-版本号) 规定 MINOR 只做加法（新增**可选**字段等），改语义要升 MAJOR。本草案按「实例策略收紧」处理这一点，理由是：在 v0.2 中，请求是否合法本来就取决于实例配置（项目降低 `max_level`、把禁止事项的 `enforcement` 提高到 `runtime` 之后，原本合法的请求同样以 `422` 被拒）；A1 的策略表也是实例配置；被接受的请求，执行语义不变。如果主管认定这属于改语义，A1 只能随下一个 MAJOR 发布，或者在那之前对 `0.2` 放行未分级的选型。后者等于给闸门留下一条绕过通道，本草案不采用。
 
+### 19.10 一致性用例
+
+准入闸门在服务端，因此 A1 的用例加入 Supervisor 一致性套件（[§17.1](#171-服务端一致性套件)），编号接续为 S-43–S-49。`RC-` 编号专指 Runner Protocol 套件，A1 不新增 `RC-` 用例（[§19.8](#198-与-runner-protocol-的关系无变更)）。本节只给出条目与验收口径，不规定实现。
+
+**套件前提**：后端是 fake runner（Runner Protocol §17），模型与强度目录按它的缺省声明，需要时用 `--caps` 覆盖。策略表由套件自带的测试配置给出。用例按生效规则的界参数化，不依赖具体数值：例如「档位低于该档 `tier.floor`」对每个存在这种档位的 `task_class` 各测一次。下文「没有副作用」指：没有 `run.created` 事件，没有新的或被修改的 run，没有台账条目，fake runner 的 `start` 调用计数不变。
+
+| ID | 覆盖项 | 判定 |
+|---|---|---|
+| S-43 | 选型缺失被拒 | (a) 按 `0.3` 提交缺少 `task_class` 的 RunSpec，经 O-06、O-09 各一次：返回 `422 validation_failed`，违规含 `MODEL_POLICY_UNCLASSIFIED`，`path` 为 `runs[i].task_class`，没有副作用；经 O-05：`200`、`ok: false`，含同一违规。(b) 缺 `model`、缺 `reasoning_effort` 各返回 `400 invalid_request`（`SCHEMA_INVALID`），没有副作用。(c) 用 `--caps` 让某个模型的 `efforts` 同时含 `default` 与阶梯取值，提交 `reasoning_effort: default`：违规含 `MODEL_POLICY_DEFAULT_INHERITED`；同时附带任何 override 仍被拒，违规中仍有这一条。(d) 按 `0.2` 声明提交带 run 的 O-06：`MODEL_POLICY_UNCLASSIFIED`；按 `0.2` 声明在 RunSpec 中带 `task_class`：`400 invalid_request`，`details.unknown_fields` 含它。(e) 对未分级的源 run（以 A1 之前的数据构造）`continue`、`overrides` 中没有 `task_class`：`MODEL_POLICY_UNCLASSIFIED`；该源 run 以环境类原因中断时，`auto_continue` 不为它自动接替 |
+| S-44 | 地板违规被拒 | (a) 档位低于 `tier.floor`，以别名和具体模型 ID 各提交一次：违规 `MODEL_POLICY_TIER_BELOW_FLOOR`，附加字段齐全且正确：`task_class`、`placement: primary`、`dimension: tier`、`value`、`bound` 等于生效规则、`override_bound: tier_floor`、`policy` 等于 `capabilities.model_policy` 的 `{id, version}`。(b) 强度低于 `effort.floor`：`MODEL_POLICY_EFFORT_BELOW_FLOOR`。(c) 同一 RunSpec 两个维度都低于地板：一次响应中两条违规。(d) 只有 `fallbacks[j]` 低于地板：`path` 为 `runs[i].fallbacks[j].model`，`placement: fallback:j`。(e) 策略表对某 runner 有 `runners` 细化时，同一选型按细化后的地板判定（对细化的 runner 与未细化的 runner 结果不同）。(f) `account: null`，候选账号中有一个账号上的档位低于地板：被拒。(g) 用 `PATCH` 把已准入的 run 降到地板以下：`422`，run 的原值与 `version` 不变。以上各情形都没有副作用 |
+| S-45 | 天花板违规被拒 | (a) 档位高于 `tier.ceiling`：`MODEL_POLICY_TIER_ABOVE_CEILING`；强度高于 `effort.ceiling`：`MODEL_POLICY_EFFORT_ABOVE_CEILING`；附加字段同 S-44。(b) 没有强度控制的模型（fake 的 `efforts: ["default"]`）：在 `uncontrolled_effort: deny` 的档以 `MODEL_POLICY_EFFORT_UNCONTROLLED` 被拒（`bound: null`）；在 `allow` 的档被准入，判定段 `result.effort` 为 `uncontrolled`，生效段强度结论为 `not_applicable`。(c) `continue` 的 `overrides` 把强度调到天花板以上：`422`，源 run 不变，没有新 run。(d) 批量调档 `effort_delta: +1` 使其中一个 run 越过天花板：该项 `skipped`（`reason: validation_failed`，附违规），同批其他项照常 `adjusted`。以上各情形中被拒的部分都没有副作用 |
+| S-46 | override 缺理由或无效被拒 | 越界的 RunSpec 带 `policy_override`，`bounds` 正确：(a) `override_reason` 缺失、为 `null`、为 `""`、为 `"   "` 四种情形都返回 `422`（不是 `400`），违规含 `MODEL_POLICY_OVERRIDE_REASON_REQUIRED`（`path` 以 `policy_override.override_reason` 结尾），并且仍含原来的越界违规。(b) `override_reason` 超过 500 字符：`400 invalid_request`（`SCHEMA_INVALID`）。(c) `bounds` 多列了一个没有越界的界：`MODEL_POLICY_OVERRIDE_INVALID`（`reason: redundant`），即使其余界正确。(d) 令牌没有 `decide` scope：`MODEL_POLICY_OVERRIDE_INVALID`（`reason: scope`）。(e) 用同一个幂等键补上理由重发：`409 idempotency_conflict`；同键同体重发：回放同一个 `422`，带 `Idempotent-Replayed: true`。以上各情形都没有副作用 |
+| S-47 | override 有理由放行，台账完整 | 越界的 RunSpec 带正确的 `bounds` 与非空理由，令牌有 `decide`：(a) 返回 `201`；run 的 `model_policy` 中，`task_class` 回显；`requested.placements` 等于请求原值（别名不展开）；`requested.policy_override` 原样；`policy_decision` 的 `outcome` 为 `admitted_with_override`、`operation` 为 `create`、`policy` 的 `{id, version, sha256}` 等于 `capabilities.model_policy`、`placements[].result` 标出越界方向、`overridden` 列出放行的界、`override.override_reason` 等于请求、`override.by` 是令牌主体、`carried_from` 为 `null`。界内的选型（不带 override）`outcome` 为 `admitted`、`override` 为 `null`。(b) 台账恰有一条 `kind: model_policy`、`stage: decision` 的条目，`data` 与 run 上的判定段一致；在提交事务中注入失败后，run 与该条目都不存在。(c) fake runner 回报生效值后，台账出现 `stage: effective` 的条目，与 run 上的生效段一致。(d) 沿用：不带 `policy_override` 地 `PATCH` 该 run 的 `priority`，返回 `200`，新判定的 `override.carried_from` 指向首次判定，`previous_decision_id` 正确；以缺少 `decide` 的令牌做同样的 `PATCH` 也返回 `200`；把选型 `PATCH` 回界内，返回 `200`，`override` 为 `null`，不报多余放行。(e) `continue` 产生的新 run，判定段的 `previous_decision_id` 指向源 run 的最近一次判定，override 被沿用。(f) 同键重发创建请求：回放同一响应，`decision_id` 不变，台账条目数不变 |
+| S-48 | 生效值与台账不符被抓 | 用 fake runner 场景（`model_effective`、`effort_effective`、`model_switch`）：(a) 生效模型与准入模型不同但在准入范围内：模型结论 `divergent`，发 `model_mismatch`，`detail.policy_check` 为 `divergent`，不发 `model_policy_breach`，run 照常结束。(b) 生效模型的档位越出准入范围：`out_of_policy`，发 `model_policy_breach`（`detail` 字段齐全），台账有 `stage: effective` 条目；生效规则为 `on_effective_breach: pause` 时，run 转 `paused`，`state_reason.code` 为 `model_policy_breach`，有 `wip_sha`，`paused_run` 审批打开，`action` 为 `paused`；为 `alert` 时 run 照常结束，`action` 为 `alerted`。(c) 生效模型既不是目录中任何模型的 `id`，也不在其 `aliases` 中：`out_of_policy`（`reason: uncatalogued`）；生效模型是准入模型的别名：`consistent`。(d) 强度（fake 声明 `effort_reporting: session`）：生效强度高于准入范围上限：强度结论 `out_of_policy`；回报的原生取值反向映射不到：`out_of_policy`（`reason: unmapped`）。(e) `model_unreported` 场景：段结束前为 `pending`，段结束后为 `unverified`；fake 声明的 `model_reporting` 不为 `none` 时发 `model_policy_unverified`，用 `--caps` 声明为 `none` 时不发；任何情况下 `effective` 都不是准入值，结论都不是 `consistent`。(f) 先一致、再经 `model_switch` 越界：run 结论为 `out_of_policy`；交互式 run 的第 2 段恢复一致，结论仍为 `out_of_policy`。(g) 经 override 放行的准入值被如实回报：`consistent`，不告警 |
+| S-49 | 策略表、不追溯、回放与审查分级 | (a) 策略表不合法（缺一个 `task_class`、`floor` 高于 `ceiling`、`effort` 取 `default`、`runners` 的键不是已登记的 runner、含未知字段），或者没有策略表：实例不启动。(b) 运行中加载合法新表：`model_policy.version` 加 1，`sha256` 按 JCS 重算一致，`ETag` 变化，发 `capabilities.changed`（`changed.fields` 含 `model_policy`）；加载不合法新表：原表保留，发 `alert`（kind `model_policy_rejected`）。(c) 新表收紧后，已准入的排队 run 的状态与判定段不变（`policy.version` 仍是旧值），照常开工；对它 `PATCH` 时按新表判定。(d) 旧表下被拒的请求，在新表放宽后用同一个键重试，仍回放原来的 `422`；旧表下创建的任务，在新表收紧后同体 `client_ref` 重发，返回 `200`、`Client-Ref-Replayed: true` 与原判定，而不是 `422`。(e) review run 的 `task_class` 低于被审 run：创建成功（`201`），`warnings` 含 `REVIEW_CLASS_BELOW_SUBJECT`，并记入台账 |
+
+S-15（[§7.5](#75-校验规则) 每条规则至少一个正例和一个反例）的范围扩展到 §19.4 的全部 `MODEL_POLICY_*` 规则。声明支持 `0.3` 的实例，「完整一致」的判定范围是 S-01–S-49。
+
+**分阶段归属**（按 [§17.4](#174-分阶段一致性子集) 的子场景规则；A1 实现于 Phase 2B）：
+
+| 阶段 | A1 用例与子场景 |
+|---|---|
+| Phase 2（A1 实现时） | S-43；S-44；S-45 (a)–(c)；S-46；S-47 (a)、(d)–(f)，以及 (b)、(c) 中经 run 资源核对的部分；S-48（告警与事件经 JSON 补收页检查）；S-49 (a)–(d) |
+| Phase 3 | S-45 (d)（批量调档） |
+| Phase 4 | S-47 (b)、(c) 中经 O-30 读取台账条目的部分；S-49 (e)（审查角色）；`GET /v0/usage` 的 `group_by=task_class` |
+
+**客户端合规**（追加到 [§17.2](#172-客户端合规清单)）：
+
+| ID | 要求 |
+|---|---|
+| C-12 | 每个 run 按 §19.2 的判定口径给出 `task_class`，不按 `level` 或 `role` 推定；不对有强度控制的模型使用 `default`；override 只用于确有理由的个别例外，理由写明为什么界内的选型不够（或为什么必须更低），不把 override 当作常规选档手段；不把生效段的 `pending` 或 `unverified` 当作一致；对 `model_policy_breach` 告警和因它暂停的 run 作出处置或留痕 |
+
 ## 附录 A：端到端示例
 
 开发 → 交叉审查 → 返工新 run → 再审 → 主管裁决 → 关闭任务（计划 Phase 4 验收闭环）。请求头省略 `Authorization` 与 `Supervisor-Protocol`。
