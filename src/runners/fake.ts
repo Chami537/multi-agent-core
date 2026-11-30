@@ -77,6 +77,13 @@ function step(): boolean {
   steps++; workStarted = true; usage = { ...usage, steps, turns, completeness: 'partial' }; event('usage', usage); return true;
 }
 async function execute(index = 0): Promise<void> {
+  const stub = process.env.MAC_FAKE_NATIVE_STUB;
+  if (stub && !script.steps.some(s => s.op === 'native_crash')) {
+    await new Promise<void>(resolve => {
+      const child = trackChild(spawn(process.execPath, [stub], { stdio: 'ignore', env: process.env }));
+      child.once('exit', () => resolve());
+    });
+  }
   if (!script.steps.some(s => s.op === 'step') && !step()) return;
   for (let i = index; i < script.steps.length && !finished; i++) {
     const op = script.steps[i]!;

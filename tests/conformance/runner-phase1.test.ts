@@ -65,6 +65,66 @@ afterEach(async () => {
   }
 });
 
+export function assertCapabilitiesConsistent(caps: Record<string, any>, expectedRunnerId?: string): void {
+  expect(caps.runner).toMatchObject({
+    ...(expectedRunnerId ? { id: expectedRunnerId } : { id: expect.any(String) }),
+    name: expect.any(String),
+    impl_version: expect.any(String),
+  });
+  expect(caps.account).toMatchObject({ id: expect.any(String), status: expect.any(String) });
+
+  expect(typeof caps.features.read_only.enforceable).toBe('boolean');
+  expect(typeof caps.features.usage.streaming).toBe('boolean');
+  expect(['exact', 'best_effort', 'none']).toContain(caps.features.usage.final_receipt);
+  if (caps.features.usage.streaming) {
+    expect(caps.features.usage.final_receipt).not.toBe('none');
+  }
+  expect(Array.isArray(caps.features.usage.fields)).toBe(true);
+  expect(typeof caps.features.usage.native_cost).toBe('boolean');
+  expect(typeof caps.features.cancel.control_message).toBe('boolean');
+  expect(Number.isInteger(caps.features.cancel.grace_s)).toBe(true);
+  expect(caps.features.cancel.grace_s).toBeGreaterThanOrEqual(1);
+  expect(caps.features.cancel.grace_s).toBeLessThanOrEqual(60);
+
+  const interaction = caps.features.interaction;
+  expect(Array.isArray(interaction.modes)).toBe(true);
+  expect(interaction.modes).toContain('autonomous');
+  for (const m of interaction.modes as unknown[]) {
+    expect(['autonomous', 'interactive']).toContain(m);
+  }
+  expect(['none', 'stdin', 'resume']).toContain(interaction.input);
+  const autonomousOnly = interaction.modes.length === 1 && interaction.modes[0] === 'autonomous';
+  expect(interaction.input === 'none').toBe(autonomousOnly);
+  expect(interaction.holds_slot_while_waiting).toBe(interaction.input === 'stdin');
+  expect(typeof interaction.mid_turn_input).toBe('boolean');
+  if (interaction.mid_turn_input) {
+    expect(interaction.input).toBe('stdin');
+  }
+  expect(['per_event', 'session', 'none']).toContain(caps.features.model_reporting);
+  expect(['per_event', 'session', 'none']).toContain(caps.features.effort_reporting);
+
+  expect(Array.isArray(caps.models)).toBe(true);
+  expect(caps.models.length).toBeGreaterThan(0);
+  for (const model of caps.models) {
+    expect(typeof model.id).toBe('string');
+    const efforts = model.efforts as { effort: string; native: string }[];
+    const effortKeys = efforts.map(e => e.effort);
+    const nativeKeys = efforts.map(e => e.native);
+    expect(new Set(effortKeys).size).toBe(effortKeys.length);
+    expect(new Set(nativeKeys).size).toBe(nativeKeys.length);
+    expect(effortKeys).toContain(model.default_effort);
+  }
+
+  expect(caps.probe).toMatchObject({ levels: expect.any(Array), components: expect.any(Array) });
+  if ((caps.probe.components as unknown[]).includes('gateway')) {
+    expect(caps.probe.levels).toContain('gateway');
+  }
+  expect(caps.conformance).toMatchObject({
+    native_override: expect.any(Boolean),
+    scenarios: expect.any(Boolean),
+  });
+}
+
 export function definePhase1ConformanceSuite(
   name: string,
   createAdapter: () => RunnerAdapter,
@@ -162,45 +222,23 @@ export function definePhase1ConformanceSuite(
       const s = track(adapter.spawn({ sessionKind: 'control' }));
       await s.rpc('initialize', adapter.makeInit('control'));
       const caps = (await s.rpc('capabilities')).result as Record<string, any>;
-      expect(caps.runner).toMatchObject({
-        id: adapter.id,
-        name: expect.any(String),
-        impl_version: expect.any(String),
-      });
-      expect(caps.account).toMatchObject({ id: expect.any(String), status: expect.any(String) });
+      assertCapabilitiesConsistent(caps, adapter.id);
 
-      expect(typeof caps.features.read_only.enforceable).toBe('boolean');
-      expect(typeof caps.features.usage.streaming).toBe('boolean');
-      expect(Array.isArray(caps.features.usage.fields)).toBe(true);
-      expect(typeof caps.features.usage.native_cost).toBe('boolean');
-      expect(typeof caps.features.cancel.control_message).toBe('boolean');
-      expect(Number.isInteger(caps.features.cancel.grace_s)).toBe(true);
-      expect(caps.features.cancel.grace_s).toBeGreaterThanOrEqual(1);
-      expect(caps.features.cancel.grace_s).toBeLessThanOrEqual(60);
-
-      const interaction = caps.features.interaction;
-      expect(Array.isArray(interaction.modes)).toBe(true);
-      expect(interaction.holds_slot_while_waiting).toBe(interaction.input === 'stdin');
-      expect(typeof interaction.mid_turn_input).toBe('boolean');
-      expect(['per_event', 'session', 'final', 'none']).toContain(caps.features.effort_reporting);
-
-      expect(Array.isArray(caps.models)).toBe(true);
-      expect(caps.models.length).toBeGreaterThan(0);
-      for (const model of caps.models) {
-        expect(typeof model.id).toBe('string');
-        const efforts = model.efforts as { effort: string; native: string }[];
-        const effortKeys = efforts.map(e => e.effort);
-        const nativeKeys = efforts.map(e => e.native);
-        expect(new Set(effortKeys).size).toBe(effortKeys.length);
-        expect(new Set(nativeKeys).size).toBe(nativeKeys.length);
-        expect(effortKeys).toContain(model.default_effort);
+      // Negative self-checks: contradictory capability combinations must be rejected
+      const clone = () => structuredClone(caps);
+      const contradictions: Array<() => Record<string, any>> = [
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous'], input: 'stdin', holds_slot_while_waiting: true, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous'], input: 'resume', holds_slot_while_waiting: false, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous', 'interactive'], input: 'none', holds_slot_while_waiting: false, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous', 'interactive'], input: 'resume', holds_slot_while_waiting: true, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous', 'interactive'], input: 'stdin', holds_slot_while_waiting: false, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous', 'interactive'], input: 'resume', holds_slot_while_waiting: false, mid_turn_input: true }; return c; },
+        () => { const c = clone(); c.features.usage.streaming = true; c.features.usage.final_receipt = 'none'; return c; },
+        () => { const c = clone(); c.probe = { levels: ['auth'], components: ['auth', 'gateway'] }; return c; },
+      ];
+      for (const makeBad of contradictions) {
+        expect(() => assertCapabilitiesConsistent(makeBad())).toThrow();
       }
-
-      expect(caps.probe).toMatchObject({ levels: expect.any(Array), components: expect.any(Array) });
-      expect(caps.conformance).toMatchObject({
-        native_override: expect.any(Boolean),
-        scenarios: expect.any(Boolean),
-      });
     });
 
     it('RC-06: strict command parsing rejects unknown fields with -32602 and emits no events', async () => {
@@ -266,8 +304,8 @@ export function definePhase1ConformanceSuite(
       expect(ctrl.events).toHaveLength(0);
       expect(probeStub.getLaunchCount()).toBe(0);
 
-      // RC-09: validate-accepted start succeeds without -32005
-      const runSess = track(adapter.spawn({ sessionKind: 'run' }));
+      // RC-09: validate-accepted start succeeds without -32005 and launches native stub once
+      const runSess = track(adapter.spawn({ sessionKind: 'run', env: probeStub.env }));
       await runSess.rpc('initialize', adapter.makeInit('run'));
       const valid = adapter.makeScenarioStart(adapter.scenarios.ok());
       expect((await runSess.rpc('validate', { start: valid })).result?.ok).toBe(true);
@@ -275,6 +313,9 @@ export function definePhase1ConformanceSuite(
       expect(started.error).toBeUndefined();
       expect(started.result?.accepted).toBe(true);
       await assertSingleTerminal(runSess, 'completed');
+      if (adapter.supportsNativeOverride) {
+        expect(probeStub.getLaunchCount()).toBe(1);
+      }
     });
 
     it('conformance parameter is rejected with -32006 when MAC_CONFORMANCE is not 1', async () => {
