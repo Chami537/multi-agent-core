@@ -146,10 +146,11 @@ export class Runtime {
     const artifacts = join(r.runDir, 'artifacts'), scratch = join(r.runDir, 'scratch'), home = join(this.root, 'accounts', r.account);
     for (const directory of [artifacts, scratch, home]) mkdirSync(directory, { recursive: true, mode: 0o700 });
     const native = r.startResolution!.nativeEffort;
+    const previousNativeCumulative = isResume ? (r.segmentUsage[r.segment - 1]?.native_cumulative ?? null) : null;
     const start: StartParams = { run_id: id, segment: r.segment, prompt: { text: r.prompt, format: 'markdown' }, model: { id: r.model }, reasoning_effort: { effort: r.reasoningEffort, native },
       interaction: r.inputMode === 'none' ? 'autonomous' : 'interactive', workspace: { cwd: r.workspace, read_only: Boolean(r.readOnly), artifacts_dir: artifacts, scratch_dir: scratch, readonly_paths: [] },
       limits: { max_steps: r.maxSteps === null ? null : r.maxSteps - r.previousSteps, total_s: r.timeouts.total_s === null ? null : Math.max(0, r.timeouts.total_s - r.clocks.totalMs / 1000), idle_s: r.timeouts.idle_s }, forbidden: r.forbidden ?? [],
-      resume: isResume && message && r.resumeToken ? { token: r.resumeToken, input: { input_id: message.id, text: message.text }, usage_baseline: null } : null,
+      resume: isResume && message && r.resumeToken ? { token: r.resumeToken, input: { input_id: message.id, text: message.text }, usage_baseline: previousNativeCumulative === null ? null : structuredClone(previousNativeCumulative) } : null,
       raw_dir: null, conformance: null };
     this.host.launch({ runDir: r.runDir, segment: r.segment, token: r.intent!.launchToken,
       command: [process.execPath, fileURLToPath(new URL('../runners/fake.js', import.meta.url)), ...(r.inputMode === 'resume' ? ['--resume'] : [])],

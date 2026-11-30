@@ -95,4 +95,26 @@ describe('real shim + fake runner',()=>{
    const rt=makeRuntime();expect(()=>rt.create({workspace:workspace(rt),...options} as never)).toThrow();expect(rt.store.list()).toHaveLength(0);
  });
  it('rejects Phase 4 role values instead of accepting them silently',()=>{const rt=makeRuntime();expect(()=>rt.create({workspace:workspace(rt),role:'review'})).toThrow('not_implemented');expect(rt.store.list()).toHaveLength(0);});
+ it('resume passes previous segment native_cumulative as usage_baseline in non-conformance runtime mode',async()=>{
+  const rt=makeRuntime();
+  const launches: Array<Parameters<typeof rt.host.launch>[0]>=[];
+  const origLaunch=rt.host.launch.bind(rt.host);
+  rt.host.launch=req=>{launches.push(req);return origLaunch(req);};
+  const r=rt.create({workspace:workspace(rt),inputMode:'resume',prompt:prompt(JSON.stringify({schema:'mac.fake-scenario/0.2',steps:[
+   {op:'step'},{op:'usage',input_tokens:120,output_tokens:30,cache_read_tokens:5,cache_write_tokens:2},{op:'await_input'},
+   {op:'step'},{op:'usage',input_tokens:155,output_tokens:42,cache_read_tokens:8,cache_write_tokens:2},{op:'complete'},
+  ]}))});
+  rt.start(r.id);
+  const waiting=await state(rt,r.id,'waiting');
+  const prevCumulative=waiting.segmentUsage['1']?.native_cumulative;
+  expect(prevCumulative).toEqual({input_tokens:120,output_tokens:30,cache_read_tokens:5,cache_write_tokens:2,extra:{}});
+  rt.message(r.id,'msg-2','continue');
+  rt.start(r.id);
+  const done=await state(rt,r.id,'done');
+  expect(launches).toHaveLength(2);
+  expect(launches[1]!.start.conformance).toBeNull();
+  expect(launches[1]!.start.resume?.usage_baseline).toEqual(prevCumulative);
+  expect(done.segmentUsage['2']).toMatchObject({input_tokens:35,output_tokens:12,cache_read_tokens:3,cache_write_tokens:0,completeness:'exact'});
+  expect(done.usage).toMatchObject({input_tokens:155,output_tokens:42,cache_read_tokens:8,cache_write_tokens:2,steps:2,completeness:'exact'});
+ });
 });

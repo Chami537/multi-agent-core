@@ -65,10 +65,9 @@ function reportEffort(): Record<string, unknown> {
   return { requested: params.reasoning_effort.effort, requested_native: params.reasoning_effort.native,
     effective, effective_native: effective === null ? null : mapping[effective] ?? null, effective_source: effective === null ? 'unknown' : 'native_reported' };
 }
-function finish(outcome: Finished['outcome'], error: Finished['error'] = null, message: string | null = null, token: string | null = null, nativeExit: { code: number | null; signal: string | null } = { code: 0, signal: null }): void {
-  if (finished || !started) return;
+function buildUsage(completeness: 'partial' | 'exact'): typeof usage {
   const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
-  const nativeScope: 'segment' | 'session' | 'unknown' = mode === 'resume' && params.conformance !== null ? 'session' : usage.basis.native_scope;
+  const nativeScope: 'segment' | 'session' | 'unknown' = mode === 'resume' ? 'session' : usage.basis.native_scope;
   const nativeCumulative = nativeScope === 'session'
     ? {
         input_tokens: usage.input_tokens,
@@ -78,11 +77,11 @@ function finish(outcome: Finished['outcome'], error: Finished['error'] = null, m
         extra: usage.extra,
       }
     : null;
-  let finalUsage = {
+  const finalUsage = {
     ...usage,
     steps,
     turns,
-    completeness: 'exact' as 'exact' | 'partial' | 'unknown',
+    completeness: completeness as 'exact' | 'partial' | 'unknown',
     basis: { ...usage.basis, native_scope: nativeScope },
     native_cumulative: nativeCumulative,
   };
@@ -115,6 +114,12 @@ function finish(outcome: Finished['outcome'], error: Finished['error'] = null, m
       }
     }
   }
+  return finalUsage;
+}
+function finish(outcome: Finished['outcome'], error: Finished['error'] = null, message: string | null = null, token: string | null = null, nativeExit: { code: number | null; signal: string | null } = { code: 0, signal: null }): void {
+  if (finished || !started) return;
+  const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
+  const finalUsage = buildUsage('exact');
   usage = finalUsage;
   event('run.finished', { outcome, error, work_started: workStarted, final_message: message, usage, model: reportModel(), reasoning_effort: reportEffort(), steps, turns, resume_token: token, native_session_id: nativeSessionId, native_exit: nativeExit } satisfies Finished);
   finished = true; waiting = false; inputResolve?.();
@@ -123,7 +128,7 @@ function step(): boolean {
   if (params.limits.max_steps !== null && steps >= params.limits.max_steps) {
     finish('failed', { code: 'step_limit_reached', category: 'budget', retryable: false, scope: 'run', message: 'model invocation limit', evidence: { source: 'fake.step' } }); return false;
   }
-  steps++; workStarted = true; usage = { ...usage, steps, turns, completeness: 'partial' }; event('usage', usage); return true;
+  steps++; workStarted = true; usage = { ...usage, steps, turns, completeness: 'partial' }; event('usage', buildUsage('partial')); return true;
 }
 async function execute(index = 0): Promise<void> {
   const stub = process.env.MAC_FAKE_NATIVE_STUB;
@@ -147,7 +152,7 @@ async function execute(index = 0): Promise<void> {
       }
       case 'usage':
         for (const key of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'] as const) if (op[key] !== undefined) usage[key] = op[key] as number | null;
-        usage.extra = op.extra as Record<string, unknown> ?? {}; usage.steps = steps; usage.turns = turns; usage.completeness = 'partial'; event('usage', usage); break;
+        usage.extra = op.extra as Record<string, unknown> ?? {}; usage.steps = steps; usage.turns = turns; usage.completeness = 'partial'; event('usage', buildUsage('partial')); break;
       case 'sleep': await delay(Number(op.ms)); break;
       case 'await_input':
         turns++; event('turn.completed', { turn: turns, stop_reason: 'end_turn' });
