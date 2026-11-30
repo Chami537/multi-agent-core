@@ -2495,6 +2495,16 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 2. **下发**：Runner Protocol 要求端点把 `model.id` 与强度的原生取值原样传给原生工具（Runner Protocol §9.2），本地配置不能替换它们。
 3. **运行**：原生工具若仍按本地配置运行，回报值与准入值不符，按本节判为 `divergent` 或 `out_of_policy` 并处置。runner 不能回报的维度如实记为 `unverified`，不推定一致。
 
+### 19.8 与 Runner Protocol 的关系：无变更
+
+A1 **不修改** [Runner Protocol](runner-protocol.md)：条款、能力声明、事件、错误码、一致性用例（RC-01–RC-54）与准入规则都不变，A1 不新增 RC 用例。理由如下：
+
+1. **核对只消费已有义务**：§19.7 用到的输入都是 Runner Protocol 已规定的回报义务。实际生效值只能来自原生证据，没有证据时为 `null`、来源为 `unknown`（Runner Protocol §11.4）；生效值变化或首次得知时必须发 `model.changed`（§10.2）；回报能力经 `model_reporting`、`effort_reporting` 如实声明（§6.2），并由 RC-16、RC-17、RC-18、RC-46 核验。宿主据此就能得出 §19.7 的全部结论。
+2. **继承本地缺省的通道在上游关闭**：端点在 `effort: default` 时不传强度参数（Runner Protocol §9.2），这是原生工具按本地配置自选强度的唯一协议内通道。A1 在准入时以 `MODEL_POLICY_DEFAULT_INHERITED` 关闭它，不需要改变端点行为。显式给出的模型与强度必须原样下发，这一义务已在 §9.2 中。
+3. **不把回报改为必选**：强制所有 runner 回报实际生效值，会把不能回报的 runner（比如 `model_reporting: none` 的 Antigravity）排除在准入之外，或者逼它虚报，违反「不得虚报」（P1）。A1 改为在 Supervisor 侧如实记 `unverified`，并只对声明了回报、却没有回报的目标告警。
+
+收紧回报义务不是 A1 的必要条件，本增补不做。
+
 ## 附录 A：端到端示例
 
 开发 → 交叉审查 → 返工新 run → 再审 → 主管裁决 → 关闭任务（计划 Phase 4 验收闭环）。请求头省略 `Authorization` 与 `Supervisor-Protocol`。
