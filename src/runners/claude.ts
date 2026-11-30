@@ -107,7 +107,7 @@ function launch(s: StartParams, sessionId: string): void {
   });
 }
 // SIGTERM, run.cancel and stdin EOF are the same cancellation (§9.5): TERM the native, KILL its tree
-// before the declared grace ends, then report cancelled with the usage collected so far.
+// before the declared grace ends, then report cancelled with the usage collected so far and exit 0.
 function cancel(graceMs: number): void {
   if (!started || finished || cancelling) return;
   cancelling = true;
@@ -196,7 +196,7 @@ lines.on('line', line => {
           strict(p, ['reason', 'grace_s']);
           if (!started) throw new RpcError(-32004, 'no run');
           const requested = typeof p.grace_s === 'number' && p.grace_s > 0 ? Math.min(p.grace_s, graceS) : graceS;
-          send({ jsonrpc: '2.0', id, result: { accepted: true } }); cancel(requested * 1000); return;
+          send({ jsonrpc: '2.0', id, result: { accepted: true } }); exitWhenFinished = true; cancel(requested * 1000); return;
         }
         case 'shutdown': strict(p, []); send({ jsonrpc: '2.0', id, result: {} }); exit(0); return;
         default: throw new RpcError(-32601, 'method not found');

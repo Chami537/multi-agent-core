@@ -386,7 +386,7 @@ describe('Claude bridge process over the native stub', () => {
     expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: token, native_session_id: token, usage: { native_cumulative: null, basis: { native_scope: 'segment' } } });
   });
 
-  it('RC-28: run.cancel kills a native that ignores SIGTERM inside the grace period and leaves the group empty', async () => {
+  it('RC-28: run.cancel kills a native that ignores SIGTERM inside the grace period, exits 0 on its own, and leaves the group empty', async () => {
     const s = bridge();
     await s.rpc('initialize', init);
     await s.rpc('run.start', runStart('cancel_ignored'));
@@ -397,10 +397,10 @@ describe('Claude bridge process over the native stub', () => {
     const t0 = Date.now();
     expect((await s.rpc('run.cancel', { reason: 'supervisor', grace_s: 2 })).result).toEqual({ accepted: true });
     const fin = await finished(s);
+    // §9.5: after run.cancel the endpoint reports and exits 0 by itself; the host does not close stdin.
+    expect((await s.waitForExit()).code).toBe(0);
     expect(Date.now() - t0).toBeLessThan(2_000);
     expect(fin).toMatchObject({ outcome: 'cancelled', error: null, native_exit: { code: null, signal: 'SIGKILL' }, usage: { completeness: 'partial', input_tokens: 2 } });
-    s.closeStdin();
-    expect((await s.waitForExit()).code).toBe(0);
     expect(s.isGroupAlive()).toBe(false);
     frames(s);
   });
