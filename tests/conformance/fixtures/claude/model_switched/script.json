@@ -1,0 +1,14 @@
+{
+  "steps": [
+    {
+      "op": "replay"
+    },
+    {
+      "op": "exit",
+      "code": 0
+    }
+  ],
+  "vars": {
+    "<switched-model>": "claude-sonnet-5-5"
+  }
+}

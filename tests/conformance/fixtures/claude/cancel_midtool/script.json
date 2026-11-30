@@ -1,0 +1,7 @@
+{
+  "steps": [
+    {"op": "replay", "from": 0, "to": 2},
+    {"op": "hang"}
+  ],
+  "on_sigterm": {"from": 2, "to": 3, "exit": 143}
+}

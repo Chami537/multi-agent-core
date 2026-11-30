@@ -1,0 +1,13 @@
+{
+  "steps": [
+    {
+      "op": "ignore_sigterm"
+    },
+    {
+      "op": "replay"
+    },
+    {
+      "op": "hang"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "steps": [
+    {
+      "op": "replay",
+      "from": 0,
+      "to": 1
+    },
+    {
+      "op": "spawn_orphan",
+      "detached": false,
+      "ms": 60000
+    },
+    {
+      "op": "spawn_orphan",
+      "detached": true,
+      "ms": 60000
+    },
+    {
+      "op": "sleep",
+      "ms": 600
+    },
+    {
+      "op": "replay",
+      "from": 1
+    },
+    {
+      "op": "exit",
+      "code": 0
+    }
+  ]
+}
