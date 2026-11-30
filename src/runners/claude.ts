@@ -22,6 +22,7 @@ for (let argv = process.argv.slice(2), i = 0; i < argv.length; i++) {
 }
 const env = process.env;
 let initialized = false, started = false, finished = false, cancelling = false, exitWhenFinished = false;
+let sessionKind: 'control' | 'run' = env.MAC_SESSION_KIND === 'run' ? 'run' : 'control';
 let seq = 0, nativeVersion: string | null = null, params: StartParams | null = null, translator: Translator | null = null;
 let child: ChildProcessWithoutNullStreams | null = null, spawnError: string | null = null, stderrTail = '';
 let rawFd: number | null = env.MAC_RAW_FD === '3' ? 3 : null;
@@ -142,6 +143,7 @@ function lookupVersion(): string | null {
   } catch { return null; }
 }
 
+const runMethods = ['run.start', 'run.input', 'run.complete', 'run.cancel'];
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', line => {
   if (finished) return; // run.finished is the final protocol message.
@@ -159,10 +161,13 @@ lines.on('line', line => {
       if (!Array.isArray(p.protocol_versions) || !p.protocol_versions.includes('0.2')) {
         send({ jsonrpc: '2.0', id, error: { code: -32001, message: 'version unsupported', data: { supported: ['0.2'] } } }); process.exitCode = 64; lines.close(); process.stdin.destroy(); return;
       }
+      if (p.session_kind === 'control' || p.session_kind === 'run') sessionKind = p.session_kind;
       nativeVersion = lookupVersion();
       initialized = true; result = { protocol_version: '0.2', runner: { ...capabilities(env, nativeVersion).runner as object }, extensions: [] };
     } else {
       if (!initialized) throw new RpcError(-32002, 'not initialized');
+      // One process carries one session (§3.1): the run.* methods exist only on a run session.
+      if (sessionKind === 'control' && runMethods.includes(request.method)) throw new RpcError(-32601, `${request.method} not allowed on control session`);
       switch (request.method) {
         case 'capabilities': strict(p, []); result = capabilities(env, nativeVersion); break;
         case 'validate': {

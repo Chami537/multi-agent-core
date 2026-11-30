@@ -479,6 +479,16 @@ describe('Claude bridge process over the native stub', () => {
     expect(ok.events).toHaveLength(0);
   });
 
+  it('RC-03: a control session refuses every run.* method with -32601 and never launches the native', async () => {
+    const log = join(scratch(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log], env: { MAC_SESSION_KIND: 'control' } });
+    await s.rpc('initialize', { ...init, session_kind: 'control' });
+    for (const [method, params] of [['run.start', runStart('ok_simple')], ['run.input', { input_id: 'x', text: 'y' }], ['run.complete', {}],
+      ['run.cancel', { reason: 'supervisor', grace_s: 1 }]] as const) expect((await s.rpc(method, params)).error?.code).toBe(-32601);
+    expect(s.events).toHaveLength(0);
+    expect(existsSync(log)).toBe(false);
+  });
+
   it('without MAC_CONFORMANCE=1 the override is ignored: a missing native binary is a runner_internal failure before work', async () => {
     const s = bridge({ conformance: false, env: { MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB) } });
     expect((await s.rpc('initialize', init)).result?.runner).toMatchObject({ id: 'claude', native_version: null });
