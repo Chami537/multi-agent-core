@@ -68,7 +68,7 @@ function reportEffort(): Record<string, unknown> {
 function finish(outcome: Finished['outcome'], error: Finished['error'] = null, message: string | null = null, token: string | null = null, nativeExit: { code: number | null; signal: string | null } = { code: 0, signal: null }): void {
   if (finished || !started) return;
   const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
-  const nativeScope: 'segment' | 'session' | 'unknown' = mode === 'resume' ? 'session' : usage.basis.native_scope;
+  const nativeScope: 'segment' | 'session' | 'unknown' = mode === 'resume' && params.conformance !== null ? 'session' : usage.basis.native_scope;
   const nativeCumulative = nativeScope === 'session'
     ? {
         input_tokens: usage.input_tokens,
