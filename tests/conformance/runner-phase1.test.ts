@@ -372,11 +372,19 @@ export function definePhase1ConformanceSuite(
 
       const fin = await assertSingleTerminal(s, 'completed');
 
-      const usages = s.events.filter(e => e.type === 'usage').map(e => e.data as unknown as Usage);
+      const usageEvents = s.events.filter(e => e.type === 'usage');
+      const usages = usageEvents.map(e => e.data as unknown as Usage);
       expect(usages.length).toBeGreaterThanOrEqual(2);
+      const startedTs = Date.parse(s.events.find(e => e.type === 'session.started')!.ts);
+      const finishedTs = Date.parse(s.events.find(e => e.type === 'run.finished')!.ts);
+      expect(Date.parse(usageEvents[0]!.ts) - startedTs).toBeLessThanOrEqual(30_000);
+      expect(finishedTs - Date.parse(usageEvents.at(-1)!.ts)).toBeLessThanOrEqual(30_000);
       for (let i = 1; i < usages.length; i++) {
         const prev = usages[i - 1]!;
         const curr = usages[i]!;
+        const dt = Date.parse(usageEvents[i]!.ts) - Date.parse(usageEvents[i - 1]!.ts);
+        const stepAdvanced = prev.steps !== null && curr.steps !== null && curr.steps > prev.steps;
+        expect(stepAdvanced || dt <= 30_000).toBe(true);
         if (prev.input_tokens !== null && curr.input_tokens !== null) {
           expect(curr.input_tokens).toBeGreaterThanOrEqual(prev.input_tokens);
         }
@@ -385,6 +393,12 @@ export function definePhase1ConformanceSuite(
         }
         if (prev.steps !== null && curr.steps !== null) {
           expect(curr.steps).toBeGreaterThanOrEqual(prev.steps);
+        }
+      }
+      if (fin.usage.steps !== null && fin.usage.steps > 0) {
+        const reportedSteps = new Set(usages.map(u => u.steps).filter((n): n is number => n !== null));
+        for (let stepNum = 1; stepNum <= fin.usage.steps; stepNum++) {
+          expect(reportedSteps.has(stepNum)).toBe(true);
         }
       }
 
@@ -597,20 +611,29 @@ export function definePhase1ConformanceSuite(
         {
           label: 'missing_baseline',
           baseline: null,
-          scenario: undefined,
-          expectedTokens: 0,
+          scenario: adapter.scenarios.resumeSegment({ inputTokens: 50, outputTokens: 10, steps: 1 }),
+          expectedInput: null as number | null,
+          expectedOutput: null as number | null,
+          expectedCompleteness: 'unknown' as const,
+          expectedReset: undefined as string[] | undefined,
         },
         {
           label: 'valid_baseline',
           baseline: { input_tokens: 100, output_tokens: 20, steps: 2 },
           scenario: adapter.scenarios.resumeSegment({ inputTokens: 130, outputTokens: 25, steps: 1 }),
-          expectedTokens: 130,
+          expectedInput: 30,
+          expectedOutput: 5,
+          expectedCompleteness: 'exact' as const,
+          expectedReset: undefined as string[] | undefined,
         },
         {
           label: 'counter_reset',
           baseline: { input_tokens: 100, output_tokens: 20, steps: 2 },
           scenario: adapter.scenarios.resumeSegment({ inputTokens: 15, outputTokens: 3, steps: 1 }),
-          expectedTokens: 15,
+          expectedInput: null as number | null,
+          expectedOutput: null as number | null,
+          expectedCompleteness: 'unknown' as const,
+          expectedReset: ['input_tokens', 'output_tokens'],
         },
         {
           label: 'session_change',
@@ -621,7 +644,10 @@ export function definePhase1ConformanceSuite(
             steps: 1,
             nativeSessionId: 'fake-new-session-2',
           }),
-          expectedTokens: 18,
+          expectedInput: null as number | null,
+          expectedOutput: null as number | null,
+          expectedCompleteness: 'unknown' as const,
+          expectedReset: undefined as string[] | undefined,
         },
       ];
 
@@ -636,8 +662,14 @@ export function definePhase1ConformanceSuite(
           resume: { token: fin1.resume_token!, input: { input_id: `r-${c.label}`, text: 'continue' }, usage_baseline: c.baseline },
         }));
         const fin2 = await assertSingleTerminal(s2, 'completed');
-        if (c.expectedTokens > 0) {
-          expect(fin2.usage.input_tokens).toBe(c.expectedTokens);
+        if (fin2.usage.basis.native_scope === 'session') {
+          expect(fin2.usage.input_tokens).toBe(c.expectedInput);
+          expect(fin2.usage.output_tokens).toBe(c.expectedOutput);
+          expect(fin2.usage.completeness).toBe(c.expectedCompleteness);
+          expect(fin2.usage.native_cumulative).not.toBeNull();
+          if (c.expectedReset) {
+            expect((fin2.usage.extra as Record<string, unknown>)?.usage_reset).toEqual(expect.arrayContaining(c.expectedReset));
+          }
         }
         for (const k of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'steps', 'turns', 'native_cost_usd'] as const) {
           const val = fin2.usage[k];

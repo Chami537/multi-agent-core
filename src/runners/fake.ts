@@ -11,6 +11,7 @@ const mode = process.argv.includes('--resume') ? 'resume' : 'stdin';
 let initialized = false, started = false, finished = false, waiting = false, ignoreTerm = false;
 let seq = 0, steps = 0, turns = 0, workStarted = false, inputResolve: (() => void) | null = null;
 let params: StartParams, script: Scenario, usage = emptyUsage();
+let previousNativeSessionId: string | null = null;
 const inputs = new Map<string, string>();
 const activeChildren = new Set<ChildProcess>();
 function trackChild(child: ChildProcess): ChildProcess {
@@ -65,8 +66,55 @@ function reportEffort(): Record<string, unknown> {
 }
 function finish(outcome: Finished['outcome'], error: Finished['error'] = null, message: string | null = null, token: string | null = null, nativeExit: { code: number | null; signal: string | null } = { code: 0, signal: null }): void {
   if (finished || !started) return;
-  usage = { ...usage, steps, turns, completeness: 'exact' };
   const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
+  const nativeScope: 'segment' | 'session' | 'unknown' = mode === 'resume' ? 'session' : usage.basis.native_scope;
+  const nativeCumulative = nativeScope === 'session'
+    ? {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        extra: usage.extra,
+      }
+    : null;
+  let finalUsage = {
+    ...usage,
+    steps,
+    turns,
+    completeness: 'exact' as 'exact' | 'partial' | 'unknown',
+    basis: { ...usage.basis, native_scope: nativeScope },
+    native_cumulative: nativeCumulative,
+  };
+  if (nativeScope === 'session' && params.resume && nativeCumulative) {
+    const base = params.resume.usage_baseline;
+    const keys = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'] as const;
+    if (base === null || nativeSessionId !== previousNativeSessionId) {
+      for (const k of keys) finalUsage[k] = null;
+      finalUsage.completeness = 'unknown';
+    } else {
+      const resetKeys: string[] = [];
+      for (const k of keys) {
+        const cur = nativeCumulative[k];
+        const b = base[k];
+        if (cur === null) {
+          finalUsage[k] = null;
+        } else if (b === null || b === undefined) {
+          finalUsage[k] = null;
+          finalUsage.completeness = 'unknown';
+        } else if (Number(cur) < Number(b)) {
+          finalUsage[k] = null;
+          resetKeys.push(k);
+          finalUsage.completeness = 'unknown';
+        } else {
+          finalUsage[k] = Number(cur) - Number(b);
+        }
+      }
+      if (resetKeys.length > 0) {
+        finalUsage.extra = { ...finalUsage.extra, usage_reset: resetKeys };
+      }
+    }
+  }
+  usage = finalUsage;
   event('run.finished', { outcome, error, work_started: workStarted, final_message: message, usage, model: reportModel(), reasoning_effort: reportEffort(), steps, turns, resume_token: token, native_session_id: nativeSessionId, native_exit: nativeExit } satisfies Finished);
   finished = true; waiting = false; inputResolve?.();
 }
@@ -102,7 +150,11 @@ async function execute(index = 0): Promise<void> {
       case 'sleep': await delay(Number(op.ms)); break;
       case 'await_input':
         turns++; event('turn.completed', { turn: turns, stop_reason: 'end_turn' });
-        if (mode === 'resume') { finish('awaiting_input', null, null, Buffer.from(JSON.stringify({ script, index: i + 1, turns })).toString('base64url')); return; }
+        if (mode === 'resume') {
+          const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
+          finish('awaiting_input', null, null, Buffer.from(JSON.stringify({ script, index: i + 1, turns, native_session_id: nativeSessionId })).toString('base64url'));
+          return;
+        }
         waiting = true; event('input.requested', { turn: turns, prompt_excerpt: op.prompt ?? null });
         await new Promise<void>(resolve => { inputResolve = resolve; }); inputResolve = null; waiting = false; break;
       case 'fail': if (typeof op.work_started === 'boolean') workStarted = op.work_started; finish('failed', op.error as Finished['error'] ?? { code: 'task_failed' }); return;
@@ -249,11 +301,11 @@ lines.on('line', line => {
           let index = 0;
           if (params.resume) {
             if (mode !== 'resume') throw new RpcError(-32005, 'resume unsupported');
-            const saved = JSON.parse(Buffer.from(params.resume.token, 'base64url').toString('utf8')) as { script: Scenario; index: number; turns: number };
+            const saved = JSON.parse(Buffer.from(params.resume.token, 'base64url').toString('utf8')) as { script: Scenario; index: number; turns: number; native_session_id?: string | null };
             if (!params.conformance?.scenario) {
               script = scenario(saved.script);
             }
-            index = saved.index; turns = saved.turns;
+            index = saved.index; turns = saved.turns; previousNativeSessionId = saved.native_session_id ?? `fake-${params.run_id}`;
           }
           const nativeSessionId = script.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
           started = true; send({ jsonrpc: '2.0', id, result: { accepted: true, native_session_id: nativeSessionId } });
