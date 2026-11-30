@@ -467,23 +467,26 @@ export function definePhase1ConformanceSuite(
       await ctrl.rpc('initialize', adapter.makeInit('control'));
       const caps = (await ctrl.rpc('capabilities')).result as Record<string, any>;
 
-      // run.cancel (works even when SIGTERM is ignored: RC-28)
+      // run.cancel with stubborn native child that ignores SIGTERM (RC-28)
       const s1 = track(adapter.spawn({ sessionKind: 'run' }));
       await s1.rpc('initialize', adapter.makeInit('run'));
-      await s1.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.ignoreTerm()));
+      await s1.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.cancelIgnored()));
       await s1.waitForEvent(e => e.type === 'usage');
       const tCancel = Date.now();
       const graceS = Math.min(2, Number(caps.features.cancel.grace_s ?? 1));
       const cancelReply = await s1.rpc('run.cancel', { reason: 'test', grace_s: graceS });
       expect(cancelReply.result?.accepted).toBe(true);
-      const fin1 = await assertSingleTerminal(s1, 'cancelled');
-      expect(Date.now() - tCancel).toBeLessThan(graceS * 1000 + 1000);
+      await s1.waitForExit(graceS * 1000 + 2_000);
+      const cancelElapsed = Date.now() - tCancel;
+      expect(cancelElapsed).toBeGreaterThanOrEqual(80);
+      expect(cancelElapsed).toBeLessThan(graceS * 1000 + 1_500);
+      const fin1 = assertTerminalEvents(s1.events, 'cancelled');
       expect(fin1.error).toBeNull();
-      expect(typeof fin1.work_started).toBe('boolean');
+      expect(fin1.work_started).toBe(true);
       expect(fin1.usage).toBeDefined();
       expect(fin1.model).toBeDefined();
       expect(fin1.reasoning_effort).toBeDefined();
-      expect(fin1.native_exit).toBeDefined();
+      expect(fin1.native_exit).toEqual({ code: null, signal: 'SIGKILL' });
       expect(s1.isGroupAlive()).toBe(false);
 
       // SIGTERM (RC-27 & RC-36 equivalence)

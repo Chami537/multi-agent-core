@@ -40,6 +40,7 @@ export interface AdapterScenarios {
   ok(): unknown;
   okSlow(seconds: number): unknown;
   ignoreTerm(): unknown;
+  cancelIgnored(): unknown;
   interactive(turns: number): unknown;
   lineFlushProbe(): unknown;
   usageStream(): unknown;
@@ -101,7 +102,7 @@ export function createProcessSession(
   let stderr = '';
   let exited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(res => {
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
       exited = { code, signal };
       res(exited);
     });
@@ -178,6 +179,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     ok: () => 'ok',
     okSlow: seconds => `ok_slow:${seconds}`,
     ignoreTerm: () => 'ignore_term',
+    cancelIgnored: () => 'cancel_ignored',
     interactive: turns => `interactive:${turns}`,
     lineFlushProbe: () => ({
       schema: 'mac.fake-scenario/0.2',

@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { emptyUsage, type Finished, type StartParams } from '../core/types.js';
 import { scenario, type Scenario } from './scenarios.js';
@@ -12,6 +12,41 @@ let initialized = false, started = false, finished = false, waiting = false, ign
 let seq = 0, steps = 0, turns = 0, workStarted = false, inputResolve: (() => void) | null = null;
 let params: StartParams, script: Scenario, usage = emptyUsage();
 const inputs = new Map<string, string>();
+const activeChildren = new Set<ChildProcess>();
+function trackChild(child: ChildProcess): ChildProcess {
+  activeChildren.add(child);
+  child.once('exit', () => activeChildren.delete(child));
+  return child;
+}
+async function terminateActiveChildren(graceS: number): Promise<{ code: number | null; signal: string | null }> {
+  if (activeChildren.size === 0) return { code: 0, signal: null };
+  const children = [...activeChildren];
+  let lastExit: { code: number | null; signal: string | null } = { code: 0, signal: null };
+  const exitPromises = children.map(
+    c => new Promise<void>(resolve => {
+      if (c.exitCode !== null || c.signalCode !== null) {
+        lastExit = { code: c.exitCode, signal: c.signalCode };
+        return resolve();
+      }
+      c.once('exit', (code, signal) => {
+        lastExit = { code, signal };
+        resolve();
+      });
+    }),
+  );
+  for (const c of children) {
+    try { c.kill('SIGTERM'); } catch {}
+  }
+  const graceWaitMs = Math.max(100, Math.min(Math.floor(graceS * 500), 1000));
+  await Promise.race([Promise.all(exitPromises), delay(graceWaitMs)]);
+  if (activeChildren.size > 0) {
+    for (const c of activeChildren) {
+      try { c.kill('SIGKILL'); } catch {}
+    }
+    await Promise.all(exitPromises);
+  }
+  return lastExit;
+}
 function send(value: unknown): void { process.stdout.write(`${JSON.stringify(value)}\n`); }
 function event(type: string, data: unknown): void { if (!finished) send({ jsonrpc: '2.0', method: 'event', params: { seq: ++seq, ts: new Date().toISOString(), type, data } }); }
 function reportModel(): Record<string, unknown> {
@@ -66,8 +101,25 @@ async function execute(index = 0): Promise<void> {
       case 'fail': if (typeof op.work_started === 'boolean') workStarted = op.work_started; finish('failed', op.error as Finished['error'] ?? { code: 'task_failed' }); return;
       case 'complete': finish('completed', null, String(op.final_message ?? 'complete')); return;
       case 'ignore_sigterm': ignoreTerm = true; break;
-      case 'spawn_child':
-        spawn(process.execPath, ['-e', `process.on('SIGTERM',()=>{}); setTimeout(()=>{}, ${Number(op.sleep_ms ?? 60_000)})`], { stdio: 'ignore', env: {} }); break;
+      case 'spawn_child': {
+        const ready = op.wait_ready === true;
+        const child = trackChild(spawn(
+          process.execPath,
+          ['-e', `process.on('SIGTERM',()=>{});${ready ? "process.stdout.write('ready\\n');" : ''} setTimeout(()=>{}, ${Number(op.sleep_ms ?? 60_000)})`],
+          { stdio: ready ? ['ignore', 'pipe', 'ignore'] : 'ignore', env: {} },
+        ));
+        if (ready) {
+          await new Promise<void>(resolve => {
+            let buf = '';
+            child.stdout!.on('data', d => {
+              buf += d.toString('utf8');
+              if (buf.includes('ready')) resolve();
+            });
+            child.once('exit', () => resolve());
+          });
+        }
+        break;
+      }
       case 'crash': process.exit(Number(op.exit_code ?? 1)); break;
       case 'native_crash': {
         const stub = process.env.MAC_FAKE_NATIVE_STUB;
@@ -210,7 +262,18 @@ lines.on('line', line => {
           send({ jsonrpc: '2.0', id, result }); inputResolve?.(); return;
         }
         case 'run.complete': strict(p, []); if (!waiting) throw new RpcError(-32004, 'not waiting'); send({ jsonrpc: '2.0', id, result: { accepted: true } }); finish('completed'); return;
-        case 'run.cancel': strict(p, ['reason', 'grace_s']); send({ jsonrpc: '2.0', id, result: { accepted: true } }); finish('cancelled'); return;
+        case 'run.cancel': {
+          strict(p, ['reason', 'grace_s']);
+          const graceS = typeof p.grace_s === 'number' && p.grace_s > 0 ? p.grace_s : 1;
+          send({ jsonrpc: '2.0', id, result: { accepted: true } });
+          void (async () => {
+            const nativeExit = await terminateActiveChildren(graceS);
+            finish('cancelled', null, null, null, nativeExit);
+            lines.close();
+            process.stdin.destroy();
+          })();
+          return;
+        }
         default: throw new RpcError(-32601, 'not_implemented');
       }
     }
