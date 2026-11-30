@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { emptyUsage, type Finished, type StartParams } from '../core/types.js';
 import { scenario, type Scenario } from './scenarios.js';
@@ -9,9 +9,46 @@ if (unsupportedFlag) { process.stderr.write(`not_implemented: ${unsupportedFlag}
 const runner = { id: 'fake', name: 'Fake Runner', impl_version: '0.1.0', native_version: null };
 const mode = process.argv.includes('--resume') ? 'resume' : 'stdin';
 let initialized = false, started = false, finished = false, waiting = false, ignoreTerm = false;
+let sessionKind: 'control' | 'run' = process.env.MAC_SESSION_KIND === 'run' ? 'run' : 'control';
 let seq = 0, steps = 0, turns = 0, workStarted = false, inputResolve: (() => void) | null = null;
 let params: StartParams, script: Scenario, usage = emptyUsage();
+let previousNativeSessionId: string | null = null;
 const inputs = new Map<string, string>();
+const activeChildren = new Set<ChildProcess>();
+function trackChild(child: ChildProcess): ChildProcess {
+  activeChildren.add(child);
+  child.once('exit', () => activeChildren.delete(child));
+  return child;
+}
+async function terminateActiveChildren(graceS: number): Promise<{ code: number | null; signal: string | null }> {
+  if (activeChildren.size === 0) return { code: 0, signal: null };
+  const children = [...activeChildren];
+  let lastExit: { code: number | null; signal: string | null } = { code: 0, signal: null };
+  const exitPromises = children.map(
+    c => new Promise<void>(resolve => {
+      if (c.exitCode !== null || c.signalCode !== null) {
+        lastExit = { code: c.exitCode, signal: c.signalCode };
+        return resolve();
+      }
+      c.once('exit', (code, signal) => {
+        lastExit = { code, signal };
+        resolve();
+      });
+    }),
+  );
+  for (const c of children) {
+    try { c.kill('SIGTERM'); } catch {}
+  }
+  const graceWaitMs = Math.max(100, Math.min(Math.floor(graceS * 500), 1000));
+  await Promise.race([Promise.all(exitPromises), delay(graceWaitMs)]);
+  if (activeChildren.size > 0) {
+    for (const c of activeChildren) {
+      try { c.kill('SIGKILL'); } catch {}
+    }
+    await Promise.all(exitPromises);
+  }
+  return lastExit;
+}
 function send(value: unknown): void { process.stdout.write(`${JSON.stringify(value)}\n`); }
 function event(type: string, data: unknown): void { if (!finished) send({ jsonrpc: '2.0', method: 'event', params: { seq: ++seq, ts: new Date().toISOString(), type, data } }); }
 function reportModel(): Record<string, unknown> {
@@ -28,10 +65,62 @@ function reportEffort(): Record<string, unknown> {
   return { requested: params.reasoning_effort.effort, requested_native: params.reasoning_effort.native,
     effective, effective_native: effective === null ? null : mapping[effective] ?? null, effective_source: effective === null ? 'unknown' : 'native_reported' };
 }
+function buildUsage(completeness: 'partial' | 'exact'): typeof usage {
+  const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
+  const nativeScope: 'segment' | 'session' | 'unknown' = mode === 'resume' ? 'session' : usage.basis.native_scope;
+  const nativeCumulative = nativeScope === 'session'
+    ? {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        extra: usage.extra,
+      }
+    : null;
+  const finalUsage = {
+    ...usage,
+    steps,
+    turns,
+    completeness: completeness as 'exact' | 'partial' | 'unknown',
+    basis: { ...usage.basis, native_scope: nativeScope },
+    native_cumulative: nativeCumulative,
+  };
+  if (nativeScope === 'session' && params.resume && nativeCumulative) {
+    const base = params.resume.usage_baseline;
+    const keys = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'] as const;
+    if (base === null || nativeSessionId !== previousNativeSessionId) {
+      for (const k of keys) finalUsage[k] = null;
+      finalUsage.completeness = 'unknown';
+    } else {
+      const resetKeys: string[] = [];
+      for (const k of keys) {
+        const cur = nativeCumulative[k];
+        const b = base[k];
+        if (cur === null) {
+          finalUsage[k] = null;
+        } else if (b === null || b === undefined) {
+          finalUsage[k] = null;
+          finalUsage.completeness = 'unknown';
+        } else if (Number(cur) < Number(b)) {
+          finalUsage[k] = null;
+          resetKeys.push(k);
+          finalUsage.completeness = 'unknown';
+        } else {
+          finalUsage[k] = Number(cur) - Number(b);
+        }
+      }
+      if (resetKeys.length > 0) {
+        finalUsage.extra = { ...finalUsage.extra, usage_reset: resetKeys };
+      }
+    }
+  }
+  return finalUsage;
+}
 function finish(outcome: Finished['outcome'], error: Finished['error'] = null, message: string | null = null, token: string | null = null, nativeExit: { code: number | null; signal: string | null } = { code: 0, signal: null }): void {
   if (finished || !started) return;
-  usage = { ...usage, steps, turns, completeness: 'exact' };
   const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
+  const finalUsage = buildUsage('exact');
+  usage = finalUsage;
   event('run.finished', { outcome, error, work_started: workStarted, final_message: message, usage, model: reportModel(), reasoning_effort: reportEffort(), steps, turns, resume_token: token, native_session_id: nativeSessionId, native_exit: nativeExit } satisfies Finished);
   finished = true; waiting = false; inputResolve?.();
 }
@@ -39,9 +128,16 @@ function step(): boolean {
   if (params.limits.max_steps !== null && steps >= params.limits.max_steps) {
     finish('failed', { code: 'step_limit_reached', category: 'budget', retryable: false, scope: 'run', message: 'model invocation limit', evidence: { source: 'fake.step' } }); return false;
   }
-  steps++; workStarted = true; usage = { ...usage, steps, turns, completeness: 'partial' }; event('usage', usage); return true;
+  steps++; workStarted = true; usage = { ...usage, steps, turns, completeness: 'partial' }; event('usage', buildUsage('partial')); return true;
 }
 async function execute(index = 0): Promise<void> {
+  const stub = process.env.MAC_FAKE_NATIVE_STUB;
+  if (stub && !script.steps.some(s => s.op === 'native_crash')) {
+    await new Promise<void>(resolve => {
+      const child = trackChild(spawn(process.execPath, [stub], { stdio: 'ignore', env: process.env }));
+      child.once('exit', () => resolve());
+    });
+  }
   if (!script.steps.some(s => s.op === 'step') && !step()) return;
   for (let i = index; i < script.steps.length && !finished; i++) {
     const op = script.steps[i]!;
@@ -56,18 +152,39 @@ async function execute(index = 0): Promise<void> {
       }
       case 'usage':
         for (const key of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'] as const) if (op[key] !== undefined) usage[key] = op[key] as number | null;
-        usage.extra = op.extra as Record<string, unknown> ?? {}; usage.steps = steps; usage.turns = turns; usage.completeness = 'partial'; event('usage', usage); break;
+        usage.extra = op.extra as Record<string, unknown> ?? {}; usage.steps = steps; usage.turns = turns; usage.completeness = 'partial'; event('usage', buildUsage('partial')); break;
       case 'sleep': await delay(Number(op.ms)); break;
       case 'await_input':
         turns++; event('turn.completed', { turn: turns, stop_reason: 'end_turn' });
-        if (mode === 'resume') { finish('awaiting_input', null, null, Buffer.from(JSON.stringify({ script, index: i + 1, turns })).toString('base64url')); return; }
+        if (mode === 'resume') {
+          const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
+          finish('awaiting_input', null, null, Buffer.from(JSON.stringify({ script, index: i + 1, turns, native_session_id: nativeSessionId })).toString('base64url'));
+          return;
+        }
         waiting = true; event('input.requested', { turn: turns, prompt_excerpt: op.prompt ?? null });
         await new Promise<void>(resolve => { inputResolve = resolve; }); inputResolve = null; waiting = false; break;
       case 'fail': if (typeof op.work_started === 'boolean') workStarted = op.work_started; finish('failed', op.error as Finished['error'] ?? { code: 'task_failed' }); return;
       case 'complete': finish('completed', null, String(op.final_message ?? 'complete')); return;
       case 'ignore_sigterm': ignoreTerm = true; break;
-      case 'spawn_child':
-        spawn(process.execPath, ['-e', `process.on('SIGTERM',()=>{}); setTimeout(()=>{}, ${Number(op.sleep_ms ?? 60_000)})`], { stdio: 'ignore', env: {} }); break;
+      case 'spawn_child': {
+        const ready = op.wait_ready === true;
+        const child = trackChild(spawn(
+          process.execPath,
+          ['-e', `process.on('SIGTERM',()=>{});${ready ? "process.stdout.write('ready\\n');" : ''} setTimeout(()=>{}, ${Number(op.sleep_ms ?? 60_000)})`],
+          { stdio: ready ? ['ignore', 'pipe', 'ignore'] : 'ignore', env: {} },
+        ));
+        if (ready) {
+          await new Promise<void>(resolve => {
+            let buf = '';
+            child.stdout!.on('data', d => {
+              buf += d.toString('utf8');
+              if (buf.includes('ready')) resolve();
+            });
+            child.once('exit', () => resolve());
+          });
+        }
+        break;
+      }
       case 'crash': process.exit(Number(op.exit_code ?? 1)); break;
       case 'native_crash': {
         const stub = process.env.MAC_FAKE_NATIVE_STUB;
@@ -164,6 +281,9 @@ lines.on('line', line => {
       if (!Array.isArray(p.protocol_versions) || !p.protocol_versions.includes('0.2')) {
         send({ jsonrpc: '2.0', id, error: { code: -32001, message: 'version unsupported', data: { supported: ['0.2'] } } }); process.exitCode = 64; lines.close(); process.stdin.destroy(); return;
       }
+      if (p.session_kind === 'control' || p.session_kind === 'run') {
+        sessionKind = p.session_kind;
+      }
       initialized = true; result = { protocol_version: '0.2', runner, extensions: [] };
     } else {
       if (!initialized) throw new RpcError(-32002, 'not initialized');
@@ -183,6 +303,7 @@ lines.on('line', line => {
             : { level: 'auth', status: 'ok', billable: false, components: [{ id: 'auth', status: 'ok', detail: 'synthetic fake account', error: null }], observed: null, checked_at: new Date().toISOString() };
           break;
         case 'run.start': {
+          if (sessionKind === 'control') throw new RpcError(-32601, 'run.start not allowed on control session');
           if (started) throw new RpcError(-32003, 'already_started');
           validate(p); params = p as unknown as StartParams;
           const embedded = /```mac-fake\s*\n([\s\S]*?)```/.exec(params.prompt.text)?.[1]?.trim();
@@ -190,11 +311,11 @@ lines.on('line', line => {
           let index = 0;
           if (params.resume) {
             if (mode !== 'resume') throw new RpcError(-32005, 'resume unsupported');
-            const saved = JSON.parse(Buffer.from(params.resume.token, 'base64url').toString('utf8')) as { script: Scenario; index: number; turns: number };
+            const saved = JSON.parse(Buffer.from(params.resume.token, 'base64url').toString('utf8')) as { script: Scenario; index: number; turns: number; native_session_id?: string | null };
             if (!params.conformance?.scenario) {
               script = scenario(saved.script);
             }
-            index = saved.index; turns = saved.turns;
+            index = saved.index; turns = saved.turns; previousNativeSessionId = saved.native_session_id ?? `fake-${params.run_id}`;
           }
           const nativeSessionId = script.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
           started = true; send({ jsonrpc: '2.0', id, result: { accepted: true, native_session_id: nativeSessionId } });
@@ -202,6 +323,7 @@ lines.on('line', line => {
           void execute(index).catch(error => finish('failed', { code: 'runner_internal', message: String(error) })); return;
         }
         case 'run.input': {
+          if (sessionKind === 'control') throw new RpcError(-32601, 'run.input not allowed on control session');
           strict(p, ['input_id', 'text']);
           if (typeof p.input_id !== 'string' || typeof p.text !== 'string') throw new RpcError(-32602, 'invalid input');
           if (inputs.has(p.input_id)) { if (inputs.get(p.input_id) !== p.text) throw new RpcError(-32007, 'input_conflict'); result = { accepted: true, duplicate: true }; break; }
@@ -209,8 +331,20 @@ lines.on('line', line => {
           inputs.set(p.input_id, p.text); result = { accepted: true, duplicate: false };
           send({ jsonrpc: '2.0', id, result }); inputResolve?.(); return;
         }
-        case 'run.complete': strict(p, []); if (!waiting) throw new RpcError(-32004, 'not waiting'); send({ jsonrpc: '2.0', id, result: { accepted: true } }); finish('completed'); return;
-        case 'run.cancel': strict(p, ['reason', 'grace_s']); send({ jsonrpc: '2.0', id, result: { accepted: true } }); finish('cancelled'); return;
+        case 'run.complete': if (sessionKind === 'control') throw new RpcError(-32601, 'run.complete not allowed on control session'); strict(p, []); if (!waiting) throw new RpcError(-32004, 'not waiting'); send({ jsonrpc: '2.0', id, result: { accepted: true } }); finish('completed'); return;
+        case 'run.cancel': {
+          if (sessionKind === 'control') throw new RpcError(-32601, 'run.cancel not allowed on control session');
+          strict(p, ['reason', 'grace_s']);
+          const graceS = typeof p.grace_s === 'number' && p.grace_s > 0 ? p.grace_s : 1;
+          send({ jsonrpc: '2.0', id, result: { accepted: true } });
+          void (async () => {
+            const nativeExit = await terminateActiveChildren(graceS);
+            finish('cancelled', null, null, null, nativeExit);
+            lines.close();
+            process.stdin.destroy();
+          })();
+          return;
+        }
         default: throw new RpcError(-32601, 'not_implemented');
       }
     }
@@ -220,6 +354,20 @@ lines.on('line', line => {
     send({ jsonrpc: '2.0', id, error: { code: error.code, message: error.message, data: error.data } });
   }
 });
-lines.on('close', () => { if (!finished && started) finish('cancelled'); if (!started && process.exitCode === 64) return; process.exit(0); });
-process.on('SIGTERM', () => { if (!ignoreTerm) { finish('cancelled'); process.exit(0); } });
+let shuttingDown = false;
+async function shutdownCancel(graceS: number): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (!started) {
+    if (process.exitCode === 64) return;
+    process.exit(0);
+  }
+  const nativeExit = await terminateActiveChildren(graceS);
+  if (!finished) finish('cancelled', null, null, null, nativeExit);
+  lines.close();
+  process.stdin.destroy();
+  process.exit(0);
+}
+lines.on('close', () => { void shutdownCancel(10); });
+process.on('SIGTERM', () => { if (!ignoreTerm) void shutdownCancel(10); });
 process.stdout.on('error', () => process.exit(0));

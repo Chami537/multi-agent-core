@@ -51,7 +51,7 @@ describe('D1 required regressions', () => {
   it('resume receipts survive daemon reopen and aggregate 100 + 7 without double counting', async () => {
     const rt = makeRuntime(), r = rt.create({ workspace: workspace(rt), inputMode: 'resume', fakeMaxSteps: 4, prompt: script([
       { op: 'step' }, { op: 'usage', input_tokens: 100, output_tokens: 10, cache_read_tokens: 1, cache_write_tokens: 0 }, { op: 'await_input' },
-      { op: 'step' }, { op: 'usage', input_tokens: 7, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0 }, { op: 'complete' },
+      { op: 'step' }, { op: 'usage', input_tokens: 107, output_tokens: 12, cache_read_tokens: 1, cache_write_tokens: 0 }, { op: 'complete' },
     ]) });
     rt.start(r.id); const first = await state(rt, r.id, 'waiting'); const next = reopen(rt); await next.recover();
     next.message(r.id, 'next', 'go'); next.start(r.id); const done = await state(next, r.id, 'done');

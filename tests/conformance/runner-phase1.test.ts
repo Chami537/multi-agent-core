@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Finished, RunnerEvent, Usage } from '../../dist/core/types.js';
-import { FakeRunnerAdapter, type NativeStubHandle, type RunnerAdapter, type RunnerSession } from './adapter.js';
+import { createProcessSession, FakeRunnerAdapter, type NativeStubHandle, type RunnerAdapter, type RunnerSession } from './adapter.js';
 
 const sessions: RunnerSession[] = [];
 const stubs: NativeStubHandle[] = [];
@@ -65,6 +65,66 @@ afterEach(async () => {
   }
 });
 
+export function assertCapabilitiesConsistent(caps: Record<string, any>, expectedRunnerId?: string): void {
+  expect(caps.runner).toMatchObject({
+    ...(expectedRunnerId ? { id: expectedRunnerId } : { id: expect.any(String) }),
+    name: expect.any(String),
+    impl_version: expect.any(String),
+  });
+  expect(caps.account).toMatchObject({ id: expect.any(String), status: expect.any(String) });
+
+  expect(typeof caps.features.read_only.enforceable).toBe('boolean');
+  expect(typeof caps.features.usage.streaming).toBe('boolean');
+  expect(['exact', 'best_effort', 'none']).toContain(caps.features.usage.final_receipt);
+  if (caps.features.usage.streaming) {
+    expect(caps.features.usage.final_receipt).not.toBe('none');
+  }
+  expect(Array.isArray(caps.features.usage.fields)).toBe(true);
+  expect(typeof caps.features.usage.native_cost).toBe('boolean');
+  expect(typeof caps.features.cancel.control_message).toBe('boolean');
+  expect(Number.isInteger(caps.features.cancel.grace_s)).toBe(true);
+  expect(caps.features.cancel.grace_s).toBeGreaterThanOrEqual(1);
+  expect(caps.features.cancel.grace_s).toBeLessThanOrEqual(60);
+
+  const interaction = caps.features.interaction;
+  expect(Array.isArray(interaction.modes)).toBe(true);
+  expect(interaction.modes).toContain('autonomous');
+  for (const m of interaction.modes as unknown[]) {
+    expect(['autonomous', 'interactive']).toContain(m);
+  }
+  expect(['none', 'stdin', 'resume']).toContain(interaction.input);
+  const autonomousOnly = interaction.modes.length === 1 && interaction.modes[0] === 'autonomous';
+  expect(interaction.input === 'none').toBe(autonomousOnly);
+  expect(interaction.holds_slot_while_waiting).toBe(interaction.input === 'stdin');
+  expect(typeof interaction.mid_turn_input).toBe('boolean');
+  if (interaction.mid_turn_input) {
+    expect(interaction.input).toBe('stdin');
+  }
+  expect(['per_event', 'session', 'none']).toContain(caps.features.model_reporting);
+  expect(['per_event', 'session', 'none']).toContain(caps.features.effort_reporting);
+
+  expect(Array.isArray(caps.models)).toBe(true);
+  expect(caps.models.length).toBeGreaterThan(0);
+  for (const model of caps.models) {
+    expect(typeof model.id).toBe('string');
+    const efforts = model.efforts as { effort: string; native: string }[];
+    const effortKeys = efforts.map(e => e.effort);
+    const nativeKeys = efforts.map(e => e.native);
+    expect(new Set(effortKeys).size).toBe(effortKeys.length);
+    expect(new Set(nativeKeys).size).toBe(nativeKeys.length);
+    expect(effortKeys).toContain(model.default_effort);
+  }
+
+  expect(caps.probe).toMatchObject({ levels: expect.any(Array), components: expect.any(Array) });
+  if ((caps.probe.components as unknown[]).includes('gateway')) {
+    expect(caps.probe.levels).toContain('gateway');
+  }
+  expect(caps.conformance).toMatchObject({
+    native_override: expect.any(Boolean),
+    scenarios: expect.any(Boolean),
+  });
+}
+
 export function definePhase1ConformanceSuite(
   name: string,
   createAdapter: () => RunnerAdapter,
@@ -96,17 +156,26 @@ export function definePhase1ConformanceSuite(
 
     it('RC-03: rejects capabilities, validate, probe, and run.start before initialize with -32002', async () => {
       const adapter = createAdapter();
-      const s = track(adapter.spawn({ sessionKind: 'control' }));
+      const ctrl = track(adapter.spawn({ sessionKind: 'control' }));
       for (const [method, params] of [
         ['capabilities', {}],
         ['validate', { start: adapter.makeStart() }],
         ['probe', { level: 'auth' }],
-        ['run.start', adapter.makeStart()],
       ] as const) {
-        const reply = await s.rpc(method, params);
+        const reply = await ctrl.rpc(method, params);
         expect(reply.error?.code).toBe(-32002);
       }
-      expect(s.events).toHaveLength(0);
+      expect(ctrl.events).toHaveLength(0);
+
+      const runSess = track(adapter.spawn({ sessionKind: 'run' }));
+      const startReply = await runSess.rpc('run.start', adapter.makeStart());
+      expect(startReply.error?.code).toBe(-32002);
+      expect(runSess.events).toHaveLength(0);
+
+      await ctrl.rpc('initialize', adapter.makeInit('control'));
+      const ctrlStart = await ctrl.rpc('run.start', adapter.makeStart());
+      expect(ctrlStart.error?.code).toBe(-32601);
+      expect(ctrl.events).toHaveLength(0);
     });
 
     it('RC-04: stdout framing is valid JSON-RPC 2.0, <= 1 MiB per line, and line-flushed before exit', async () => {
@@ -162,60 +231,40 @@ export function definePhase1ConformanceSuite(
       const s = track(adapter.spawn({ sessionKind: 'control' }));
       await s.rpc('initialize', adapter.makeInit('control'));
       const caps = (await s.rpc('capabilities')).result as Record<string, any>;
-      expect(caps.runner).toMatchObject({
-        id: adapter.id,
-        name: expect.any(String),
-        impl_version: expect.any(String),
-      });
-      expect(caps.account).toMatchObject({ id: expect.any(String), status: expect.any(String) });
+      assertCapabilitiesConsistent(caps, adapter.id);
 
-      expect(typeof caps.features.read_only.enforceable).toBe('boolean');
-      expect(typeof caps.features.usage.streaming).toBe('boolean');
-      expect(Array.isArray(caps.features.usage.fields)).toBe(true);
-      expect(typeof caps.features.usage.native_cost).toBe('boolean');
-      expect(typeof caps.features.cancel.control_message).toBe('boolean');
-      expect(Number.isInteger(caps.features.cancel.grace_s)).toBe(true);
-      expect(caps.features.cancel.grace_s).toBeGreaterThanOrEqual(1);
-      expect(caps.features.cancel.grace_s).toBeLessThanOrEqual(60);
-
-      const interaction = caps.features.interaction;
-      expect(Array.isArray(interaction.modes)).toBe(true);
-      expect(interaction.holds_slot_while_waiting).toBe(interaction.input === 'stdin');
-      expect(typeof interaction.mid_turn_input).toBe('boolean');
-      expect(['per_event', 'session', 'final', 'none']).toContain(caps.features.effort_reporting);
-
-      expect(Array.isArray(caps.models)).toBe(true);
-      expect(caps.models.length).toBeGreaterThan(0);
-      for (const model of caps.models) {
-        expect(typeof model.id).toBe('string');
-        const efforts = model.efforts as { effort: string; native: string }[];
-        const effortKeys = efforts.map(e => e.effort);
-        const nativeKeys = efforts.map(e => e.native);
-        expect(new Set(effortKeys).size).toBe(effortKeys.length);
-        expect(new Set(nativeKeys).size).toBe(nativeKeys.length);
-        expect(effortKeys).toContain(model.default_effort);
+      // Negative self-checks: contradictory capability combinations must be rejected
+      const clone = () => structuredClone(caps);
+      const contradictions: Array<() => Record<string, any>> = [
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous'], input: 'stdin', holds_slot_while_waiting: true, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous'], input: 'resume', holds_slot_while_waiting: false, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous', 'interactive'], input: 'none', holds_slot_while_waiting: false, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous', 'interactive'], input: 'resume', holds_slot_while_waiting: true, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous', 'interactive'], input: 'stdin', holds_slot_while_waiting: false, mid_turn_input: false }; return c; },
+        () => { const c = clone(); c.features.interaction = { modes: ['autonomous', 'interactive'], input: 'resume', holds_slot_while_waiting: false, mid_turn_input: true }; return c; },
+        () => { const c = clone(); c.features.usage.streaming = true; c.features.usage.final_receipt = 'none'; return c; },
+        () => { const c = clone(); c.probe = { levels: ['auth'], components: ['auth', 'gateway'] }; return c; },
+      ];
+      for (const makeBad of contradictions) {
+        expect(() => assertCapabilitiesConsistent(makeBad())).toThrow();
       }
-
-      expect(caps.probe).toMatchObject({ levels: expect.any(Array), components: expect.any(Array) });
-      expect(caps.conformance).toMatchObject({
-        native_override: expect.any(Boolean),
-        scenarios: expect.any(Boolean),
-      });
     });
 
     it('RC-06: strict command parsing rejects unknown fields with -32602 and emits no events', async () => {
       const adapter = createAdapter();
-      const s = track(adapter.spawn({ sessionKind: 'control' }));
-      await s.rpc('initialize', adapter.makeInit('control'));
+      const ctrl = track(adapter.spawn({ sessionKind: 'control' }));
+      await ctrl.rpc('initialize', adapter.makeInit('control'));
 
-      const vReply = await s.rpc('validate', { start: { ...adapter.makeStart(), unexpected_field: 1 } });
+      const vReply = await ctrl.rpc('validate', { start: { ...adapter.makeStart(), unexpected_field: 1 } });
       expect(vReply.error?.code).toBe(-32602);
       expect(vReply.error?.data?.unknown_fields).toContain('unexpected_field');
 
-      const sReply = await s.rpc('run.start', { ...adapter.makeStart(), unexpected_field: 1 });
+      const runSess = track(adapter.spawn({ sessionKind: 'run' }));
+      await runSess.rpc('initialize', adapter.makeInit('run'));
+      const sReply = await runSess.rpc('run.start', { ...adapter.makeStart(), unexpected_field: 1 });
       expect(sReply.error?.code).toBe(-32602);
       expect(sReply.error?.data?.unknown_fields).toContain('unexpected_field');
-      expect(s.events).toHaveLength(0);
+      expect(runSess.events).toHaveLength(0);
     });
 
     it('RC-07, RC-08, RC-09: validate and run.start enforce declared capabilities with zero native launches on rejection', async () => {
@@ -256,18 +305,21 @@ export function definePhase1ConformanceSuite(
         });
       }
 
+      const runReject = track(adapter.spawn({ sessionKind: 'run', env: probeStub.env }));
+      await runReject.rpc('initialize', adapter.makeInit('run'));
       for (const { start, rule } of rejections) {
         const vReply = await ctrl.rpc('validate', { start });
         expect(vReply.result).toMatchObject({ ok: false, violations: [{ rule }] });
-        const sReply = await ctrl.rpc('run.start', start);
+        const sReply = await runReject.rpc('run.start', start);
         expect(sReply.error?.code).toBe(-32005);
       }
       expect(Date.now() - t0).toBeLessThan(5_000);
       expect(ctrl.events).toHaveLength(0);
+      expect(runReject.events).toHaveLength(0);
       expect(probeStub.getLaunchCount()).toBe(0);
 
-      // RC-09: validate-accepted start succeeds without -32005
-      const runSess = track(adapter.spawn({ sessionKind: 'run' }));
+      // RC-09: validate-accepted start succeeds without -32005 and launches native stub once
+      const runSess = track(adapter.spawn({ sessionKind: 'run', env: probeStub.env }));
       await runSess.rpc('initialize', adapter.makeInit('run'));
       const valid = adapter.makeScenarioStart(adapter.scenarios.ok());
       expect((await runSess.rpc('validate', { start: valid })).result?.ok).toBe(true);
@@ -275,6 +327,9 @@ export function definePhase1ConformanceSuite(
       expect(started.error).toBeUndefined();
       expect(started.result?.accepted).toBe(true);
       await assertSingleTerminal(runSess, 'completed');
+      if (adapter.supportsNativeOverride) {
+        expect(probeStub.getLaunchCount()).toBe(1);
+      }
     });
 
     it('conformance parameter is rejected with -32006 when MAC_CONFORMANCE is not 1', async () => {
@@ -321,33 +376,62 @@ export function definePhase1ConformanceSuite(
 
     it('RC-15 & RC-37: usage events are cumulative, streamed before completion, non-null only for reported fields, with exact basis', async () => {
       const adapter = createAdapter();
+      const ctrl = track(adapter.spawn({ sessionKind: 'control' }));
+      await ctrl.rpc('initialize', adapter.makeInit('control'));
+      const caps = (await ctrl.rpc('capabilities')).result as Record<string, any>;
+      const streamingEnabled = Boolean(caps.features.usage.streaming);
+
       const s = track(adapter.spawn({ sessionKind: 'run' }));
       await s.rpc('initialize', adapter.makeInit('run'));
       const t0 = Date.now();
       await s.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.usageStream()));
-      await s.waitForEvent(e => e.type === 'usage', 30_000);
-      const firstUsageLatency = Date.now() - t0;
-      expect(firstUsageLatency).toBeLessThan(30_000);
+      if (streamingEnabled) {
+        await s.waitForEvent(e => e.type === 'usage', 30_000);
+        const firstUsageLatency = Date.now() - t0;
+        expect(firstUsageLatency).toBeLessThan(30_000);
+        expect(s.events.some(e => e.type === 'run.finished')).toBe(false);
+      }
 
       const fin = await assertSingleTerminal(s, 'completed');
 
-      const usages = s.events.filter(e => e.type === 'usage').map(e => e.data as unknown as Usage);
-      expect(usages.length).toBeGreaterThanOrEqual(2);
-      for (let i = 1; i < usages.length; i++) {
-        const prev = usages[i - 1]!;
-        const curr = usages[i]!;
-        if (prev.input_tokens !== null && curr.input_tokens !== null) {
-          expect(curr.input_tokens).toBeGreaterThanOrEqual(prev.input_tokens);
+      if (streamingEnabled) {
+        const usageEvents = s.events.filter(e => e.type === 'usage');
+        const usages = usageEvents.map(e => e.data as unknown as Usage);
+        expect(usages.length).toBeGreaterThanOrEqual(2);
+        const firstUsageObs = s.eventTimes[s.events.findIndex(e => e.type === 'usage')]!;
+        const finishedObs = s.eventTimes[s.events.findIndex(e => e.type === 'run.finished')]!;
+        expect(finishedObs - firstUsageObs).toBeGreaterThanOrEqual(200);
+        const startedTs = Date.parse(s.events.find(e => e.type === 'session.started')!.ts);
+        const finishedTs = Date.parse(s.events.find(e => e.type === 'run.finished')!.ts);
+        expect(Date.parse(usageEvents[0]!.ts) - startedTs).toBeLessThanOrEqual(30_000);
+        expect(finishedTs - Date.parse(usageEvents.at(-1)!.ts)).toBeLessThanOrEqual(30_000);
+        for (let i = 1; i < usages.length; i++) {
+          const prev = usages[i - 1]!;
+          const curr = usages[i]!;
+          const dt = Date.parse(usageEvents[i]!.ts) - Date.parse(usageEvents[i - 1]!.ts);
+          const stepAdvanced = prev.steps !== null && curr.steps !== null && curr.steps > prev.steps;
+          expect(stepAdvanced || dt <= 30_000).toBe(true);
+          if (prev.input_tokens !== null && curr.input_tokens !== null) {
+            expect(curr.input_tokens).toBeGreaterThanOrEqual(prev.input_tokens);
+          }
+          if (prev.output_tokens !== null && curr.output_tokens !== null) {
+            expect(curr.output_tokens).toBeGreaterThanOrEqual(prev.output_tokens);
+          }
+          if (prev.steps !== null && curr.steps !== null) {
+            expect(curr.steps).toBeGreaterThanOrEqual(prev.steps);
+          }
         }
-        if (prev.output_tokens !== null && curr.output_tokens !== null) {
-          expect(curr.output_tokens).toBeGreaterThanOrEqual(prev.output_tokens);
+        if (fin.usage.steps !== null && fin.usage.steps > 0) {
+          const reportedSteps = new Set(usages.map(u => u.steps).filter((n): n is number => n !== null));
+          for (let stepNum = 1; stepNum <= fin.usage.steps; stepNum++) {
+            expect(reportedSteps.has(stepNum)).toBe(true);
+          }
         }
-        if (prev.steps !== null && curr.steps !== null) {
-          expect(curr.steps).toBeGreaterThanOrEqual(prev.steps);
-        }
+        const lastUsage = usages.at(-1)!;
+        expect(fin.usage.input_tokens!).toBeGreaterThanOrEqual(lastUsage.input_tokens!);
       }
 
-      const lastUsage = usages.at(-1)!;
+      // Core RC-15 assertions (independent of usage.streaming capability):
       // Cumulative check: 25 (not 12+25=37) and 9 (not 4+9=13)
       expect(fin.usage.completeness).toBe('exact');
       expect(fin.usage.input_tokens).toBe(25);
@@ -356,7 +440,6 @@ export function definePhase1ConformanceSuite(
       expect(fin.usage.cache_read_tokens).toBeNull();
       expect(fin.usage.cache_write_tokens).toBeNull();
       expect(fin.usage.native_cost_usd).toBeNull();
-      expect(fin.usage.input_tokens!).toBeGreaterThanOrEqual(lastUsage.input_tokens!);
       expect(fin.usage.basis).toMatchObject({
         native_scope: expect.stringMatching(/^(segment|session|unknown)$/),
         aggregation: 'cumulative',
@@ -467,44 +550,48 @@ export function definePhase1ConformanceSuite(
       await ctrl.rpc('initialize', adapter.makeInit('control'));
       const caps = (await ctrl.rpc('capabilities')).result as Record<string, any>;
 
-      // run.cancel (works even when SIGTERM is ignored: RC-28)
+      // run.cancel with stubborn native child that ignores SIGTERM (RC-28)
       const s1 = track(adapter.spawn({ sessionKind: 'run' }));
       await s1.rpc('initialize', adapter.makeInit('run'));
-      await s1.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.ignoreTerm()));
+      await s1.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.cancelIgnored()));
       await s1.waitForEvent(e => e.type === 'usage');
       const tCancel = Date.now();
       const graceS = Math.min(2, Number(caps.features.cancel.grace_s ?? 1));
       const cancelReply = await s1.rpc('run.cancel', { reason: 'test', grace_s: graceS });
       expect(cancelReply.result?.accepted).toBe(true);
-      const fin1 = await assertSingleTerminal(s1, 'cancelled');
-      expect(Date.now() - tCancel).toBeLessThan(graceS * 1000 + 1000);
+      // RC-28: endpoint must force-terminate uncooperative native process and exit within cancel.grace_s
+      await s1.waitForExit(graceS * 1000 + 250);
+      const cancelElapsed = Date.now() - tCancel;
+      expect(cancelElapsed).toBeGreaterThanOrEqual(80);
+      expect(cancelElapsed).toBeLessThanOrEqual(graceS * 1000);
+      const fin1 = assertTerminalEvents(s1.events, 'cancelled');
       expect(fin1.error).toBeNull();
-      expect(typeof fin1.work_started).toBe('boolean');
+      expect(fin1.work_started).toBe(true);
       expect(fin1.usage).toBeDefined();
       expect(fin1.model).toBeDefined();
       expect(fin1.reasoning_effort).toBeDefined();
-      expect(fin1.native_exit).toBeDefined();
+      expect(fin1.native_exit).toEqual({ code: null, signal: 'SIGKILL' });
       expect(s1.isGroupAlive()).toBe(false);
 
-      // SIGTERM (RC-27 & RC-36 equivalence)
+      // SIGTERM with live native child (RC-27 & RC-36 equivalence)
       const s2 = track(adapter.spawn({ sessionKind: 'run' }));
       await s2.rpc('initialize', adapter.makeInit('run'));
-      await s2.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlow(5)));
-      await s2.waitForEvent(e => e.type === 'session.started');
+      await s2.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlowWithChild(10)));
+      await s2.waitForEvent(e => e.type === 'usage');
       s2.kill('SIGTERM');
-      await s2.waitForExit();
+      await s2.waitForExit(graceS * 1000 + 2_000);
       const fin2 = assertTerminalEvents(s2.events, 'cancelled');
       expect(fin2.error).toBeNull();
       expect(s2.isGroupAlive()).toBe(false);
 
-      // stdin EOF (RC-30, when stdin interaction / stdin control is supported)
+      // stdin EOF with live native child (RC-30, when stdin interaction / stdin control is supported)
       if (caps.features.interaction.input === 'stdin') {
         const s3 = track(adapter.spawn({ sessionKind: 'run' }));
         await s3.rpc('initialize', adapter.makeInit('run'));
-        await s3.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlow(5)));
-        await s3.waitForEvent(e => e.type === 'session.started');
+        await s3.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlowWithChild(10)));
+        await s3.waitForEvent(e => e.type === 'usage');
         s3.closeStdin();
-        const exit3 = await s3.waitForExit();
+        const exit3 = await s3.waitForExit(graceS * 1000 + 2_000);
         expect(exit3.code).toBe(0);
         const fin3 = assertTerminalEvents(s3.events, 'cancelled');
         expect(fin3.error).toBeNull();
@@ -553,31 +640,43 @@ export function definePhase1ConformanceSuite(
         {
           label: 'missing_baseline',
           baseline: null,
-          scenario: undefined,
-          expectedTokens: 0,
+          scenario: adapter.scenarios.resumeSegment({ inputTokens: 50, outputTokens: 10, steps: 1 }),
+          expectedInput: null as number | null,
+          expectedOutput: null as number | null,
+          expectedCompleteness: 'unknown' as const,
+          expectedReset: undefined as string[] | undefined,
         },
         {
           label: 'valid_baseline',
           baseline: { input_tokens: 100, output_tokens: 20, steps: 2 },
           scenario: adapter.scenarios.resumeSegment({ inputTokens: 130, outputTokens: 25, steps: 1 }),
-          expectedTokens: 130,
+          expectedInput: 30,
+          expectedOutput: 5,
+          expectedCompleteness: 'exact' as const,
+          expectedReset: undefined as string[] | undefined,
         },
         {
           label: 'counter_reset',
           baseline: { input_tokens: 100, output_tokens: 20, steps: 2 },
           scenario: adapter.scenarios.resumeSegment({ inputTokens: 15, outputTokens: 3, steps: 1 }),
-          expectedTokens: 15,
+          expectedInput: null as number | null,
+          expectedOutput: null as number | null,
+          expectedCompleteness: 'unknown' as const,
+          expectedReset: ['input_tokens', 'output_tokens'],
         },
         {
           label: 'session_change',
           baseline: { input_tokens: 100, output_tokens: 20, steps: 2 },
           scenario: adapter.scenarios.resumeSegment({
-            inputTokens: 18,
-            outputTokens: 5,
+            inputTokens: 140,
+            outputTokens: 35,
             steps: 1,
             nativeSessionId: 'fake-new-session-2',
           }),
-          expectedTokens: 18,
+          expectedInput: null as number | null,
+          expectedOutput: null as number | null,
+          expectedCompleteness: 'unknown' as const,
+          expectedReset: undefined as string[] | undefined,
         },
       ];
 
@@ -592,8 +691,15 @@ export function definePhase1ConformanceSuite(
           resume: { token: fin1.resume_token!, input: { input_id: `r-${c.label}`, text: 'continue' }, usage_baseline: c.baseline },
         }));
         const fin2 = await assertSingleTerminal(s2, 'completed');
-        if (c.expectedTokens > 0) {
-          expect(fin2.usage.input_tokens).toBe(c.expectedTokens);
+        expect(fin2.usage.basis.native_scope).toBe('session');
+        expect(fin2.usage.input_tokens).toBe(c.expectedInput);
+        expect(fin2.usage.output_tokens).toBe(c.expectedOutput);
+        expect(fin2.usage.completeness).toBe(c.expectedCompleteness);
+        expect(fin2.usage.native_cumulative).not.toBeNull();
+        if (c.expectedReset) {
+          expect((fin2.usage.extra as Record<string, unknown>)?.usage_reset).toEqual(expect.arrayContaining(c.expectedReset));
+        } else {
+          expect((fin2.usage.extra as Record<string, unknown>)?.usage_reset).toBeUndefined();
         }
         for (const k of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'steps', 'turns', 'native_cost_usd'] as const) {
           const val = fin2.usage[k];
@@ -692,5 +798,19 @@ describe('Fake runner specific branches (non-conformance / env-gated)', () => {
         message: expect.any(String),
       },
     });
+  });
+
+  it('createProcessSession waitForExit waits for stdio close (not just process exit) so trailing grandchild stdout is drained', async () => {
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'spawn(process.execPath, ["-e", "setTimeout(() => { process.stdout.write(JSON.stringify({ jsonrpc: \\"2.0\\", method: \\"event\\", params: { seq: 1, ts: new Date().toISOString(), type: \\"session.started\\", data: {} } }) + \\"\\\\n\\"); }, 150);"], { stdio: ["ignore", "inherit", "ignore"] });',
+      'process.exit(0);',
+    ].join('');
+    const t0 = Date.now();
+    const sess = track(createProcessSession(process.execPath, ['-e', script], {}));
+    const exit = await sess.waitForExit(5_000);
+    expect(exit.code).toBe(0);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(120);
+    expect(sess.events.map(e => e.type)).toEqual(['session.started']);
   });
 });

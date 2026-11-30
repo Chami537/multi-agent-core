@@ -12,6 +12,7 @@ export function scenario(value: unknown): Scenario {
   const ops: Operation[] = [];
   if (name.startsWith('ok_slow:')) ops.push({ op: 'sleep', ms: Number(name.split(':')[1]) * 1000 });
   else if (name === 'ignore_term') ops.push({ op: 'ignore_sigterm' }, { op: 'hang' });
+  else if (name === 'cancel_ignored') ops.push({ op: 'ignore_sigterm' }, { op: 'spawn_child', sleep_ms: 60_000, wait_ready: true }, { op: 'step' }, { op: 'hang' });
   else if (name === 'orphan') ops.push({ op: 'spawn_child', sleep_ms: 60_000 }, { op: 'complete' });
   else if (name === 'bad_protocol') ops.push({ op: 'emit_raw', line: 'bad JSON' }, { op: 'hang' });
   else if (name === 'steps_limit') { for (let i = 0; i < 100; i++) ops.push({ op: 'step' }, { op: 'tool', tool: 'shell', kind: 'shell', summary: 'fake', status: 'ok', duration_ms: 0 }); }

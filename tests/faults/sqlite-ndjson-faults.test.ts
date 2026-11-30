@@ -14,6 +14,32 @@ import { allocations, cleanup, makeRuntime, markerPreserver, state, until, works
 const workerPath = resolve('tests/faults/fault-worker.mjs');
 const tempRoots: string[] = [];
 
+function assertNoDuplicateSideEffects(store: Store, runId: string, segment: number): { activityCount: number; lastSeq: number } {
+  const lastSeq = cursor(store, runId, segment).lastSeq;
+  const allActivity = store.db
+    .prepare('SELECT run_seq, payload FROM activity WHERE run_id=? AND segment=? ORDER BY run_seq ASC')
+    .all(runId, segment)
+    .map(row => JSON.parse((row as { payload: string }).payload) as { run_seq: number; segment: number; type: string });
+
+  const runnerActivityRows = allActivity.filter(a => !a.type.startsWith('mac.'));
+  expect(runnerActivityRows).toHaveLength(lastSeq);
+  expect(allActivity.filter(a => a.type === 'mac.segment_started')).toHaveLength(1);
+
+  const globalActivityEvents = store.eventsSince(0, 1000).events
+    .filter(ev => ev.run_id === runId && ev.type === 'run.activity' && (ev.data as { segment?: number }).segment === segment);
+
+  const perSourceSeq = new Map<number, number>();
+  for (const ev of globalActivityEvents) {
+    const srcSeq = (ev.data as { event: { seq: number } }).event.seq;
+    perSourceSeq.set(srcSeq, (perSourceSeq.get(srcSeq) ?? 0) + 1);
+  }
+  expect(globalActivityEvents).toHaveLength(lastSeq);
+  for (let s = 1; s <= lastSeq; s++) {
+    expect(perSourceSeq.get(s)).toBe(1);
+  }
+  return { activityCount: runnerActivityRows.length, lastSeq };
+}
+
 function makeTempRoot(prefix: string): string {
   const root = mkdtempSync(join(tmpdir(), prefix));
   tempRoots.push(root);
@@ -266,9 +292,9 @@ describe('SQLite & NDJSON SIGKILL fault injection', () => {
     const ws = join(root, 'workspace');
     mkdirSync(ws, { recursive: true });
 
-    // Daemon 1 launches a live run and is SIGKILLed.
+    // Daemon 1 launches a live run, consumes real runner events, and is SIGKILLed.
     const daemon1 = spawn(process.execPath, [workerPath, 'daemon_live_run', root, ws], { stdio: 'ignore' });
-    let info: { runId: string; shim: { pid: number; start: string; boot: string }; endpoint: { pid: number; start: string; boot: string } };
+    let info: { runId: string; shim: { pid: number; start: string; boot: string }; endpoint: { pid: number; start: string; boot: string }; preTakeoverLastSeq: number };
     let exit1: { code: number | null; signal: NodeJS.Signals | null };
     try {
       await until(() => existsSync(join(root, 'ready.json')), 5_000);
@@ -278,6 +304,7 @@ describe('SQLite & NDJSON SIGKILL fault injection', () => {
       if (daemon1.exitCode === null && daemon1.signalCode === null) daemon1.kill('SIGKILL');
     }
     expect(exit1.signal).toBe('SIGKILL');
+    expect(info.preTakeoverLastSeq).toBeGreaterThanOrEqual(4);
 
     // Daemon 2 enters recover() takeover critical window and is SIGKILLed before committing.
     const takeoverReadyPath = join(root, 'takeover-ready.json');
@@ -312,17 +339,28 @@ describe('SQLite & NDJSON SIGKILL fault injection', () => {
     expect(facts.endpointAlive).toBe(true);
     expect(facts.status?.shim).toEqual(info.shim);
 
-    const dupConsumed = recovered.store.db
-      .prepare('SELECT seq, COUNT(*) c FROM consumed WHERE run_id=? AND segment=1 GROUP BY seq HAVING c > 1')
-      .all(info.runId);
-    expect(dupConsumed).toHaveLength(0);
+    // Verify no duplicate consumption via actual activity & global event side effects (never primary-key consumed table)
+    const ndjsonPath = join(run.runDir, 'segments', '1', 'protocol.ndjson');
+    expect(existsSync(ndjsonPath)).toBe(true);
+    const afterRecover = assertNoDuplicateSideEffects(recovered.store, info.runId, 1);
+    expect(afterRecover.lastSeq).toBeGreaterThanOrEqual(info.preTakeoverLastSeq);
+    expect(ingest(recovered.store, info.runId, ndjsonPath)).toBe(0);
+    const afterReingest = assertNoDuplicateSideEffects(recovered.store, info.runId, 1);
+    expect(afterReingest).toEqual(afterRecover);
 
     recovered.stop(info.runId);
     const cancelled = await state(recovered, info.runId, 'cancelled');
     expect(cancelled.reason).toBe('supervisor_cancel');
     expect(recovered.host.facts(cancelled.runDir, 1).groupAlive).toBe(false);
+    assertNoDuplicateSideEffects(recovered.store, info.runId, 1);
 
     const events = recovered.store.eventsSince(0, 1000).events;
     expect(events.map(e => e.seq)).toEqual(Array.from({ length: recovered.store.meta().high }, (_, i) => i + 1));
+
+    // Negative self-check: injecting a duplicate side effect for an already-consumed source seq must fail
+    recovered.store.transaction(() => {
+      recovered.store.emit('run.activity', { segment: 1, run_seq: 1, event: { seq: 1, type: 'session.started', ts: new Date(0).toISOString(), data: {} } }, cancelled);
+    });
+    expect(() => assertNoDuplicateSideEffects(recovered.store, info.runId, 1)).toThrow();
   });
 });
