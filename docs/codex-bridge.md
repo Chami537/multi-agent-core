@@ -28,6 +28,16 @@ codex exec [resume] --json --ignore-user-config --skip-git-repo-check -m <model.
 - **不继承本地配置**：`--ignore-user-config` 不加载 `$CODEX_HOME/config.toml`，认证仍取自 `CODEX_HOME`。录制账号的 config.toml 写着
   `model = "gpt-6.1-sol"`、`model_reasoning_effort = "high"` 和自定义 provider；实测（live smoke 的 rollout `turn_context`）运行时用的是请求的模型、
   请求的强度和 `openai` provider。因此强度为 `default` 时，生效的是目录的 `default_reasoning_level`，而不是本机配置。
+- **项目级配置（工作树里的 `.codex/config.toml`）同样不进入运行**。`--help` 只说该标志忽略 `$CODEX_HOME/config.toml`，所以单独核实过（codex-cli 0.162.1，
+  2026-12-01，请求发往本机抓包服务、不计费）：codex 只对「受信任」的项目加载项目配置，而信任记录写在 `$CODEX_HOME/config.toml` 里；带上
+  `--ignore-user-config` 后，即使账号把该工作树标为 trusted，项目配置里的 `model_reasoning_effort = "low"` 和 `developer_instructions` 也都没有进入
+  `exec` 与 `exec resume` 的请求（请求里是目录缺省 `medium`）；去掉该标志的对照组两者都生效。这个结论由默认跳过的本地用例固定下来，升级 CLI 后要重跑：
+  `MAC_CODEX_LOCAL=1 [MAC_CODEX_BIN=<codex>] npx vitest run tests/runners/codex-adapter.test.ts -t "config isolation"`。
+- **目录查询的边界与调用方责任**：`codex debug models` 不接受 `--ignore-user-config`。桥在 `/` 下运行它（以及 `--version`、`login status`），
+  所以桥的工作目录带不进项目配置；但账号目录自己的 `config.toml` 仍会被读到。实测其中的 `model`、`model_reasoning_effort` 不改变目录输出
+  （各模型的 `default_reasoning_level` 来自目录本身），会影响目录的是改变 provider 或目录来源的设置。**账号目录的维护方负责**不在登记给桥的
+  `CODEX_HOME/config.toml` 里设置这类项；运行本身不受影响（`--ignore-user-config`），受影响的只会是 `capabilities.models` 与 validate 所依据的目录。
+  宿主侧另有一层：A1 策略对受控模型拒绝 `default` 强度（`model-policy-admission.ts`），受控运行总是显式传强度。
 - prompt 经 stdin 交付（参数 `-`）。`exec resume` 的 prompt 同样走 stdin，会话 ID 是 `-` 之前的位置参数。
 - `exec resume` 没有 `-s/--sandbox` 参数，不设置时恢复段落在 `read-only` 沙箱（录制中 apply_patch 被拒，流中只有一句助手消息、stderr 一行 ERROR）。
   所以沙箱和审批策略对新会话与恢复段统一用 `-c` 传入；`-c sandbox_mode` 在恢复段生效已由 rollout 证实。
@@ -167,4 +177,4 @@ MAC_CODEX_LIVE=1 [MAC_CODEX_BIN=<codex>] [MAC_CODEX_LIVE_HOME=<账号 CODEX_HOME
 - 只有 `auth` 探针；`minimal` 探针未实现，目录因此一直是 `assumed`。
 - 进程树按 200 ms 轮询记录：在两次轮询之间完成「拉起并脱离」的孙进程可能漏记，最终依赖宿主的 scope 清退。
 - 宿主共用的 `redact()` 把原生文本「Missing bearer or basic …」中的 `or` 当作令牌替换为 `[REDACTED]`（只是多遮了，不会泄露）。
-- `codex debug models` 不接受 `--ignore-user-config`；config.toml 中若有影响目录的设置，目录查询仍会读到它（运行本身不受影响）。
+- `codex debug models` 不接受 `--ignore-user-config`：账号 `config.toml` 中改变 provider 或目录来源的设置仍会影响目录（运行本身不受影响），由账号目录维护方负责，见「登记与启动」。

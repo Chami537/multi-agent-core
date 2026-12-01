@@ -20,9 +20,11 @@ const env = process.env;
 let nativeVersion: string | null = null, catalog: Catalog | null = null;
 
 // Local, non-billable queries of the native CLI, under the same account environment a run would get.
+// `debug models` has no --ignore-user-config, so it runs from `/`: no project `.codex/config.toml` from the
+// bridge's working directory can reach the catalog. The account's own config.toml still can (docs/codex-bridge.md).
 function native(args: string[], timeout: number) {
   const command = nativeCommand(env, options.codexBin);
-  return spawnSync(command[0]!, [...command.slice(1), ...args], { env: nativeEnv(env, options, null), encoding: 'utf8', timeout });
+  return spawnSync(command[0]!, [...command.slice(1), ...args], { cwd: '/', env: nativeEnv(env, options, null), encoding: 'utf8', timeout });
 }
 function lookupVersion(): string | null {
   try { const result = native(['--version'], 5_000); return result.status === 0 ? /\d+\.\d+\.\d+\S*/.exec(result.stdout)?.[0] ?? null : null; } catch { return null; }

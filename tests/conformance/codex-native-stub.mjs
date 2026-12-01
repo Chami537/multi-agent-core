@@ -30,7 +30,7 @@ if (argv[0] === 'login' && argv[1] === 'status') {
 }
 if (argv[0] === 'debug' && argv[1] === 'models') {
   if (own.catalog === 'none') { process.stderr.write('Error: failed to load model catalog\n'); process.exit(1); }
-  if (own['launch-log']) appendFileSync(own['launch-log'], `${JSON.stringify({ catalog: argv, env: Object.keys(process.env).sort() })}\n`);
+  if (own['launch-log']) appendFileSync(own['launch-log'], `${JSON.stringify({ catalog: argv, cwd: process.cwd(), env: Object.keys(process.env).sort() })}\n`);
   process.stdout.write(readFileSync(join(fixtures, `catalog.${own.catalog ?? 'account'}.json`)));
   exit(0);
 } else if (argv[0] !== 'exec') { process.stderr.write(`codex-native-stub: unsupported argv ${JSON.stringify(argv)}\n`); process.exit(2); }

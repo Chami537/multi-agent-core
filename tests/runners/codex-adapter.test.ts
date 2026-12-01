@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -430,8 +431,9 @@ describe('Codex bridge process over the native stub', () => {
     expect(entry.cwd).toBe(params.workspace.cwd);
     expect(entry.env).toEqual(expect.arrayContaining(['CODEX_HOME', 'MAC_RUN_ID', 'MAC_ARTIFACTS_DIR', 'TMPDIR', 'MAC_CONFORMANCE_SCENARIO', 'PATH']));
     for (const hidden of ['MAC_CONFORMANCE', 'MAC_CONFORMANCE_NATIVE_CMD', 'MAC_SESSION_KIND', 'MAC_ACCOUNT_HOME', 'OPENAI_API_KEY']) expect(entry.env).not.toContain(hidden);
-    // The catalog behind validation was read with the account's CODEX_HOME.
-    expect(entries.find(e => e.catalog)).toMatchObject({ catalog: ['debug', 'models'], env: expect.arrayContaining(['CODEX_HOME']) });
+    // The catalog behind validation was read with the account's CODEX_HOME, from `/`: `debug models` has no
+    // --ignore-user-config, and the bridge's working directory must not lend it a project config.
+    expect(entries.find(e => e.catalog)).toMatchObject({ catalog: ['debug', 'models'], cwd: '/', env: expect.arrayContaining(['CODEX_HOME']) });
     expect(fin.native_session_id).toMatch(/^[0-9a-f-]{36}$/);
     expect(s.events[0]!.data.native_session_id).toBe(fin.native_session_id);
     expect(fin).toMatchObject({ outcome: 'completed', reasoning_effort: { requested: 'xhigh', requested_native: 'xhigh', effective: null } });
@@ -678,4 +680,50 @@ describe.skipIf(process.env.MAC_CODEX_LIVE !== '1')('Codex bridge live smoke (RC
       expect(fin2.usage[k]!).toBeLessThan((fin2.usage.native_cumulative as Record<string, number>)[k]!);
     }
   }, 400_000);
+});
+
+// Real CLI, no account, not billable: requests go to a capture server on 127.0.0.1 through command-line provider
+// overrides, and the account home is a fresh one that marks the worktree trusted. codex loads a project's
+// .codex/config.toml only for trusted projects, and trust lives in $CODEX_HOME/config.toml, which
+// --ignore-user-config skips. Re-run with MAC_CODEX_LOCAL=1 [MAC_CODEX_BIN=<codex>] after a CLI upgrade.
+describe.skipIf(process.env.MAC_CODEX_LOCAL !== '1')('Codex bridge config isolation against the real CLI (local, manual)', () => {
+  it('a trusted worktree config sets neither the effort nor the instructions of an exec or exec resume segment', async () => {
+    const root = scratch(), home = join(root, 'home'), work = join(root, 'work');
+    mkdirSync(join(work, '.codex'), { recursive: true }); mkdirSync(home);
+    writeFileSync(join(home, 'config.toml'), `[projects.${JSON.stringify(work)}]\ntrust_level = "trusted"\n`);
+    writeFileSync(join(work, '.codex', 'config.toml'), 'model_reasoning_effort = "low"\ndeveloper_instructions = "CANARY-WORKTREE-CONFIG"\n');
+    const bodies: string[] = [];
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (c: Buffer) => { body += c.toString(); });
+      req.on('end', () => { if (req.method === 'POST') bodies.push(body); res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"error":{"message":"capture","code":"capture"}}'); });
+    });
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+    const provider = ['-c', 'model_provider="cap"', '-c', 'model_providers.cap.name="cap"', '-c', `model_providers.cap.base_url="http://127.0.0.1:${port}/v1"`,
+      '-c', 'model_providers.cap.wire_api="responses"', '-c', 'model_providers.cap.request_max_retries=0', '-c', 'model_providers.cap.stream_max_retries=0'];
+    const env = { ...nativeEnv({ PATH: process.env.PATH, HOME: process.env.HOME, MAC_ACCOUNT_HOME: home, OPENAI_API_KEY: 'sk-capture' }, { ...options, passEnv: ['OPENAI_API_KEY'] }, null) };
+    // The bridge's own argv, with the provider overrides inserted before the positional arguments.
+    const exec = (s: StartParams, positional: number) => new Promise<string>(done => {
+      const argv = nativeArgs(s);
+      const child = spawn(liveBin, [...argv.slice(0, -positional), ...provider, ...argv.slice(-positional)], { cwd: work, env, stdio: ['pipe', 'pipe', 'ignore'] });
+      let out = '';
+      child.stdout.on('data', (c: Buffer) => { out += c.toString(); });
+      child.on('close', () => done(out));
+      child.stdin.end('hi');
+    });
+    try {
+      const sent = (from: number) => bodies.slice(from).map(b => JSON.parse(b) as { reasoning?: { effort?: string } });
+      const first = await exec(start(), 1);
+      const thread = /"thread_id":"([0-9a-f-]{36})"/.exec(first)?.[1];
+      expect(thread).toBeDefined();
+      expect(bodies.length).toBeGreaterThan(0);
+      const resumedFrom = bodies.length;
+      await exec(start({ interaction: 'interactive', resume: { token: thread!, input: { input_id: 'i', text: 'hi' }, usage_baseline: null } }), 2);
+      expect(bodies.length).toBeGreaterThan(resumedFrom);
+      // Effort `default` is not passed: the catalog default (medium for gpt-6-luna) applies, not the worktree's `low`.
+      for (const body of sent(0)) expect(body.reasoning?.effort).not.toBe('low');
+      for (const body of bodies) expect(body).not.toContain('CANARY-WORKTREE-CONFIG');
+    } finally { server.close(); }
+  }, 120_000);
 });
