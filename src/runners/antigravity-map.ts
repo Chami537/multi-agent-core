@@ -2,7 +2,8 @@
 // native argv/env of `agy` print mode, and the translation of its stream-json lines into Runner Protocol
 // events. Every native fact used here was checked against agy 1.5.20 recordings
 // (tests/conformance/fixtures/antigravity); see docs/antigravity-bridge.md for the evidence behind each choice.
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { emptyUsage, type Finished, type StartParams, type Usage } from '../core/types.js';
 import { redact } from '../host/logs.js';
@@ -70,24 +71,35 @@ export function parseCatalog(stdout: string, defaults: Record<string, string | n
 export function accountHome(env: NodeJS.ProcessEnv): string { return env.MAC_ACCOUNT_HOME ?? env.HOME ?? '/nonexistent'; }
 // The catalog is a remote query (seconds, network), which validate may not make (§7). capabilities stores what
 // it reported here, and validate and run.start both judge a start against it (§7: what validate accepts, run.start
-// accepts). Only a catalog that was read is stored: a failed refresh leaves the last good one in place. It holds
+// accepts). Only a catalog that was read is stored: a failed refresh leaves the earlier ones in place. It holds
 // for the native version and tier registration it was parsed under; for any other, there is no snapshot.
+// Every distinct catalog is kept as its own generation (one file per content, never replaced by another), so a
+// refresh that drops a model cannot take back what a control session validated against an earlier generation.
 export interface SnapshotBinding { native_version: string | null; tiers: Record<string, Tier> }
 export const binding = (nativeVersion: string | null, options: BridgeOptions): SnapshotBinding =>
   ({ native_version: nativeVersion, tiers: Object.fromEntries(Object.entries(options.tiers).sort(([a], [b]) => a.localeCompare(b))) });
-const snapshotPath = (env: NodeJS.ProcessEnv) => join(accountHome(env), '.mac-runner', 'antigravity-catalog.json');
+export const snapshotDir = (env: NodeJS.ProcessEnv) => join(accountHome(env), '.mac-runner', 'antigravity-catalog');
 export function writeSnapshot(env: NodeJS.ProcessEnv, catalog: Catalog, bound: SnapshotBinding): void {
   if (!catalog.ok) return;
-  const path = snapshotPath(env);
-  mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(`${path}.tmp`, JSON.stringify({ ...catalog, binding: bound })); renameSync(`${path}.tmp`, path);
+  const dir = snapshotDir(env), generation = createHash('sha256').update(JSON.stringify([bound, catalog.models, catalog.note])).digest('hex').slice(0, 32);
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, `${generation}.json`), tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ ...catalog, binding: bound })); renameSync(tmp, path);
 }
-export function readSnapshot(env: NodeJS.ProcessEnv, bound: SnapshotBinding): Catalog | null {
-  try {
-    const { binding: stored, ...c } = JSON.parse(readFileSync(snapshotPath(env), 'utf8')) as Catalog & { binding?: unknown };
-    return c.ok && Array.isArray(c.models) && JSON.stringify(stored) === JSON.stringify(bound) ? c : null;
-  } catch { return null; }
+// The generations stored for this binding, newest first.
+export function readSnapshots(env: NodeJS.ProcessEnv, bound: SnapshotBinding): Catalog[] {
+  let names: string[];
+  try { names = readdirSync(snapshotDir(env)).filter(n => n.endsWith('.json')); } catch { return []; }
+  const out: Catalog[] = [];
+  for (const name of names) {
+    try {
+      const { binding: stored, ...c } = JSON.parse(readFileSync(join(snapshotDir(env), name), 'utf8')) as Catalog & { binding?: unknown };
+      if (c.ok && Array.isArray(c.models) && JSON.stringify(stored) === JSON.stringify(bound)) out.push(c);
+    } catch { /* a torn or foreign file is no generation */ }
+  }
+  return out.sort((a, b) => String(b.fetched_at).localeCompare(String(a.fetched_at)));
 }
+export function readSnapshot(env: NodeJS.ProcessEnv, bound: SnapshotBinding): Catalog | null { return readSnapshots(env, bound)[0] ?? null; }
 
 export function capabilities(env: NodeJS.ProcessEnv, nativeVersion: string | null, catalog: Catalog): Record<string, unknown> {
   const dir = join(accountHome(env), '.gemini', 'antigravity-cli');

@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Finished, RunnerEvent, StartParams, Usage } from '../../dist/core/types.js';
-import { binding, capabilities, checkStart, classify, families, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, RpcError, settings, Translator, writeSnapshot,
+import { binding, capabilities, checkStart, classify, families, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, readSnapshots, RpcError, settings, snapshotDir, Translator, writeSnapshot,
   type BridgeOptions, type Catalog, type NativeExit } from '../../dist/runners/antigravity-map.js';
 import { processInfo } from '../../dist/host/process.js';
 import { createProcessSession, type RunnerSession } from '../conformance/adapter.js';
@@ -59,7 +59,7 @@ describe('Antigravity bridge: model catalog (agy models, agy 1.5.20)', () => {
     const env = { MAC_ACCOUNT_HOME: home }, bound = binding('1.5.20', options);
     expect(readSnapshot(env, bound)).toBeNull();
     writeSnapshot(env, account, bound);
-    expect(existsSync(join(home, '.mac-runner', 'antigravity-catalog.json'))).toBe(true);
+    expect(readdirSync(snapshotDir(env))).toHaveLength(1);
     expect(readSnapshot(env, bound)).toEqual(account);
     writeSnapshot(env, { ok: false, models: [], fetched_at: null, note: 'agy models failed' }, bound);
     expect(readSnapshot(env, bound)).toEqual(account);
@@ -67,8 +67,20 @@ describe('Antigravity bridge: model catalog (agy models, agy 1.5.20)', () => {
     expect(readSnapshot(env, binding(null, options))).toBeNull();
     expect(readSnapshot(env, binding('1.5.20', { ...options, tiers: { 'solo-model': 'low' } }))).toBeNull();
     expect(binding('1', { ...options, tiers: { b: 'low', a: 'mid' } })).toEqual(binding('1', { ...options, tiers: { a: 'mid', b: 'low' } }));
-    writeFileSync(join(home, '.mac-runner', 'antigravity-catalog.json'), '{not json');
+    writeFileSync(join(snapshotDir(env), readdirSync(snapshotDir(env))[0]!), '{not json');
     expect(readSnapshot(env, bound)).toBeNull();
+  });
+
+  it('every distinct catalog stays a generation of its own, newest first; the same catalog read again is one generation', () => {
+    const env = { MAC_ACCOUNT_HOME: temp() }, bound = binding('1.5.20', options);
+    const narrower: Catalog = { ...account, models: [], fetched_at: '2026-12-01T07:00:00.000Z' };
+    writeSnapshot(env, account, bound);
+    writeSnapshot(env, narrower, bound);
+    expect(readSnapshots(env, bound)).toEqual([narrower, account]);
+    const again = { ...account, fetched_at: '2026-12-01T08:00:00.000Z' };
+    writeSnapshot(env, again, bound);
+    expect(readSnapshots(env, bound)).toEqual([again, narrower]);
+    expect(readdirSync(snapshotDir(env))).toHaveLength(2);
   });
 });
 
@@ -537,21 +549,53 @@ describe('Antigravity bridge process over the native stub', () => {
     expect((await run.rpc('run.start', s)).result).toMatchObject({ accepted: true });
     expect(await finished(run)).toMatchObject({ outcome: 'completed' });
 
-    // A successful refresh that drops a model: the session that declared it no longer validates it, and run.start refuses it alike.
+    // A model the snapshot gained is still refused by a session that never declared it.
     const oxygen = runStart('ok_simple', { model: { id: 'gemini-5-oxygen' }, reasoning_effort: { effort: 'low', native: 'low' } });
     const wide = await open('control', ['--stub-catalog', 'extra'], ['--tier', 'gemini-5-oxygen=mid']);
     await wide.rpc('capabilities');
-    expect((await wide.rpc('validate', { start: oxygen })).result).toMatchObject({ ok: true });
-    const narrow = await open('control', [], ['--tier', 'gemini-5-oxygen=mid']);
-    await narrow.rpc('capabilities');
-    expect((await wide.rpc('validate', { start: oxygen })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
-    expect((await (await open('run', ['--stub-catalog', 'extra'], ['--tier', 'gemini-5-oxygen=mid'])).rpc('run.start', oxygen)).error?.code).toBe(-32005);
-    // A model the snapshot gained is still refused by a session that never declared it.
     expect((await ctrl.rpc('validate', { start: oxygen })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
 
     // Another native version has no snapshot: validate refuses everything rather than trust a catalog of a different binary.
     const upgraded = await open('control', ['--stub-version', '1.5.21']);
     expect((await upgraded.rpc('validate', { start: s })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN', message: expect.stringContaining('native version') }] });
+  });
+
+  // RC-08/09 (residual probe AGY-F02_successful_refresh_between_validate_start): a successful refresh that drops a
+  // model used to replace the snapshot, so run.start refused with -32005 what a control session had just validated.
+  it('RC-08/09: a successful refresh that drops a model does not take back what validate accepted, in run.start or a repeated validate', async () => {
+    const home = temp(), d = temp(), tier = ['--tier', 'gemini-5-oxygen=mid'];
+    const open = async (kind: 'control' | 'run', stub: string[] = []) => {
+      const b = bridge({ home, stub, args: tier, env: { MAC_SESSION_KIND: kind } });
+      await b.rpc('initialize', kind === 'control' ? control : init);
+      return b;
+    };
+    const oxygen = runStart('ok_simple', { model: { id: 'gemini-5-oxygen' }, reasoning_effort: { effort: 'low', native: 'low' },
+      workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } });
+    const a = await open('control', ['--stub-catalog', 'extra']);
+    await a.rpc('capabilities');
+    expect((await a.rpc('validate', { start: oxygen })).result).toEqual({ ok: true, violations: [], warnings: [] });
+    const b = await open('control');
+    expect(((await b.rpc('capabilities')).result as { models: { id: string }[] }).models.map(m => m.id)).toEqual(['gemini-4-hydrogen']);
+    // B declared the narrower catalog and judges by it; A keeps the generation it declared.
+    expect((await b.rpc('validate', { start: oxygen })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
+    expect((await a.rpc('validate', { start: oxygen })).result).toEqual({ ok: true, violations: [], warnings: [] });
+    const c = await open('run', ['--stub-catalog', 'extra']);
+    expect((await c.rpc('run.start', oxygen)).result).toMatchObject({ accepted: true });
+    expect(await finished(c)).toMatchObject({ outcome: 'completed' });
+    // A model no generation ever listed is still refused, citing the newest.
+    expect((await (await open('run')).rpc('run.start', runStart('ok_simple', { model: { id: 'gemini-9' } }))).error).toMatchObject({ code: -32005,
+      data: { violations: [{ rule: 'MODEL_UNKNOWN' }] } });
+  });
+
+  it('RC-08/09: validate before any capabilities judges by the newest generation', async () => {
+    const home = temp();
+    const caps = bridge({ home, stub: ['--stub-catalog', 'extra'], args: ['--tier', 'gemini-5-oxygen=mid'], env: { MAC_SESSION_KIND: 'control' } });
+    await caps.rpc('initialize', control);
+    await caps.rpc('capabilities');
+    const fresh = bridge({ home, args: ['--tier', 'gemini-5-oxygen=mid'], env: { MAC_SESSION_KIND: 'control' } });
+    await fresh.rpc('initialize', control);
+    expect((await fresh.rpc('validate', { start: runStart('ok_simple', { model: { id: 'gemini-5-oxygen' }, reasoning_effort: { effort: 'low', native: 'low' } }) })).result)
+      .toMatchObject({ ok: true });
   });
 
   it('with no catalog every model is unknown and nothing launches; a signed-out account skips the effort queries', async () => {

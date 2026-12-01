@@ -4,7 +4,7 @@
 import { spawnSync } from 'node:child_process';
 import { nativeCommand, serveBridge } from './bridge.js';
 import { errorObject } from './claude-map.js';
-import { binding, capabilities, checkStart, families, graceS, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, tiers, Translator, writeSnapshot,
+import { binding, capabilities, checkStart, families, graceS, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, readSnapshots, tiers, Translator, writeSnapshot,
   type BridgeOptions, type Catalog, type Tier } from './antigravity-map.js';
 
 const options: BridgeOptions = { agyBin: 'agy', passEnv: [], tiers: {} };
@@ -54,16 +54,19 @@ function queryCatalog(): Catalog {
   try { writeSnapshot(env, catalog, binding(nativeVersion, options)); } catch (e) { process.stderr.write(`catalog snapshot not written: ${String(e)}\n`); }
   return catalog;
 }
-const snapshot = () => readSnapshot(env, binding(nativeVersion, options));
-// validate may not reach the native's network services (§7). It judges against the snapshot a run.start would read
-// now, so that what it accepts run.start accepts too, and never beyond what this session's capabilities declared.
+// validate may not reach the native's network services (§7). It judges against the generation this session's
+// capabilities declared (stored, and so kept, when it listed models), or, before capabilities, the newest stored one.
 function validate(params: Record<string, unknown>): ReturnType<typeof checkStart> {
-  const stored = snapshot() ?? { ok: false, models: [], fetched_at: null,
-    note: catalog && !catalog.ok ? catalog.note : 'no catalog snapshot for this account and native version; capabilities has not been queried' };
-  const checked = checkStart(params, env, stored, true);
-  if (!catalog) return checked;
-  const declared = checkStart(params, env, catalog, true).violations.filter(v => !checked.violations.some(c => c.rule === v.rule && c.path === v.path));
-  return { start: checked.start, violations: [...checked.violations, ...declared] };
+  return checkStart(params, env, catalog ?? readSnapshot(env, binding(nativeVersion, options)) ?? { ok: false, models: [], fetched_at: null,
+    note: 'no catalog snapshot for this account and native version; capabilities has not been queried' }, true);
+}
+// run.start accepts what some stored generation accepts, so whichever generation a validate judged against, its
+// yes holds here too (§7); a removed model then fails at the native as model_unavailable. Refusals cite the newest.
+function checkRun(params: Record<string, unknown>): ReturnType<typeof checkStart> {
+  const generations = readSnapshots(env, binding(nativeVersion, options));
+  if (!generations.length) return checkStart(params, env, queryCatalog());
+  const checked = generations.map(g => checkStart(params, env, g));
+  return checked.find(c => !c.violations.length) ?? checked[0]!;
 }
 // `agy models` needs the account's credentials and answers without starting a conversation: exit 0 with the list,
 // or exit 1 and "Please sign in" when signed out.
@@ -90,7 +93,7 @@ serveBridge({
   graceS,
   initialize: () => { nativeVersion = lookupVersion(); return { ...capabilities(env, nativeVersion, { ok: true, models: [], fetched_at: null, note: null }).runner as object }; },
   capabilities: () => capabilities(env, nativeVersion, queryCatalog()),
-  check: (params, partial) => (partial ? validate(params) : checkStart(params, env, snapshot() ?? queryCatalog())),
+  check: (params, partial) => (partial ? validate(params) : checkRun(params)),
   probe: () => probeAuth(),
   prepare: (start, emit) => ({ argv: [...nativeCommand(env, options.agyBin), ...nativeArgs(start)], env: nativeEnv(env, options, start),
     stdin: nativeInput(start.resume ? start.resume.input.text : start.prompt.text), nativeSessionId: start.resume?.token ?? null,
