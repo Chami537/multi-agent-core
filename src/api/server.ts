@@ -1,3 +1,5 @@
+import { chooseDispatchTarget, specFromRun } from './dispatch.js';
+import { policyJournal } from './model-policy.js';
 import { syncPausedApproval } from './approvals.js';
 import { loadModelPolicy, type ModelPolicyInput } from '../core/model-policy.js';
 import { type ModelPolicyRecord, type PolicyDecision } from '../core/model-policy-admission.js';
@@ -164,7 +166,6 @@ export function createApiServer(config: ServerConfig): ApiServer {
     return row ? (JSON.parse(row.payload) as RunMetadata) : null;
   };
 
-  configureRunLifecycle({ runtime, store, projectMap, getRunMeta, runners: config.runners });
 
   const buildRunFromSpec = (params: {
     runId: string;
@@ -211,6 +212,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
 
     const run: Run = {
       id: runId,
+      priority: typeof spec.priority === 'number' ? spec.priority : 50,
       projectId: project.id,
       taskId,
       account: primary.account,
@@ -269,7 +271,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         account: primary.account,
         account_requested: (spec.account as string | null | undefined) ?? null,
         degrade: (spec.degrade as RunMetadata['placement']['degrade'] | undefined) ?? [],
-        fallbacks: [],
+        fallbacks: structuredClone((spec.fallbacks as unknown[]|undefined)??[]),
         active_fallback_index: null,
       },
       model_record: {
@@ -321,8 +323,37 @@ export function createApiServer(config: ServerConfig): ApiServer {
       client_ref: typeof spec.client_ref === 'string' ? spec.client_ref : null,
     };
 
+    if (!chooseDispatchTarget(run,meta,project,taskLevel,config.runners)) {run.state='held';run.reason='no_legal_target';}
     return { run, meta, warnings: check.warnings };
   };
+
+  configureRunLifecycle({ runtime, store, projectMap, getRunMeta, runners:config.runners, onInterrupted(run,meta,now) {
+    if(meta.on_interrupt!=='auto_continue' || run.preservation.state==='failed' || !['runner_crash','host_restart','recovery_failed','auth_failed','gateway_unavailable','quota_exhausted','upstream_unavailable','region_restricted'].includes(run.reason??'')) return;
+    if(store.db.prepare('SELECT run_id FROM api_auto_continues WHERE run_id=?').get(run.id)) return;
+    store.db.prepare('INSERT INTO api_auto_continues(run_id) VALUES (?)').run(run.id);
+    let depth=0,ancestor=meta;
+    while(ancestor.continues) {depth++;const prior=getRunMeta(ancestor.continues.run_id);if(!prior)break;ancestor=prior;}
+    if(depth>=3) return;
+    const task=JSON.parse(getTaskRow(meta.task_id)!.payload) as TaskRecord;
+    if(task.state!=='open') return;
+    const project=projectMap.get(meta.project_id)!;
+    const spec=specFromRun(meta,run);
+    const sha=run.preservation.sha??run.workspaceHead??meta.base.sha;
+    spec.base=sha?{kind:'commit',sha}:{kind:meta.base.kind,...(meta.base.ref?{ref:meta.base.ref}:{})};
+    const check=validateSelection({spec,pathPrefix:'overrides',policy:modelPolicy,store,by:'framework',decide:false,previous:meta.model_policy,operation:'auto_continue',classPath:'overrides.task_class',taskLevel:task.level,project,runners:config.runners});
+    if(check.violations.length) {
+      store.emit('alert',{kind:'model_policy_auto_continue_blocked',subject:{run_id:run.id},detail:{source_run_id:run.id,task_class:meta.model_policy?.task_class??null,policy:{id:modelPolicy.id,version:modelPolicy.version},violations:check.violations}},run,now);
+      policyJournal(store,meta,'auto_continue_blocked',{task_class:meta.model_policy?.task_class??null,policy:{id:modelPolicy.id,version:modelPolicy.version,sha256:modelPolicy.sha256},violations:check.violations},now);return;
+    }
+    const principal={principal:'framework',scopes:[]} as unknown as AuthPrincipal;
+    const built=buildRunFromSpec({runId:ulid('run',now),taskId:task.id,taskLevel:task.level,project,spec,principal,now,previous:meta.model_policy,operation:'auto_continue',continues:{run_id:run.id,mode:'takeover',sha},lineage:meta.lineage});
+    meta.continued_by.push(built.run.id);task.run_ids.push(built.run.id);task.version++;run.version++;
+    store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta),run.id);
+    store.db.prepare('UPDATE api_tasks SET payload=? WHERE id=?').run(JSON.stringify(task),task.id);
+    store.put(built.run);
+    store.db.prepare('INSERT INTO api_runs(id,task_id,project_id,client_ref,spec_fingerprint,payload,created_at) VALUES (?,?,?,?,?,?,?)').run(built.run.id,task.id,project.id,null,sha256Hex(canonicalJson(spec)),JSON.stringify(built.meta),now);
+    decisionJournal(store,built.meta,now);store.emit('run.created',{run:serializeRun(built.run,built.meta,null),version:built.run.version},built.run,now);stateEvent(store,built.run,null,now);
+  }});
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const requestId = ulid('req');
@@ -1680,14 +1711,15 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const project = projectMap.get(meta.project_id)!;
       const taskRow = getTaskRow(meta.task_id);
       const taskLevel: Level = taskRow ? (JSON.parse(taskRow.payload) as TaskRecord).level : 'L2';
+      const originalSpec=specFromRun(meta,run);
       const candidateSpec: Record<string, unknown> = {
         task_class: 'task_class' in bodyObj ? bodyObj.task_class : meta.model_policy?.task_class,
         ...('policy_override' in bodyObj ? {policy_override: bodyObj.policy_override} : {}),
         role: meta.role,
         title: bodyObj.title ?? meta.title,
         instructions: meta.instructions,
-        runner: bodyObj.runner ?? meta.placement.runner,
-        account: bodyObj.account !== undefined ? bodyObj.account : meta.placement.account_requested,
+        runner: bodyObj.runner ?? originalSpec.runner,
+        account: bodyObj.account !== undefined ? bodyObj.account : originalSpec.account,
         model: bodyObj.model ?? meta.model_record.requested,
         reasoning_effort: bodyObj.reasoning_effort ?? meta.effort_record.requested,
         tier_rationale: bodyObj.tier_rationale ?? meta.tier_rationale,
@@ -1700,6 +1732,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           ? { ...run.timeouts, ...(bodyObj.timeouts as Record<string, unknown>) }
           : run.timeouts,
         critical: bodyObj.critical ?? meta.critical,
+        fallbacks: bodyObj.fallbacks ?? meta.placement.fallbacks,
       };
       const check = validateSelection({
         policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, operation: 'patch', classPath: 'task_class', overridePath: 'policy_override',
@@ -1719,6 +1752,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const readOnlyDegraded = primary.degraded.some(d => d.capability === 'read_only');
 
       meta.model_policy = check.modelPolicy!;
+      meta.priority = typeof bodyObj.priority === 'number' ? bodyObj.priority : meta.priority;
+      meta.placement.fallbacks = structuredClone(candidateSpec.fallbacks as unknown[]);
       meta.title = String(candidateSpec.title);
       meta.critical = Boolean(candidateSpec.critical);
       meta.tier_rationale = String(candidateSpec.tier_rationale);
@@ -1747,6 +1782,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         forbidden_guarantee: primary.forbidden_guarantee,
       };
 
+      run.priority=meta.priority;
       run.account = primary.account;
       run.model = primary.model;
       run.modelAliases = primary.aliases;
@@ -2113,14 +2149,15 @@ export function createApiServer(config: ServerConfig): ApiServer {
         }
         const notesSuffix = typeof bodyObj.notes === 'string' && bodyObj.notes.length > 0 ? `\n\n[Continue Notes]\n${bodyObj.notes}` : '';
         const appendSuffix = typeof overrides.instructions_append === 'string' && overrides.instructions_append.length > 0 ? `\n\n${overrides.instructions_append}` : '';
+        const originalSpec=specFromRun(meta,source);
         const newSpec: Record<string, unknown> = {
           task_class: 'task_class' in overrides ? overrides.task_class : meta.model_policy?.task_class,
           ...('policy_override' in overrides ? {policy_override: overrides.policy_override} : {}),
           role: meta.role,
           title: meta.title,
           instructions: `${meta.instructions}${notesSuffix}${appendSuffix}`,
-          runner: overrides.runner ?? meta.placement.runner,
-          account: overrides.account !== undefined ? overrides.account : meta.placement.account_requested,
+          runner: overrides.runner ?? originalSpec.runner,
+          account: overrides.account !== undefined ? overrides.account : originalSpec.account,
           model: overrides.model ?? meta.model_record.requested,
           reasoning_effort: overrides.reasoning_effort ?? meta.effort_record.requested,
           tier_rationale: overrides.tier_rationale ?? meta.tier_rationale,

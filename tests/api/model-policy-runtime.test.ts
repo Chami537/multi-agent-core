@@ -18,7 +18,7 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
  beforeEach(async()=>{
   root=mkdtempSync(join(tmpdir(),'mac-a1-run-'));const repo=join(root,'repo');mkdirSync(repo);
   execFileSync('git',['init','-b','main',repo],{stdio:'ignore'});execFileSync('git',['-C',repo,'config','user.email','test@example.invalid']);execFileSync('git',['-C',repo,'config','user.name','Test']);writeFileSync(join(repo,'base'),'base');execFileSync('git',['-C',repo,'add','.']);execFileSync('git',['-C',repo,'commit','-m','base'],{stdio:'ignore'});
-  rt=new Runtime({root:join(root,'rt'),preserve:async(run,kind)=>{try{return {state:'saved',kind,sha:(()=>{execFileSync('git',['-C',run.workspace,'add','.']);execFileSync('git',['-C',run.workspace,'commit','--allow-empty','-m',`${kind} ${run.id}`],{stdio:'ignore',timeout:5000});return execFileSync('git',['-C',run.workspace,'rev-parse','HEAD'],{encoding:'utf8',timeout:5000}).trim();})(),error:null};}catch(e){return {state:'failed',kind,sha:null,error:String(e)}}},timing:{exitMs:300,graceMs:100,killMs:100}});
+  rt=new Runtime({root:join(root,'rt'),globalLimit:4,preserve:async(run,kind)=>{try{return {state:'saved',kind,sha:(()=>{execFileSync('git',['-C',run.workspace,'add','.']);execFileSync('git',['-C',run.workspace,'commit','--allow-empty','-m',`${kind} ${run.id}`],{stdio:'ignore',timeout:5000});return execFileSync('git',['-C',run.workspace,'rev-parse','HEAD'],{encoding:'utf8',timeout:5000}).trim();})(),error:null};}catch(e){return {state:'failed',kind,sha:null,error:String(e)}}},timing:{exitMs:300,graceMs:100,killMs:100}});
   caps=defaultFakeCapabilities();const high=caps[0].accounts[0].models[0];caps[0].accounts[0].models.push({...high,id:'fake-mid',tier:'mid',aliases:['mid-alias']},{...high,id:'other-mid',tier:'mid'},{...high,id:'fake-low',tier:'low'});
   policy=testPolicy();policy.classes.forEach((c:any)=>{c.tier.ceiling='mid';});
   api=createApiServer({runtime:rt,modelPolicy:policy,runners:caps,tokens:[{token:'test',token_id:'test',principal:'test',scopes:['read','submit','control','decide'],projects:['p']}],projects:[{id:'p',name:'p',default_branch:'main',workspace_path:repo,max_level:'L3',forbidden:[],limits:{concurrency:4},defaults:{timeouts:{total_s:120,idle_s:60},reclaim_after_s:3600}}]});url=(await api.listen(0,'127.0.0.1')).url;
@@ -66,6 +66,21 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
   const id=await create('quota_before_work');rt.start(id);await until(async()=>{await rt.tick();return rt.store.get(id).state==='queued';});
   expect((await get(id)).model_policy.effective.segment).toBeNull();expect(alerts(id).filter(e=>e.data.kind==='model_policy_unverified')).toHaveLength(0);
   rt.store.transaction(()=>{const r=rt.store.get(id);r.prompt=prompt(scenario([{op:'complete'}]));rt.store.put(r);});rt.start(id);const r=await settled(id);expect(r.model_policy.effective).toMatchObject({segment:2,check:'consistent'});
+ });
+
+ it('S-47(g): frozen primary dispatches approved fallback and uses its admitted range',async()=>{
+  const account=caps[0].accounts[0];caps[0].accounts.push({...structuredClone(account),id:'fallback'});
+  const id=await create(scenario([{op:'complete'}]),{account:'fake',fallbacks:[{runner:'fake',account:'fallback',model:'@low',reasoning_effort:'medium',degrade:[]}],policy_override:{bounds:['tier_floor'],override_reason:'fallback needed'}});
+  account.status='cooldown';rt.start(id);const r=await settled(id);expect(r.state).toBe('done');expect(r.placement.active_fallback_index).toBe(0);expect(r.model_policy.effective).toMatchObject({placement:'fallback:0',admitted:{model:'fake-low'},admitted_range:{tier:{min:'low',max:'mid'}},model:{check:'consistent'}});
+ });
+ it('S-43(e),S-47(m),S-49(f): auto_continue admits with framework or records one permanent blocked attempt',async()=>{
+  const failure=scenario([{op:'fail',error:{code:'quota_exhausted'},work_started:true}]);
+  const id=await create(failure,{on_interrupt:'auto_continue',model:'@low',policy_override:{bounds:['tier_floor'],override_reason:'needed'}});rt.start(id);await settled(id);
+  const source=await get(id);expect(source.continued_by).toHaveLength(1);const successor=await get(source.continued_by[0]);expect(successor.model_policy).toMatchObject({requested:{policy_override_source:'carried'},policy_decision:{operation:'auto_continue',decided_by:'framework',previous_decision_id:source.model_policy.policy_decision.decision_id,override:{by:'test',carried_from:source.model_policy.policy_decision.decision_id}}});
+  const second=await create(scenario([{op:'sleep',ms:100},{op:'fail',error:{code:'quota_exhausted'},work_started:true}]),{on_interrupt:'auto_continue'});rt.start(second);
+  policy.classes.forEach((c:any)=>c.effort.floor='high');expect(api.reloadModelPolicy({...policy,version:2})).toBe(true);const blocked=await settled(second),version=blocked.version;expect(blocked.state).toBe('interrupted');expect(blocked.continued_by).toEqual([]);
+  expect(alerts(second).filter(e=>e.data.kind==='model_policy_auto_continue_blocked')).toHaveLength(1);
+  policy.classes.forEach((c:any)=>c.effort.floor='medium');expect(api.reloadModelPolicy({...policy,version:3})).toBe(true);await rt.tick();expect((await get(second)).version).toBe(version);expect((await get(second)).continued_by).toEqual([]);
  });
 
 });

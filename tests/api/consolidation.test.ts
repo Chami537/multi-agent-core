@@ -164,7 +164,7 @@ describe('D2A consolidation: real fault windows and state invariants', () => {
     [{ base: { kind: 'run', run_id: 1 } }, 'runs[0].base.run_id'],
     [{ context: { notes: [] } }, 'runs[0].context.notes'],
     [{ degrade: [{ capability: ['read_only'], mode: 'advisory', reason: 'x' }] }, 'runs[0].degrade[0].capability'],
-    [{ fallbacks: [{ runner: 'fake', base: { kind: 'commit', sha: 123 } }] }, 'runs[0].fallbacks[0].base.sha'],
+    [{ fallbacks: [{ runner: 'fake', model: '@high', reasoning_effort: 123 }] }, 'runs[0].fallbacks[0].reasoning_effort'],
   ])('R3-A: nested invalid types are 400 with the exact field path (%j)', async (extra, path) => {
     const response = await post('tasks', { project_id: 'p', title: 'T', goal: 'G', level: 'L2', runs: [spec(extra)] });
     expect(response.status).toBe(400); expect((await response.json()).error.details.violations).toContainEqual(expect.objectContaining({ path }));

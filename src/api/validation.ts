@@ -69,6 +69,10 @@ export function collectTaskCreateUnknownFields(body: Record<string, unknown>, ve
 
 export function collectRunSpecUnknownFields(spec: Record<string, unknown>, prefix: string, version = '0.3'): string[] {
   const unknown = findUnknownFields(spec, versionedFields(RUN_SPEC_FIELDS, version), prefix);
+  if (Array.isArray(spec.fallbacks)) spec.fallbacks.forEach((f,i)=> {
+    unknown.push(...findUnknownFields(f,['runner','account','model','reasoning_effort','degrade'],`${prefix}.fallbacks[${i}]`));
+    if (isPlainObject(f) && Array.isArray(f.degrade)) f.degrade.forEach((d,j)=>unknown.push(...findUnknownFields(d,DEGRADE_FIELDS,`${prefix}.fallbacks[${i}].degrade[${j}]`)));
+  });
   if (Array.isArray(spec.degrade)) {
     spec.degrade.forEach((d, idx) => {
       unknown.push(...findUnknownFields(d, DEGRADE_FIELDS, `${prefix}.degrade[${idx}]`));
@@ -264,12 +268,9 @@ export function checkRunSpecPhase1(spec: Record<string, unknown>, prefix: string
   let availableIn = 'Phase 2';
 
   if (Array.isArray(spec.depends_on) && spec.depends_on.length > 0) paths.push(`${prefix}.depends_on`);
-  if (spec.priority !== undefined && spec.priority !== 50) paths.push(`${prefix}.priority`);
   if (spec.base && typeof spec.base === 'object' && (spec.base as Record<string, unknown>).kind === 'run') {
     paths.push(`${prefix}.base.kind`);
   }
-  if (Array.isArray(spec.fallbacks) && spec.fallbacks.length > 0) paths.push(`${prefix}.fallbacks`);
-  if (spec.on_interrupt !== undefined && spec.on_interrupt !== 'notify') paths.push(`${prefix}.on_interrupt`);
 
   if (spec.budget !== undefined && spec.budget !== null) {
     paths.push(`${prefix}.budget`);

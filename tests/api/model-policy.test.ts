@@ -119,4 +119,14 @@ describe('A1 API admission, policy snapshots and atomic journals',()=>{
     rt.store.db.exec('DROP TRIGGER fail_policy');expect((await create(spec(),h)).status).toBe(201);
   });
 
+  it('S-44(d),S-47(g,i): fallback is explicit, gated and included in the override',async()=>{
+    const fallback={runner:'fake',account:null,model:'@low',reasoning_effort:'medium',degrade:[]};
+    const bad=await create(spec({fallbacks:[fallback]}));expect(bad.status).toBe(422);expect(bad.body.error.violations[0]).toMatchObject({rule:'MODEL_POLICY_TIER_BELOW_FLOOR',path:'runs[0].fallbacks[0].model',placement:'fallback:0'});
+    const good=await create(spec({fallbacks:[fallback],policy_override:{bounds:['tier_floor'],override_reason:'fallback needed'}}));expect(good.status).toBe(201);
+    expect(good.body.runs[0].model_policy.policy_decision.placements.map((p:any)=>p.overridden)).toEqual([[],['tier_floor']]);
+    expect((await create(spec({fallbacks:[{runner:'fake',reasoning_effort:'medium'}]}))).status).toBe(400);
+    const id=good.body.runs[0].id;
+    const widened=await patch(id,{fallbacks:[fallback,fallback]},'control');expect(widened.status).toBe(422);expect(widened.body.error.violations.some((v:any)=>v.override_not_carried==='placement_changed'&&v.placement==='fallback:1')).toBe(true);
+  });
+
 });

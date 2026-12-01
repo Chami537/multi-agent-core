@@ -1,3 +1,6 @@
+import { chooseDispatchTarget } from './dispatch.js';
+import { move } from '../core/lifecycle.js';
+import { stateEvent } from '../store/ingest.js';
 import { syncPausedApproval } from './approvals.js';
 import { effectiveFeatures } from './capabilities.js';
 import type { RunnerCapability } from './types.js';
@@ -34,8 +37,26 @@ export function configureRunLifecycle(params: {
   store: Store;
   projectMap: Map<string, ProjectConfig>;
   getRunMeta: (id: string) => RunMetadata | null;
+  onInterrupted?: (run: Run, meta: RunMetadata, now: number) => void;
 }): void {
   const { runtime, store, projectMap, getRunMeta } = params;
+  runtime.setPrepareDispatchHook((run,now)=> {
+    const meta=getRunMeta(run.id);if(!meta) return true;
+    const task=store.db.prepare('SELECT payload FROM api_tasks WHERE id=?').get(run.taskId) as {payload:string};
+    const before=JSON.stringify([run.account,run.model,run.reasoningEffort,meta.placement]);
+    const available=chooseDispatchTarget(run,meta,projectMap.get(run.projectId)!,JSON.parse(task.payload).level,params.runners);
+    if (before===JSON.stringify([run.account,run.model,run.reasoningEffort,meta.placement]) && ((available && run.state!=='held') || (!available && run.state==='held'))) return available;
+    store.transaction(()=> {
+      const from=run.state;
+      if(!available && run.state!=='held') move(run,'held','no_legal_target','T6',now);
+      if(available && run.state==='held') move(run,'queued',null,'T7',now);
+      if(before!==JSON.stringify([run.account,run.model,run.reasoningEffort,meta.placement])) {
+        run.version++;store.emit('run.updated',{version:run.version,changes:{placement:meta.placement}},run,now);
+      }
+      store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta),run.id);
+      store.put(run);if(from!==run.state) stateEvent(store,run,from,now);
+    });return available;
+  });
   runtime.setSegmentStartedHook((run) => {
     const meta = getRunMeta(run.id);
     if (!meta?.model_policy?.policy_decision) return;
@@ -122,6 +143,7 @@ export function configureRunLifecycle(params: {
     syncPausedApproval(store,run,meta,now);
     meta.ended_at = new Date(now).toISOString();
     store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta), run.id);
+    if (run.state === 'interrupted') params.onInterrupted?.(run,meta,now);
     if (run.state !== 'done' || !run.workspaceHead || !meta.lineage || ['review', 'audit'].includes(run.role)) return;
     const rows = store.db.prepare('SELECT id, payload FROM api_runs WHERE task_id=?').all(run.taskId) as { id: string; payload: string }[];
     const members = rows.map(row => JSON.parse(row.payload) as RunMetadata).filter(m => m.lineage?.branch_id === meta.lineage!.branch_id);

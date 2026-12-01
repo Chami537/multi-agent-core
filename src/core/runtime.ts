@@ -51,6 +51,8 @@ export class Runtime {
     this.beforeFinalizeHook = before;
     this.finalizedHook = after;
   }
+  private prepareDispatchHook: ((run: Run, now: number) => boolean) | null = null;
+  setPrepareDispatchHook(hook: (run: Run, now: number) => boolean): void { this.prepareDispatchHook=hook; }
   private segmentStartedHook: ((run: Run, now: number) => void) | null = null;
   setSegmentStartedHook(hook: (run: Run, now: number) => void): void { this.segmentStartedHook = hook; }
   private recoverHook: ((stage: 'before_takeover_commit', run: Run) => void) | null = null;
@@ -104,7 +106,7 @@ export class Runtime {
   }
   private snapshot(): Snapshot {
     const accounts: Snapshot['accounts'] & Record<string, { limit: number; healthy: boolean; frozenUntil: number | null }> = {};
-    const runs = this.store.list().map(run => {
+    const runs = this.store.list().sort((a,b)=>(b.priority??50)-(a.priority??50)).map(run => {
       const facts = run.segment ? this.host.facts(run.runDir, run.segment) : null;
       accounts[run.account] = { limit: this.options.globalLimit ?? 1, healthy: true, frozenUntil: null };
       return { id: run.id, state: run.state, inputMode: run.inputMode, reservation: run.reservation, projectId: run.projectId, account: run.account,
@@ -122,6 +124,8 @@ export class Runtime {
       waiting: run.state === 'waiting' && c.waitingSince !== null && t.waiting_s !== null ? c.waitingSince + t.waiting_s * 1000 : null };
   }
   start(id: string, now = Date.now()): void {
+    const beforeDispatch = this.store.get(id);
+    if (['queued','held','leasing'].includes(beforeDispatch.state) && this.prepareDispatchHook && !this.prepareDispatchHook(beforeDispatch,now)) throw new Error('capacity_or_state_unavailable');
     const eligible = decide(this.snapshot(), now).some(d => d.runId === id && ['start', 'deliver_input'].includes(d.action));
     if (!eligible) throw new Error('capacity_or_state_unavailable');
     const r = this.store.get(id);

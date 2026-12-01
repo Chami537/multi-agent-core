@@ -1,3 +1,4 @@
+import { fallbackSpec } from './dispatch.js';
 import type { Store } from '../store/database.js';
 import { ulid } from './protocol.js';
 import type { ModelPolicy } from '../core/model-policy.js';
@@ -18,7 +19,7 @@ export function validateSelection(params: Parameters<typeof validateRunSpec>[0] 
   operation?: PolicyDecision['operation'] | undefined; overrideInput?: unknown; classPath?: string; overridePath?: string;
 }) {
   const check = validateRunSpec(params);
-  const specs: Record<string, unknown>[] = [params.spec, ...((params.spec.fallbacks as Record<string, unknown>[] | undefined) ?? []).map(f => ({...params.spec, ...f, task_class:params.spec.task_class, fallbacks:[], policy_override:undefined}))];
+  const specs: Record<string, unknown>[] = [params.spec, ...((params.spec.fallbacks as Record<string, unknown>[] | undefined) ?? []).map(f => fallbackSpec(params.spec,f))];
   const placements: AdmissionPlacement[] = [];
   specs.forEach((spec,i) => {
     const path = i === 0 ? params.pathPrefix : `${params.pathPrefix}.fallbacks[${i-1}]`;
