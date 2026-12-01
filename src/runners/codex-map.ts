@@ -158,32 +158,42 @@ function relative(text: string): number | null {
   const unit = m[2]!.toLowerCase();
   return Number(m[1]) * (unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1);
 }
+// OpenAI API error codes (error.code, or error.type when the body has no code) with an unambiguous class.
+// Codes outside this table fall through to the HTTP status: `server_error` or `invalid_request_error` say no more than it.
+const structuredCodes: Record<string, string> = {
+  model_not_found: 'model_unavailable', context_length_exceeded: 'context_overflow', insufficient_quota: 'quota_exhausted', usage_limit_reached: 'quota_exhausted', rate_limit_exceeded: 'rate_limited',
+  invalid_api_key: 'auth_failed', unsupported_country_region_territory: 'region_restricted',
+};
 // codex exec reports a fatal error only as text: either an API error body serialized as JSON (model_unavailable
 // recording: {status, error: {code, type, message}}) or `unexpected status NNN <reason>: ...` (auth_failed
 // recording). Structured code first, then the HTTP status, text patterns only as a fallback.
 export function classify(message: string | null, at: number): ErrorObject {
   let text = message ?? '', code: string | null = null, status: number | null = null;
   try {
-    const body = JSON.parse(text) as { status?: unknown; error?: { code?: unknown; message?: unknown } };
+    const body = JSON.parse(text) as { status?: unknown; error?: { code?: unknown; type?: unknown; message?: unknown } };
     if (body && typeof body === 'object') {
       if (typeof body.status === 'number') status = body.status;
       if (typeof body.error?.code === 'string') code = body.error.code;
+      else if (typeof body.error?.type === 'string') code = body.error.type;
       if (typeof body.error?.message === 'string') text = body.error.message;
     }
   } catch { const m = /\bunexpected status (\d{3})\b/.exec(text); if (m) status = Number(m[1]); }
   const native = { code, status, excerpt: message };
   const by = (c: string, classified_by: Evidence['classified_by'], timing: Parameters<typeof errorObject>[4] = {}, resets: Evidence['resets_at_from'] = null) =>
     errorObject(c, text || c, native, { classified_by, resets_at_from: resets }, timing);
-  const quota = () => {
+  const quota = (classified_by: Evidence['classified_by']) => {
     const iso = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/.exec(text)?.[0];
-    if (iso) return by('quota_exhausted', 'text_pattern', { resets_at: new Date(iso).toISOString() }, 'text');
+    if (iso) return by('quota_exhausted', classified_by, { resets_at: new Date(iso).toISOString() }, 'text');
     const rel = relative(text);
-    return rel === null ? by('quota_exhausted', 'text_pattern') : by('quota_exhausted', 'text_pattern', { resets_at: new Date(at + rel * 1000).toISOString() }, 'relative');
+    return rel === null ? by('quota_exhausted', classified_by) : by('quota_exhausted', classified_by, { resets_at: new Date(at + rel * 1000).toISOString() }, 'relative');
   };
+  const structured = code === null ? undefined : structuredCodes[code];
+  if (structured === 'quota_exhausted') return quota('structured');
+  if (structured === 'rate_limited') return by('rate_limited', 'structured', { retry_after_s: relative(text) });
+  if (structured) return by(structured, 'structured');
   if (regionText.test(text)) return by('region_restricted', 'text_pattern');
   if (overflowText.test(text)) return by('context_overflow', 'text_pattern');
-  if (quotaText.test(text)) return quota();
-  if (code === 'model_not_found') return by('model_unavailable', 'structured');
+  if (quotaText.test(text)) return quota('text_pattern');
   if (status === 401 || status === 403) return by('auth_failed', 'http_status');
   if (status === 429) return by('rate_limited', 'http_status', { retry_after_s: relative(text) });
   if (status !== null && status >= 500 && status <= 504) return by('upstream_unavailable', 'http_status');

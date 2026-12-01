@@ -105,13 +105,19 @@ codex exec [resume] --json --ignore-user-config --skip-git-repo-check -m <model.
 
 exec 只以文本报告致命错误，有两种形态：错误体被序列化成 JSON 放进 `message`（`model_unavailable`：`status`、`error.code`、`error.message`），
 或 `unexpected status NNN <reason>: …`（`auth_failed`）。先看结构化 `error.code`，再看 HTTP 状态，文本只作兜底，并在 `evidence.classified_by` 中注明。
+结构化码只收语义明确的几种；`server_error`、`invalid_request_error` 这类不比状态码多说什么的，仍按状态码分类。
 
 | 原生证据 | `code` |
 |---|---|
+| `error.code`（没有 `code` 时取 `error.type`）为 `model_not_found` | `model_unavailable`（结构化） |
+| …为 `context_length_exceeded` | `context_overflow`（结构化） |
+| …为 `insufficient_quota`、`usage_limit_reached` | `quota_exhausted`（结构化；`resets_at` 规则同下面的文本兜底） |
+| …为 `rate_limit_exceeded` | `rate_limited`（结构化；只取文本中明说的等待时长） |
+| …为 `invalid_api_key` | `auth_failed`（结构化） |
+| …为 `unsupported_country_region_territory` | `region_restricted`（结构化） |
 | 文本为地区限制（即使是 403） | `region_restricted` |
 | 文本为上下文超长 | `context_overflow` |
 | `[usageLimitExceeded]`、「hit your usage limit」等 | `quota_exhausted`（`resets_at` 只取带时区的时间戳或相对时长；「6:18 PM」这样的本地钟点为 `null`） |
-| `error.code: model_not_found` | `model_unavailable`（结构化） |
 | 401/403 | `auth_failed` |
 | 429 | `rate_limited`（不臆测等待时间） |
 | 500–504 | `upstream_unavailable`（`--ignore-user-config` 不加载自定义 provider，桥不经网关；从不报 `gateway_unavailable`） |

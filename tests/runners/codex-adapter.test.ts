@@ -160,8 +160,11 @@ describe('Codex bridge mapping: synthetic faults (mapping logic only, evidence: 
   });
 
   it('region_restricted: access category, never auth, even with a 403', () => {
-    expect(fail('region_restricted').fin.error).toMatchObject({ code: 'region_restricted', category: 'access', retryable: false, native: { status: 403 },
-      evidence: { classified_by: 'text_pattern' } });
+    expect(fail('region_restricted').fin.error).toMatchObject({ code: 'region_restricted', category: 'access', retryable: false,
+      native: { status: 403, code: 'unsupported_country_region_territory' }, evidence: { classified_by: 'structured' } });
+    // Without the structured code the text alone still says region, not auth.
+    expect(classify(JSON.stringify({ status: 403, error: { message: 'Country, region, or territory not supported' } }), 0))
+      .toMatchObject({ code: 'region_restricted', evidence: { classified_by: 'text_pattern' } });
   });
 
   it('unknown_event: unrecognised lines and item types become native.unknown and the run still completes', () => {
@@ -194,6 +197,29 @@ describe('Codex bridge mapping: synthetic faults (mapping logic only, evidence: 
     expect(classify(JSON.stringify({ type: 'error', status: 418, error: { message: 'teapot', code: 'brewing' } }), 0)).toMatchObject({ code: 'runner_internal',
       native: { code: 'brewing', status: 418 }, evidence: { classified_by: 'http_status' } });
     expect(classify(null, 0)).toMatchObject({ code: 'runner_internal' });
+  });
+
+  it('structured OpenAI error codes decide before the HTTP status, even when the message text says nothing', () => {
+    const body = (status: number, error: Record<string, unknown>) => JSON.stringify({ type: 'error', status, error: { message: 'request failed', ...error } });
+    const cases: [string, number, Record<string, unknown>, Record<string, unknown>][] = [
+      ['context_length_exceeded', 400, { code: 'context_length_exceeded', type: 'invalid_request_error' }, { code: 'context_overflow' }],
+      ['insufficient_quota', 429, { code: 'insufficient_quota', type: 'insufficient_quota' }, { code: 'quota_exhausted', resets_at: null }],
+      ['usage_limit_reached (type only)', 429, { type: 'usage_limit_reached' }, { code: 'quota_exhausted' }],
+      ['rate_limit_exceeded', 429, { code: 'rate_limit_exceeded', message: 'Rate limit reached. Please try again in 20s.' }, { code: 'rate_limited', retry_after_s: 20 }],
+      ['invalid_api_key', 401, { code: 'invalid_api_key' }, { code: 'auth_failed' }],
+      ['unsupported_country_region_territory', 403, { code: 'unsupported_country_region_territory' }, { code: 'region_restricted' }],
+      ['model_not_found', 404, { code: 'model_not_found' }, { code: 'model_unavailable' }],
+    ];
+    for (const [name, status, error, expected] of cases) {
+      expect(classify(body(status, error), 0), name).toMatchObject({ ...expected, native: { status }, evidence: { classified_by: 'structured' } });
+    }
+    expect(classify(body(400, { code: 'context_length_exceeded' }), 0).native.code).toBe('context_length_exceeded');
+    // A quota code still takes an explicit reset time from the text, never a guessed one.
+    expect(classify(body(429, { code: 'insufficient_quota', message: 'Quota exceeded; resets at 2026-12-02T00:00:00Z' }), 0))
+      .toMatchObject({ code: 'quota_exhausted', resets_at: '2026-12-02T00:00:00.000Z', evidence: { classified_by: 'structured', resets_at_from: 'text' } });
+    // Codes that say no more than the status keep the status classification.
+    expect(classify(body(400, { code: null, type: 'invalid_request_error' }), 0)).toMatchObject({ code: 'invalid_request', evidence: { classified_by: 'http_status' } });
+    expect(classify(body(500, { code: 'server_error' }), 0)).toMatchObject({ code: 'upstream_unavailable', evidence: { classified_by: 'http_status' } });
   });
 
   it('large output: message, tool input and output are truncated so every protocol line stays under 1 MiB', () => {
