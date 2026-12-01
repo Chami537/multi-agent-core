@@ -40,24 +40,95 @@ interface ServerResult { ok: boolean; timedOut: boolean; spawnError: string | nu
 
 // Runs `copilot --headless --stdio --no-auto-update` from `/` in a short-lived helper so the synchronous
 // capabilities/probe handlers enforce one total deadline, drive Content-Length JSON-RPC requests one at a time
-// (copilot disconnects immediately on stdin EOF), and kill + reap the server before returning.
+// (copilot disconnects immediately on stdin EOF), and sweep the entire server process tree before returning.
 const serverHelper = `
 const { spawn } = require('node:child_process');
-const cfg = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-const child = spawn(cfg.cmd[0], cfg.cmd.slice(1), { cwd: '/', env: cfg.env, stdio: ['pipe', 'pipe', 'pipe'] });
-let buf = Buffer.alloc(0), rawOut = '', stderr = '', timedOut = false, spawnError = null, done = false;
-const replies = {}, waiters = new Map();
-const finish = (code, signal) => {
-  if (done) return; done = true; clearTimeout(timer);
-  process.stdout.write(JSON.stringify({ ok: !timedOut && !spawnError && code === 0, timedOut, spawnError, code, signal, replies, rawOut, stderr }));
+const { readdirSync, readFileSync } = require('node:fs');
+const cfg = JSON.parse(readFileSync(0, 'utf8'));
+const child = spawn(cfg.cmd[0], cfg.cmd.slice(1), { cwd: '/', env: cfg.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+let buf = Buffer.alloc(0), rawOut = '', stderr = '', timedOut = false, spawnError = null, finishing = false, done = false, closed = false;
+let exitCode = null, exitSignal = null;
+const replies = {}, waiters = new Map(), tracked = new Map();
+const procInfo = pid => {
+  try {
+    const raw = readFileSync('/proc/' + pid + '/stat', 'utf8');
+    const fields = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
+    return { state: fields[0], parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] };
+  } catch { return null; }
 };
-const timer = setTimeout(() => {
-  timedOut = true;
-  try { child.kill('SIGKILL'); } catch {}
-  for (const r of waiters.values()) r(null);
-  waiters.clear();
-}, cfg.timeoutMs);
-child.on('error', e => { spawnError = String(e.message || e); finish(null, null); });
+const processes = () => {
+  const table = new Map();
+  try {
+    for (const name of readdirSync('/proc')) if (/^\\d+$/.test(name)) { const info = procInfo(Number(name)); if (info && info.state !== 'Z') table.set(Number(name), info); }
+  } catch {}
+  return table;
+};
+const childStart = child.pid ? procInfo(child.pid)?.start ?? null : null;
+const track = (table = processes()) => {
+  if (!child.pid) return;
+  const frontier = [child.pid];
+  for (const [pid, start] of tracked) if (table.get(pid)?.start === start) frontier.push(pid);
+  const seen = new Set(frontier);
+  while (frontier.length) {
+    const parent = frontier.pop();
+    for (const [pid, info] of table) {
+      if (info.parent === parent && tracked.get(pid) !== info.start) {
+        tracked.set(pid, info.start);
+        if (!seen.has(pid)) { seen.add(pid); frontier.push(pid); }
+      }
+    }
+  }
+};
+const leftovers = (table = processes()) => {
+  const out = [];
+  for (const [pid, info] of table) {
+    if (pid === process.pid) continue;
+    const isChild = pid === child.pid && childStart !== null && info.start === childStart;
+    const isTracked = tracked.get(pid) === info.start;
+    const inChildGroup = child.pid && childStart !== null && info.group === child.pid && BigInt(info.start) >= BigInt(childStart);
+    if (isChild || isTracked || inChildGroup) out.push(pid);
+  }
+  return out;
+};
+const sweep = async () => {
+  track();
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const table = processes();
+    track(table);
+    const victims = leftovers(table);
+    if (!victims.length) return;
+    for (const pid of victims) {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+      if (table.get(pid)?.group === pid && pid !== process.pid) try { process.kill(-pid, 'SIGKILL'); } catch {}
+    }
+    await new Promise(r => setTimeout(r, 20));
+  }
+};
+const destroyStreams = () => {
+  try { child.stdin.destroy(); } catch {}
+  try { child.stdout.destroy(); } catch {}
+  try { child.stderr.destroy(); } catch {}
+};
+const poll = setInterval(() => track(), 100);
+const finish = async (code, signal) => {
+  if (finishing) return; finishing = true;
+  clearTimeout(timer); clearInterval(poll);
+  for (const r of waiters.values()) r(null); waiters.clear();
+  if (timedOut && child.pid) {
+    track();
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+    try { child.kill('SIGKILL'); } catch {}
+  }
+  await sweep();
+  destroyStreams();
+  if (!done) {
+    done = true;
+    process.stdout.write(JSON.stringify({ ok: !timedOut && !spawnError && code === 0, timedOut, spawnError, code, signal, replies, rawOut, stderr }), () => process.exit(0));
+    setTimeout(() => process.exit(0), 500).unref();
+  }
+};
+const timer = setTimeout(() => { timedOut = true; void finish(null, 'SIGKILL'); }, cfg.timeoutMs);
+child.on('error', e => { spawnError = String(e.message || e); if (!child.pid) void finish(null, null); });
 child.stderr.on('data', c => { stderr = (stderr + c.toString('utf8')).slice(-4096); });
 child.stdout.on('data', c => {
   rawOut = (rawOut + c.toString('utf8')).slice(-4096);
@@ -75,10 +146,13 @@ child.stdout.on('data', c => {
     if (msg && msg.id !== undefined && waiters.has(msg.id)) { const r = waiters.get(msg.id); waiters.delete(msg.id); r(msg); }
   }
 });
+child.on('exit', (code, signal) => {
+  exitCode = code; exitSignal = signal; clearInterval(poll);
+  if (!closed) setTimeout(() => { if (!finishing) void finish(exitCode, exitSignal); }, 500).unref();
+});
 child.on('close', (code, signal) => {
-  for (const r of waiters.values()) r(null);
-  waiters.clear();
-  finish(code, signal);
+  closed = true;
+  void finish(code, signal);
 });
 const send = (id, method) => new Promise(resolve => {
   waiters.set(id, resolve);

@@ -28,6 +28,14 @@ if (argv.includes('--version')) {
 if (argv.includes('--headless') && argv.includes('--stdio')) {
   // SDK server mode. Replies come from the recorded documents; a request with no recorded reply is method not found.
   log({ query: argv });
+  if (own['server-orphan']) {
+    for (const detached of [false, true]) {
+      const child = spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{}); setInterval(()=>{}, 60_000)"],
+        { stdio: 'ignore', detached });
+      child.unref();
+      appendFileSync(own['server-orphan'], `${JSON.stringify({ pid: child.pid, parent: process.pid, detached })}\n`);
+    }
+  }
   if (own.auth === 'garbled') { out('panic: runtime error'); process.exit(2); }
   const doc = JSON.parse(readFileSync(join(fixtures, own.auth === 'logged_out' ? 'server.logged_out.json' : 'server.account.json'), 'utf8'));
   if (own.catalog && own.catalog !== 'account' && own.auth !== 'logged_out') {

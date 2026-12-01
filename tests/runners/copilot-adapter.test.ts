@@ -536,8 +536,9 @@ describe('Copilot bridge process over the native stub', () => {
     expect(run.events).toHaveLength(0);
   });
 
-  it('RC-34: a server query that does not answer is cut at its budget, inside the method limit', async () => {
-    const ctrl = bridge({ stub: ['--stub-server-delay', '60000'], env: { MAC_SESSION_KIND: 'control' } });
+  it('RC-34: a server query that does not answer is cut at its budget, inside the method limit, sweeping its descendant tree', async () => {
+    const orphanLog = join(temp(), 'probe-orphans.log');
+    const ctrl = bridge({ stub: ['--stub-server-delay', '60000', '--stub-server-orphan', orphanLog], env: { MAC_SESSION_KIND: 'control' } });
     await ctrl.rpc('initialize', control);
     const t0 = Date.now();
     ctrl.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'probe', params: { level: 'auth' } })}\n`);
@@ -545,7 +546,16 @@ describe('Copilot bridge process over the native stub', () => {
     expect(Date.now() - t0).toBeLessThan(15_000);
     const probe = (JSON.parse(ctrl.rawLines.find(l => l.startsWith('{"jsonrpc":"2.0","id":77'))!) as { result: Record<string, unknown> }).result;
     expect(probe).toMatchObject({ status: 'failed', billable: false, components: [{ id: 'auth', status: 'unknown', error: { code: 'runner_internal', native: { excerpt: expect.stringContaining('timed out') } } }] });
+    const orphans = readFileSync(orphanLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { pid: number; parent: number; detached: boolean });
+    expect(orphans.map(o => o.detached)).toEqual([false, true]);
+    for (const pid of [...new Set(orphans.flatMap(o => [o.parent, o.pid]))]) {
+      const info = processInfo(pid);
+      expect(!info || info.state === 'Z').toBe(true);
+    }
     await until(() => !readdirSync('/proc').some(p => /^\d+$/.test(p) && (processInfo(Number(p))?.parent === ctrl.child.pid)), 3_000);
+    ctrl.closeStdin();
+    expect((await ctrl.waitForExit()).code).toBe(0);
+    expect(ctrl.isGroupAlive()).toBe(false);
   }, 20_000);
 
   it('RC-10: probe auth asks the SDK server for the signed-in account, never billable; other levels are refused', async () => {
@@ -718,8 +728,9 @@ describe('Copilot bridge process over the native stub', () => {
     expect((await retiered.rpc('validate', { start: runStart('ok_simple') })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
   });
 
-  it('RC-34: slow capabilities query is cut at its 25 s budget inside the 30 s method limit with no child left behind', async () => {
-    const ctrl = bridge({ stub: ['--stub-server-delay', '60000'], env: { MAC_SESSION_KIND: 'control' } });
+  it('RC-34: slow capabilities query is cut at its 25 s budget inside the 30 s method limit with its descendant tree swept', async () => {
+    const orphanLog = join(temp(), 'caps-orphans.log');
+    const ctrl = bridge({ stub: ['--stub-server-delay', '60000', '--stub-server-orphan', orphanLog], env: { MAC_SESSION_KIND: 'control' } });
     await ctrl.rpc('initialize', control);
     const t0 = Date.now();
     ctrl.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 88, method: 'capabilities', params: {} })}\n`);
@@ -728,7 +739,16 @@ describe('Copilot bridge process over the native stub', () => {
     const caps = (JSON.parse(ctrl.rawLines.find(l => l.startsWith('{"jsonrpc":"2.0","id":88'))!) as { result: Record<string, any> }).result;
     expect(caps.models).toEqual([]);
     expect(caps.catalog.note).toContain('timed out');
+    const orphans = readFileSync(orphanLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { pid: number; parent: number; detached: boolean });
+    expect(orphans.map(o => o.detached)).toEqual([false, true]);
+    for (const pid of [...new Set(orphans.flatMap(o => [o.parent, o.pid]))]) {
+      const info = processInfo(pid);
+      expect(!info || info.state === 'Z').toBe(true);
+    }
     await until(() => !readdirSync('/proc').some(p => /^\d+$/.test(p) && (processInfo(Number(p))?.parent === ctrl.child.pid)), 3_000);
+    ctrl.closeStdin();
+    expect((await ctrl.waitForExit()).code).toBe(0);
+    expect(ctrl.isGroupAlive()).toBe(false);
   }, 35_000);
 
   it('A1 model policy integration: catalog tiers and uncontrolled auto effort enforce admission bounds and check effective divergence', () => {
