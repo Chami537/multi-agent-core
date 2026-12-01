@@ -2428,7 +2428,7 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 | `data.stage` | 写入时机 | `data` 的其余字段 |
 |---|---|---|
 | `decision` | 每次判定，与判定段同一事务 | `run_id`、`task_class`、`requested`、`policy_decision`（`override_reason` 在其 `override` 中） |
-| `effective` | 生效段的结论第一次得出或发生变化时，与更新生效段同一事务 | `run_id`、`decision_id`、`effective` |
+| `effective` | 生效段的 `model.check`、`reasoning_effort.check`、任一 `worst`、`check` 或 `action` 变化时（[§19.7](#197-实际生效值核对)），与更新生效段同一事务 | `run_id`、`decision_id`、`effective` |
 
 台账只增不改：同一 run 的每次判定、每次结论变化各成一条，按 `decision_id` 串联。run 资源给出当前的三段，台账给出全部历史。被拒的选型请求不写台账，它们的结论保存在幂等记录（[§2.6](#26-提交幂等p3)）和请求审计日志（[§16.3](#163-其他要求)）中。
 
@@ -2436,12 +2436,14 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 
 **【设计决定 SD-28】** v0.2 只在 `effective` 与 `resolved` 不等价时标 `mismatch` 并告警（[§8.2](#82-模型与强度的三段记录)）。A1 把 runner 回报的实际生效值同时与**准入值**和**准入范围**对照，按结论分级处置。
 
-**准入值与准入范围**：run 派单（或改派）选定 placement 之后确定。
+**准入值与准入范围**：run 派单（或改派）选定 placement 之后确定，按段确定：每段按该段实际执行的 placement 核对；经 T8 回到调度后改派到另一个 placement 的，之后各段按新的 placement 核对。
 
 - **准入值**：`model.resolved` 及其在所选账号目录中的 `tier`，以及请求的 `reasoning_effort`。
 - **准入范围**：每个维度上取生效规则的界与准入值的并：下限为 `min(floor, 准入值)`，上限为 `max(ceiling, 准入值)`。经 override 放行的准入值因此在范围内，比它更越界的值不在。所选模型没有强度控制时，强度维度没有范围。
 
-**逐维度结论** `check`
+**段结束**：宿主消费了本段的 `run.finished`，或者确认端点没有发出 `run.finished` 就已退出（Runner Protocol §9.6）。
+
+**逐维度结论** `check`（每段单独得出）
 
 | 结论 | 条件 |
 |---|---|
@@ -2449,28 +2451,42 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 | `consistent` | 回报值与准入值等价。模型按目录的 `id` 与 `aliases` 比较，强度按归一化值比较 |
 | `divergent` | 回报值与准入值不等价，但仍在准入范围内 |
 | `out_of_policy` | 回报值在准入范围之外；或者回报值定位不到目录档位：模型既不是所选账号目录中任何模型的 `id`，也不在其 `aliases` 中（`reason: uncatalogued`），或者强度只有 `effective_native`、按目录反向映射不到归一化值（`reason: unmapped`） |
-| `unverified` | 段已结束（`run.finished` 已消费），本段始终没有该维度的回报（`effective_source: unknown`） |
+| `unverified` | 段已结束，本段始终没有该维度的回报（`effective_source: unknown`） |
 | `not_applicable` | 仅强度维度：所选模型没有强度控制 |
 
-整体结论取两个维度中更严重的一个，严重程度依次为 `out_of_policy` > `divergent` > `unverified` > `pending` > `consistent` > `not_applicable`。run 的结论取各段中最严重的一个：后续段恢复一致，不撤销之前的结论。
+严重程度依次为 `out_of_policy` > `divergent` > `unverified` > `pending` > `consistent` > `not_applicable`。
+
+**跨段汇总**：
+
+1. **计入核对的段**：经 T8 回到调度的段（启动未产生工作，[§9.2](#92-状态迁移)）如果始终没有回报，不计入：不判 `unverified`，不告警，不参与汇总。它如果有回报（比如 `session.started` 已给出生效值），照常核对并计入，越界照常处置。其余段都计入。
+2. **当前值与最严重值分开给出**：生效段中每个维度的 `effective`、`tier`、`source`、`check`、`reason` 取最近一个计入核对的段；该维度的 `worst` 取全部计入核对的段中最严重的结论及其所在段。整体结论 `check` 取两个维度的 `worst.check` 中更严重的一个。后续段恢复一致时，当前值随之更新，`worst` 与 `check` 不回退，不撤销之前的结论。
 
 **生效段** `model_policy.effective`
 
 | 字段 | 说明 |
 |---|---|
 | `decision_id` | 核对所依据的判定 |
-| `placement` | 实际执行的 placement，`primary` 或 `fallback:<i>`；未派单时为 `null` |
-| `admitted` | `{model, tier, reasoning_effort}`：准入值；未派单时为 `null` |
-| `admitted_range` | `{tier: {min, max}, effort: {min, max} 或 null}`；未派单时为 `null` |
-| `model` | `{effective, tier, source, check, reason}`。`effective`、`source` 取自 §8.2 的 `model.effective`、`model.effective_source`；`tier` 是回报值在目录中的档位，定位不到时为 `null`；`reason` 只在 `out_of_policy` 时不为 `null` |
-| `reasoning_effort` | `{effective, effective_native, source, check, reason}`，规则同上 |
-| `check` | 整体结论 |
-| `action` | `none`、`alerted` 或 `paused`：已采取的处置 |
+| `segment` | 最近一个计入核对的段的段号；还没有这样的段时为 `null` |
+| `placement` | 该段实际执行的 placement，`primary` 或 `fallback:<i>`；未派单时为 `null` |
+| `admitted` | `{model, tier, reasoning_effort}`：该段的准入值；未派单时为 `null` |
+| `admitted_range` | `{tier: {min, max}, effort: {min, max} 或 null}`：该段的准入范围；未派单时为 `null` |
+| `model` | `{effective, tier, source, check, reason, worst}`。前五项取自 `segment` 所指的段：`effective`、`source` 取自 §8.2 的 `model.effective`、`model.effective_source`；`tier` 是回报值在目录中的档位，定位不到时为 `null`；`reason` 只在 `out_of_policy` 时不为 `null`。`worst` 为 `{check, reason, segment}`：全部计入核对的段中本维度最严重的结论；同样严重时取较早的段 |
+| `reasoning_effort` | `{effective, effective_native, source, check, reason, worst}`，规则同上。`effective_native` 是 Runner Protocol §11.3 回报的原生取值，`reason: unmapped` 依据它判定 |
+| `check` | 整体结论：两个维度的 `worst.check` 中更严重的一个 |
+| `action` | `none`、`alerted` 或 `paused`：对本 run 采取过的最强处置（`paused` > `alerted` > `none`）。`paused` 表示某次核对提交了 `guard` 停止请求；run 的最终状态以 run 资源为准，比如保全失败时按 [§9.6](#96-停止请求完成候选与收尾) 转 `interrupted` |
 | `checked_at` | time\|null：最近一次核对的时间 |
 
 **禁止用准入值填充**：与 §8.2 相同，没有回报时 `effective` 为 `null`，结论只能是 `pending` 或 `unverified`，不得是 `consistent`。
 
-**核对时机**：宿主在消费 runner 回报（`session.started`、`model.changed`、`run.finished`；Runner Protocol §14）的同一个事务中，同时更新 §8.2 的三段记录与生效段。结论变化时写台账的 `effective` 条目；`run.model_effective` 事件的 `data` 增补 `model_policy`（生效段）。
+**核对时机与顺序**：宿主在消费 runner 回报（`session.started`、`model.changed`、`run.finished`；Runner Protocol §14）的同一个事务中，同时更新 §8.2 的三段记录与生效段。事务内的顺序是规范性的，与 [§9.6](#96-停止请求完成候选与收尾)「预算判定先于候选」同理：
+
+1. 累计用量并做预算判定（[§7.8](#78-预算与时钟的执行规则)、§9.6）；
+2. 更新三段记录与生效段，得出本段结论。这条回报首次使本段某个维度为 `out_of_policy`，实际执行 placement 的生效规则为 `on_effective_breach: pause`，并且 run 还没有停止请求时，提交 `guard` 停止请求，`stop_request.reason` 为原因码 `model_policy_breach`；
+3. 这条回报是 `run.finished` 时，最后才登记结局候选。
+
+因此，由 `run.finished` 首次暴露的越界（目标只在最终回执中给出生效值，或者端点没有先发 `model.changed`）同样在候选之前提交停止请求，按 §9.6 竞争表第一行裁定：run 转 `paused`，不转 `done`，也不做交付物校验；runner 已完成的工作照常以 WIP 保全，候选的 outcome 记入台账。按这个顺序，本段的生效值核对不会晚于本段的结局候选。第 1 步已经提交了 `budget` 停止请求，或者 run 已有其他停止请求（主管的 `cancel`、`pause` 等）时，第 2 步不再提交（§9.6：两个停止请求只保留一个），告警与台账照记，本次核对的处置记为 `alerted`。
+
+生效段的 `model.check`、`reasoning_effort.check`、任一 `worst`、`check` 或 `action` 变化时，写台账的 `effective` 条目；`run.model_effective` 事件的 `data` 增补 `model_policy`（生效段）。
 
 **处置**
 
@@ -2478,8 +2494,8 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 |---|---|---|
 | `consistent`、`not_applicable`、`pending` | 无 | 无 |
 | `divergent` | v0.2 的 `model_mismatch` 或 `effort_mismatch` 照发（§8.2），其 `detail` 增补 `policy_check: "divergent"` | 不打断 run |
-| `out_of_policy` | 除 mismatch 告警外，另发 `alert`（kind `model_policy_breach`），`detail` 为 `{decision_id, dimension, admitted, effective, admitted_range, reason, action}` | 按实际执行 placement 的生效规则的 `on_effective_breach`：`alert` 只告警。`pause` 时在同一事务中提交 `guard` 停止请求（[§9.6](#96-停止请求完成候选与收尾)），run 经 T15 转 `paused`，`state_reason.code` 为 `model_policy_breach`，WIP 照常保全，并打开 `paused_run` 审批。与结局候选的竞争按 §9.6 裁定：结局候选已先提交时不再提交停止请求，告警与台账照记，`action` 为 `alerted` |
-| `unverified` | 只有实际执行的目标声明了该维度的回报（`model_reporting` 或 `effort_reporting` 不为 `none`，[§6.2](#62-runner--账号能力条目)）时，发 `alert`（kind `model_policy_unverified`）；声明为 `none` 时不告警 | 不打断 run，台账照记 |
+| `out_of_policy` | 除 mismatch 告警外，另发 `alert`（kind `model_policy_breach`），`detail` 为 `{decision_id, segment, dimension, admitted, effective, admitted_range, reason, action}`。每段每个维度至多一次 | 按实际执行 placement 的生效规则的 `on_effective_breach`：`alert` 只告警，`action` 为 `alerted`。`pause` 按上文第 2 步提交 `guard` 停止请求，run 经 T15 转 `paused`，`state_reason.code` 取停止请求的 `reason`，即 `model_policy_breach`；WIP 照常保全，并打开 `paused_run` 审批，`action` 为 `paused`。run 已有停止请求时不再提交，`action` 为 `alerted` |
+| `unverified` | 只有实际执行的目标声明了该维度的回报（`model_reporting` 或 `effort_reporting` 不为 `none`，[§6.2](#62-runner--账号能力条目)）时，发 `alert`（kind `model_policy_unverified`），每段每个维度至多一次；声明为 `none` 时不告警。不计入核对的 T8 段不判 `unverified`，见「跨段汇总」 | 不打断 run，台账照记 |
 
 **新增 run 原因码**（追加到 [§15.4](#154-run-终止原因码)）：
 
@@ -2499,7 +2515,7 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 
 A1 **不修改** [Runner Protocol](runner-protocol.md)：条款、能力声明、事件、错误码、一致性用例（RC-01–RC-54）与准入规则都不变，A1 不新增 RC 用例。理由如下：
 
-1. **核对只消费已有义务**：§19.7 用到的输入都是 Runner Protocol 已规定的回报义务。实际生效值只能来自原生证据，没有证据时为 `null`、来源为 `unknown`（Runner Protocol §11.4）；生效值变化或首次得知时必须发 `model.changed`（§10.2）；回报能力经 `model_reporting`、`effort_reporting` 如实声明（§6.2），并由 RC-16、RC-17、RC-18、RC-46 核验。宿主据此就能得出 §19.7 的全部结论。
+1. **核对只消费已有义务**：§19.7 用到的输入都是 Runner Protocol 已规定的回报义务。实际生效值只能来自原生证据，没有证据时为 `null`、来源为 `unknown`（Runner Protocol §11.4）；生效值变化或首次得知时必须发 `model.changed`（§10.2）；回报能力经 `model_reporting`、`effort_reporting` 如实声明（§6.2），并由 RC-16、RC-17、RC-18、RC-46 核验。宿主据此就能得出 §19.7 的全部结论。宿主也不依赖端点一定在 `run.finished` 之前发出 `model.changed`：生效值首次出现在 `run.finished` 中时，§19.7 规定的事务内顺序（核对先于登记结局候选）照样保证处置生效。
 2. **继承本地缺省的通道在上游关闭**：端点在 `effort: default` 时不传强度参数（Runner Protocol §9.2），这是原生工具按本地配置自选强度的唯一协议内通道。A1 在准入时以 `MODEL_POLICY_DEFAULT_INHERITED` 关闭它，不需要改变端点行为。显式给出的模型与强度必须原样下发，这一义务已在 §9.2 中。
 3. **不把回报改为必选**：强制所有 runner 回报实际生效值，会把不能回报的 runner（比如 `model_reporting: none` 的 Antigravity）排除在准入之外，或者逼它虚报，违反「不得虚报」（P1）。A1 改为在 Supervisor 侧如实记 `unverified`，并只对声明了回报、却没有回报的目标告警。
 
