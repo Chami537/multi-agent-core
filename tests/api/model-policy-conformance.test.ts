@@ -21,7 +21,7 @@ describe('A1 S-43–S-49 and C-12 supplemental HTTP conformance',()=>{
   rt=new Runtime({root:join(root,'rt'),preserve:markerPreserver});const runners=defaultFakeCapabilities();const high=runners[0]!.accounts[0]!.models[0]!;high.efforts=['minimal','low','medium','high','xhigh','max','default'];
   runners[0]!.accounts[0]!.models.push({...structuredClone(high),id:'fake-mid',tier:'mid'},{...structuredClone(high),id:'fake-low',tier:'low'});
   const policy=testPolicy();policy.classes.forEach(c=>c.tier.ceiling='mid');
-  cfg={runtime:rt,modelPolicy:policy,runners,tokens:[{token:'owner',token_id:'owner',principal:'owner',scopes:['read','submit','control','decide'],projects:['p']},{token:'controller',token_id:'controller',principal:'controller',scopes:['read','submit','control'],projects:['p']}],projects:[{id:'p',name:'p',default_branch:'main',workspace_path:join(root,'repo'),max_level:'L3',forbidden:[],limits:{concurrency:4},defaults:{timeouts:{total_s:600,idle_s:60},reclaim_after_s:3600}}]};
+  cfg={runtime:rt,modelPolicy:policy,runners,tokens:[{token:'owner',token_id:'owner',principal:'owner',scopes:['read','submit','control','decide'],projects:['p']},{token:'controller',token_id:'controller',principal:'controller',scopes:['read','submit','control'],projects:['p']},{token:'submitter',token_id:'submitter',principal:'submitter',scopes:['read','submit'],projects:['p']}],projects:[{id:'p',name:'p',default_branch:'main',workspace_path:join(root,'repo'),max_level:'L3',forbidden:[],limits:{concurrency:4},defaults:{timeouts:{total_s:600,idle_s:60},reclaim_after_s:3600}}]};
   api=createApiServer(cfg);url=(await api.listen()).url;
  });
  afterEach(async()=>{await api.close();rt.close();rmSync(root,{recursive:true,force:true});});
@@ -84,6 +84,39 @@ describe('A1 S-43–S-49 and C-12 supplemental HTTP conformance',()=>{
   const next=structuredClone(cfg.modelPolicy);next.version=2;
   expect(()=>createApiServer({...cfg,modelPolicy:next,tokens:[{...cfg.tokens[0],principal:'framework'}]})).toThrow('reserved_principal');
   expect(JSON.parse((rt.store.db.prepare('SELECT payload FROM api_model_policy WHERE id=1').get() as any).payload).version).toBe(1);
+ });
+
+ it.each(['mechanical','standard','complex','expert'])('S-44,S-45: parameterized policy boundaries for %s',async task_class=>{
+  const before=rt.store.meta().high;
+  for(const [extra,rule] of [
+   [{model:'@low'},'MODEL_POLICY_TIER_BELOW_FLOOR'],[{model:'@high'},'MODEL_POLICY_TIER_ABOVE_CEILING'],
+   [{reasoning_effort:'low'},'MODEL_POLICY_EFFORT_BELOW_FLOOR'],[{reasoning_effort:'max'},'MODEL_POLICY_EFFORT_ABOVE_CEILING'],
+   [{reasoning_effort:'default'},'MODEL_POLICY_DEFAULT_INHERITED'],
+  ] as const) {const r=await create({task_class,...extra});expect(r.status).toBe(422);expect(r.body.error.violations.map((v:any)=>v.rule)).toEqual([rule]);}
+  expect(rt.store.list()).toHaveLength(0);expect(rt.store.meta().high).toBe(before);expect((rt.store.db.prepare('SELECT COUNT(*) n FROM api_journal').get() as any).n).toBe(0);
+  expect((await create({task_class})).status).toBe(201);
+ });
+ it.each(['0.2','0.3'])('S-43(f,g): %s cannot reselect an unclassified legacy resource',async version=>{
+  const made=await create(),id=made.body.runs[0].id;
+  rt.store.transaction(()=>{const row=rt.store.db.prepare('SELECT payload FROM api_runs WHERE id=?').get(id) as any,m=JSON.parse(row.payload);delete m.model_policy;rt.store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(m),id);});
+  const before=await get(id),rejected=await patch(id,{critical:true},headers(version));expect(rejected.status).toBe(422);expect(rejected.body.error.violations[0]).toMatchObject({rule:'MODEL_POLICY_UNCLASSIFIED',path:'task_class'});expect(await get(id)).toEqual(before);
+  pause(id);const paused=await get(id),next=await post(`/v0/runs/${id}/continue`,{mode:'resume'},headers(version));expect(next.status).toBe(422);expect(next.body.error.violations[0]).toMatchObject({rule:'MODEL_POLICY_UNCLASSIFIED',path:'overrides.task_class'});expect(await get(id)).toEqual(paused);expect(rt.store.list()).toHaveLength(1);
+  const classified=await post(`/v0/runs/${id}/continue`,{mode:'resume',overrides:{task_class:'complex'}});expect(classified.status).toBe(201);expect(classified.body.run.model_policy.task_class).toBe('complex');
+ });
+ it('S-47(i): carried effort can return to the original approved bound, but never exceed it',async()=>{
+  const r=await create({reasoning_effort:'minimal',policy_override:{bounds:['effort_floor'],override_reason:'approved minimum'}}),id=r.body.runs[0].id,origin=r.body.runs[0].model_policy.policy_decision.decision_id;
+  for(const reasoning_effort of ['low','minimal']) {const p=await patch(id,{reasoning_effort},headers('0.3','controller'));expect(p.status).toBe(200);expect(p.body.model_policy.policy_decision.override).toMatchObject({by:'owner',carried_from:origin});}
+  const p=structuredClone(cfg.modelPolicy);p.version=2;p.classes.forEach((c:any)=>c.tier={floor:'high',ceiling:'high'});expect(api.reloadModelPolicy(p)).toBe(true);
+  const source=await create({model:'@mid',policy_override:{bounds:['tier_floor'],override_reason:'approved middle tier'}}),sourceId=source.body.runs[0].id;
+  const tooLow=await patch(sourceId,{model:'@low'},headers('0.3','controller'));expect(tooLow.status).toBe(422);expect(tooLow.body.error.violations[0].override_not_carried).toBe('beyond_approved');
+  pause(sourceId);const before=await get(sourceId),change=await post(`/v0/runs/${sourceId}/continue`,{mode:'resume',overrides:{task_class:'expert'}},headers('0.3','submitter'));expect(change.status).toBe(422);expect(change.body.error.violations.some((v:any)=>v.override_not_carried==='task_class_changed')).toBe(true);expect(await get(sourceId)).toEqual(before);
+ });
+ it('S-49(h): current class owns dev and reworked-dev counts independently of successor class',async()=>{
+  const source=await create({task_class:'mechanical'}),id=source.body.runs[0].id;expect((await patch(id,{task_class:'standard'})).status).toBe(200);
+  rt.store.transaction(()=>{const r=rt.store.get(id);r.state='done';r.workspaceHead='a'.repeat(40);rt.store.put(r);});
+  const next=await post(`/v0/runs/${id}/continue`,{mode:'rework',overrides:{task_class:'expert'}});expect(next.status).toBe(201);
+  const usage=await (await fetch(`${url}/v0/usage?group_by=task_class&task_id=${source.body.task.id}`,{headers:headers()})).json() as any;
+  expect(usage.rows).toEqual(expect.arrayContaining([expect.objectContaining({group:{task_class:'standard'},runs:1,dev_runs:1,reworked_dev_runs:1}),expect.objectContaining({group:{task_class:'expert'},runs:1,dev_runs:1,reworked_dev_runs:0})]));expect(usage.rows.reduce((n:number,r:any)=>n+r.runs,0)).toBe(2);
  });
 
  it('N1: every executable review fallback needs independence or an authorized waiver',async()=>{
