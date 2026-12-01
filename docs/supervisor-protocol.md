@@ -2319,7 +2319,17 @@ Phase 1 实现事件落盘与 JSON 补收页，SSE 在 Phase 4 实现；Phase 1 
 | `MODEL_POLICY_OVERRIDE_REASON_REQUIRED` | policy | 否 | 给了 `policy_override`，但缺少有效的 `override_reason`（[§19.5](#195-越界放行override)） |
 | `MODEL_POLICY_OVERRIDE_INVALID` | policy | 否 | `policy_override` 列出了不需要放行的界（每个这样的界一条），或者显式给出 override 对象的令牌缺少 `decide` scope（一条）（[§19.5](#195-越界放行override)） |
 
-**HTTP 状态**：以上违规都以 `422 validation_failed` 返回（[§15.2](#152-http-状态与错误码) 的既有错误码，A1 不新增 HTTP 错误码）。A1 判定以请求结构合法为前提：请求中有 `SCHEMA_INVALID` 时，按 v0.2 以 `400 invalid_request` 返回（这时错误体没有 `violations`，[§15.1](#151-错误体)），不进行 A1 判定，也不报 `MODEL_POLICY_*` 违规。`task_class` 取值不在词汇表内、`policy_override` 结构不合法（见 §19.5）属于 `SCHEMA_INVALID`。`POST /v0/runs/validate` 照常返回 `200`，违规列在 `violations` 中。
+**HTTP 状态**：以上违规都以 `422 validation_failed` 返回（[§15.2](#152-http-状态与错误码) 的既有错误码，A1 不新增 HTTP 错误码），与 §7.5 其他规则的违规一并列在 `violations` 中。`POST /v0/runs/validate` 返回 `200`，违规列在 `violations` 中，`ok: false`。
+
+**结构前提**：A1 判定以请求结构合法为前提。请求中有任一 `SCHEMA_INVALID`（包括 `task_class` 取值不在词汇表内、`policy_override` 结构不合法，见 §19.5）时，不进行 A1 判定：响应的任何位置都不出现 `MODEL_POLICY_*` 违规，O-05 的预判定 `resolved[i].model_policy` 为 `null`。这时的 HTTP 状态：
+
+| 操作 | 请求中有 `SCHEMA_INVALID` 时 |
+|---|---|
+| 写操作：O-06、O-09、O-13、O-16 | `400 invalid_request`，不论是否还有其他规则的违规（§7.5「这类违规以 `400` 返回」）。错误体按 [§15.1](#151-错误体) 没有顶层 `violations`；出错位置可以放在 `details` 中 |
+| O-05，按 `0.3` 声明 | 按 [§7.7](#77-追加-run-与-dry-run)「总是返回 `200`」：`ok: false`，`violations` 含这些 `SCHEMA_INVALID` |
+| O-05，按 `0.2` 声明 | HTTP 状态按 v0.2 不变，A1 不作规定；同样不进行 A1 判定 |
+
+请求中有未知字段时（[§2.4](#24-前向兼容must-ignore)），任何操作（包括 O-05）都按 v0.2 返回 `400 invalid_request`（`details.unknown_fields`），同样不进行 A1 判定。D2a 现行的状态码与这里的差距见 [§19.9](#199-http-api-变更清单)「D2a 现状核对」。
 
 **违规项的附加字段**：v0.2 的违规项为 `{rule, kind, path, message}`。`MODEL_POLICY_*` 违规另带下列字段，客户端只能依据这些字段（和 `rule`）处置，不能解析 `message`：
 
@@ -2570,28 +2580,31 @@ A1 **不修改** [Runner Protocol](runner-protocol.md)：条款、能力声明�
 
 **版本**
 
-- 实现 A1 的实例在发现端点中列出 `"versions": ["0.2", "0.3"]`（[§3.2](#32-发现端点)）。实例只有完整实现 §19 才能声明支持 `0.3`，不得部分实现。
+- 实现 A1 的实例在发现端点中列出 `"versions": ["0.2", "0.3"]`（[§3.2](#32-发现端点)）。A1 从实现它的阶段（Phase 2B）起就以 `0.3` 声明：`0.2` 请求体不能携带 `task_class`（§2.4），不声明 `0.3` 的实例无法真正启用 A1。
+- **闸门不得部分实现**：声明 `0.3` 的实例，对它已经实现的每一个选型操作（[§19.1](#191-范围与选型操作)，包括服务端发起的 `auto_continue`）都必须执行 §19.4、§19.5 的判定，写 §19.6 的判定段与台账，并对它派出的每个 run 做 §19.7 的核对。不得有已实现的选型操作绕过闸门，也不得只实现其中一部分规则（比如只拒绝未分级，不按策略表判定）。
+- **随依附的操作分阶段**：A1 的一部分字段与语义依附于 v0.2 中按阶段实现的操作与字段：`fallbacks`、`on_interrupt: auto_continue`（Phase 2）、批量调档（Phase 3）、review/audit 角色与 `GET /v0/usage`（Phase 4）。依附对象尚未实现时，按 [§17.4](#174-分阶段一致性子集) 以 `501 not_implemented` 拒绝；A1 在它们上面的部分随它们一起实现。这与 v0.2 自身的做法相同：Phase 1 的实例声明 `0.2`，同时以 `501` 拒绝后续阶段的操作。
+- **完整一致**：「完整一致」（S-01–S-49 全部通过）与 v0.2 一样只在 Phase 4 之后要求，各阶段的门槛是 [§19.10](#1910-一致性用例) 的分阶段子集。
 - 读请求按 [§3.3](#33-请求协商) 取 min。按 `0.2` 读取的客户端照常收到新增字段与枚举值，按 must-ignore 处理（[§2.4](#24-前向兼容must-ignore)）。
 - 写请求不降级（§3.3）：按 `0.3` 声明的写请求发往只支持 `0.2` 的服务端，返回 `400 protocol_version_unsupported`。A1 字段因此不会被旧服务端静默忽略。
 - 策略闸门不按客户端版本放宽：实现 A1 的实例对按 `0.2` 声明的写请求同样执行 A1 准入（见下文「`0.2` 客户端」）。
 
-**端点影响总览**：A1 不新增、不删除端点，也不改任何端点的路径、方法、scope 与幂等类别（[§5](#5-操作清单) 的 O-01–O-33，包括 D2a 已实现的 28 个端点）。全部变更都是新增字段、新增枚举值，以及已有端点上的新增校验规则。
+**端点影响总览**：A1 不新增、不删除端点，也不改任何端点的路径、方法、scope 与幂等类别（[§5](#5-操作清单) 的 O-01–O-33，包括 D2a 已实现的 28 个端点，按方法与路径计）。全部变更都是新增字段、新增枚举值，以及已有端点上的新增校验规则。
 
 | 端点 | 请求变更 | 响应变更 |
 |---|---|---|
 | O-03 `GET /v0/capabilities` | — | `vocabulary.task_classes`；顶层 `model_policy`（[§19.3](#193-策略表)）；策略表变化时 `ETag` 随之变化 |
-| O-05 `POST /v0/runs/validate` | RunSpec 增补 `task_class`、`policy_override` | `violations` 可含 `MODEL_POLICY_*`；`resolved[i]` 增补 `model_policy`，即预判定 `{outcome, policy, placements}`。预判定不预留、不绑定，提交时按当时的策略表重新判定 |
+| O-05 `POST /v0/runs/validate` | RunSpec 增补 `task_class`、`policy_override` | `violations` 可含 `MODEL_POLICY_*`；`resolved[i]` 增补 `model_policy`，即预判定 `{outcome, policy, placements}`。预判定不预留、不绑定，提交时按当时的策略表重新判定。按 `0.3` 声明、请求中有 `SCHEMA_INVALID` 时返回 `200`、`ok: false`，不做 A1 判定，`resolved[i].model_policy` 为 `null`（[§19.4](#194-准入判定与拒绝码)「结构前提」） |
 | O-06 `POST /v0/tasks`、O-09 `POST /v0/tasks/{task_id}/runs` | RunSpec 增补 `task_class`（必填）、`policy_override` | run 增补 `model_policy`（[§19.6](#196-选型台账)）；`warnings` 可含 `REVIEW_CLASS_BELOW_SUBJECT` |
 | O-12 `GET /v0/runs`、`GET /v0/runs/{run_id}` | — | run 增补 `model_policy`；`state_reason.code` 可为 `model_policy_breach` |
 | O-13 `PATCH /v0/runs/{run_id}` | 可改字段增补 `task_class`、`policy_override` | 同 O-12；判定段 `operation: patch`。响应仍是 run 资源本身，A1 警告只在判定段的 `policy_decision.warnings` 中返回（[§19.2](#192-难度等级-task_class)） |
 | O-16 `POST /v0/runs/{run_id}/continue` | `overrides` 增补 `task_class`、`policy_override` | 新 run 带 `model_policy`（`operation: continue`）；`warnings` 可含 `REVIEW_CLASS_BELOW_SUBJECT` |
 | O-20 `POST /v0/runs/batch-adjust` | 不变 | 越界的项为 `outcome: skipped`、`reason: validation_failed`，附 `MODEL_POLICY_*` 违规 |
 | O-22 `GET /v0/runs/{run_id}/result` | — | `code` 可为 `model_policy_breach` |
-| O-29 `POST /v0/tasks/{task_id}/journal` | `kind: model_policy` 保留给服务端，客户端提交时返回 `400 invalid_request` | — |
+| O-29 `POST /v0/tasks/{task_id}/journal` | `kind: model_policy` 保留给服务端，客户端提交时返回 `400 invalid_request`；服务端自己写入的条目不经 O-29 | — |
 | O-30 `GET /v0/tasks/{task_id}/journal` | — | 可含 `kind: model_policy` 条目（`data.stage` 为 `decision`、`effective` 或 `auto_continue_blocked`） |
 | O-31 `GET /v0/approvals` | — | `paused_run` 的 `reason.code` 可为 `model_policy_breach` |
 | O-32 `GET /v0/events` | — | `run.model_effective` 的 `data` 增补 `model_policy`（生效段）；`alert.kind` 增补 `model_policy_breach`、`model_policy_unverified`、`model_policy_rejected`、`model_policy_auto_continue_blocked`；`model_mismatch`、`effort_mismatch` 告警的 `detail` 增补 `policy_check`；`capabilities.changed` 的 `changed.fields` 可含 `model_policy` |
-| O-33 `GET /v0/usage` | `group_by` 增补 `task_class` | 行的 `group` 可含 `task_class`，用于按难度复盘返工率 |
+| O-33 `GET /v0/usage` | `group_by` 增补 `task_class` | 行的 `group` 可含 `task_class`，用于按难度复盘返工率；未分级的 run（A1 之前创建）归入 `task_class: null` 一组。分组依据是 run 当前的 `model_policy.task_class` |
 
 不受影响的端点：O-01、O-02、O-04、O-07、O-08、O-10、O-11、O-14、O-15、O-17、O-18、O-19、O-21、O-23–O-28。其中 O-17 上下文包的 `suggested`（[§10.3](#103-续做-post-v0runsrun_idcontinue)）仍是只读提示，不受策略表约束；客户端按它提交时照常判定。
 
@@ -2604,8 +2617,10 @@ A1 **不修改** [Runner Protocol](runner-protocol.md)：条款、能力声明�
 | 对有强度控制的模型用 `default` | 422 | `validation_failed` | `MODEL_POLICY_DEFAULT_INHERITED` |
 | override 缺理由 | 422 | `validation_failed` | `MODEL_POLICY_OVERRIDE_REASON_REQUIRED`，连同它本想放行的越界 |
 | override 多余，或令牌缺 `decide` | 422 | `validation_failed` | `MODEL_POLICY_OVERRIDE_INVALID`（`reason`） |
-| `task_class` 取值非法；`policy_override` 结构非法 | 400 | `invalid_request` | `SCHEMA_INVALID` |
-| `model` 或 `reasoning_effort` 缺失 | 400 | `invalid_request` | `SCHEMA_INVALID`（v0.2 不变） |
+| 沿用的 override 因改了 `task_class`、placement 或超出批准范围而不放行 | 422 | `validation_failed` | 相应的越界规则，带 `override_not_carried` |
+| `PATCH` 或 `continue` 显式给出 `task_class: null` | 422 | `validation_failed` | `MODEL_POLICY_UNCLASSIFIED` |
+| `task_class` 取值非法；`policy_override` 结构非法 | 400 | `invalid_request` | `SCHEMA_INVALID`（写操作；O-05 按 `0.3` 返回 `200`，§19.4「结构前提」） |
+| `model` 或 `reasoning_effort` 缺失 | 400 | `invalid_request` | `SCHEMA_INVALID`（v0.2 不变；O-05 同上） |
 | 按 `0.2` 声明的请求带 `task_class` 或 `policy_override` | 400 | `invalid_request` | —（`details.unknown_fields`，§2.4） |
 
 **与 D2a 幂等、台账语义的衔接**
@@ -2617,6 +2632,22 @@ A1 **不修改** [Runner Protocol](runner-protocol.md)：条款、能力声明�
 5. **同一事务**：判定、资源变更、判定段与台账 `decision` 条目，和 §2.6「记录与变更同事务」中的幂等记录在同一个 SQLite 事务中提交。事务没有提交时它们都不存在；此时返回的 5xx 不被记录，同键重试按新请求执行，并按重试当时的策略表判定。批量调档按 [§10.7](#107-批量调档-post-v0runsbatch-adjust) 逐项提交，每项的判定与该项进度在同一事务中。
 6. **validate**：不写幂等记录，不写台账，它的预判定不约束之后的提交。
 7. **版本与事件**：判定与生效段的每次更新都使 run 的 `version` 加 1，相关事件的 `data.version` 按 [§13.4](#134-事件类型) 给出。[§13.6](#136-快照与订阅衔接算法) 的合并算法不变。
+
+**D2a 现状核对**（main `d759e63`）：下表是 D2a 与 A1 要求之间的差距，Phase 2B 实现 A1 时必须对齐。它们都是实现层面的差距，对齐它们不改变 v0.2 的条款。
+
+| # | D2a 现状 | 位置 | A1 的要求 |
+|---|---|---|---|
+| 1 | 消费 runner 回报的事务中先执行归约（`run.finished` 在其中登记结局候选），之后才更新模型与强度记录 | `src/store/ingest.ts:51–52`（归约）、`:73`（`buildModelAndEffortRecords`） | 预算判定 → 生效值核对 → 登记结局候选（[§19.7](#197-实际生效值核对)「核对时机与顺序」） |
+| 2 | `guard` 停止请求的结局原因写死为 `memory_limit`，不取停止请求的 `reason` | `src/core/lifecycle.ts:56` | A1 的 `guard` 停止请求以 `model_policy_breach` 结局（§19.7） |
+| 3 | 宿主内置的 fake 缺省能力声明 `model_reporting: "final"`、`effort_reporting: "final"`，不是 Runner Protocol §6.2 的枚举值（`per_event`、`session`、`none`）；fake 端点自己声明的是 `session` | `src/api/capabilities.ts:138–139`；`src/runners/fake.ts:262` | §19.7 只按 §6.2 的取值判断是否发 `model_policy_unverified`。生效值首次出现在 `run.finished` 中的情形由第 1 项的顺序覆盖，与声明无关 |
+| 4 | O-05：类型层面的 `SCHEMA_INVALID` 返回 `400`（出错位置在 `details.violations`）；必填字段缺失（缺 `model`、`role` 等）进入 `200` 响应的 `violations` | `src/api/server.ts:583–590`、`:653` | 按 `0.3` 声明时一律 `200`、`ok: false`（[§19.4](#194-准入判定与拒绝码)「结构前提」）；按 `0.2` 声明时不变 |
+| 5 | O-06：违规全是 `SCHEMA_INVALID` 时返回 `400`；与其他规则的违规混在一起时返回 `422`，`violations` 中含 `SCHEMA_INVALID` | `src/api/server.ts:895–897` | 有任一 `SCHEMA_INVALID` 即 `400`，不做 A1 判定 |
+| 6 | O-09、O-13、O-16：类型层面的错误先以 `400` 返回；之后的合并校验查出的违规一律 `422`，其中也包括 `SCHEMA_INVALID` | `src/api/server.ts:1182–1188`、`:1679–1681`、`:2105–2107` | 同第 5 项 |
+| 7 | O-13 的响应直接是 run 资源，没有 `warnings[]` | `src/api/server.ts:1740` | A1 警告放在判定段的 `warnings` 中（[§19.6](#196-选型台账)） |
+| 8 | 强度记录只保留 `effective` 与 `effective_source`，丢弃 Runner Protocol §11.3 的 `effective_native` | `src/core/model-records.ts:33–51`、`src/api/types.ts:171–177` | 保留 `effective_native`，用于判 `reason: unmapped`（§19.7） |
+| 9 | fake 场景脚本中的模型切换操作名为 `model_changed`；Runner Protocol §17.3 的名称是 `model_switch` | `src/runners/scenarios.ts:7`、`src/runners/fake.ts:201` | 套件按 §17.3 使用 `model_switch`（S-48），fake 须接受这个名称 |
+| 10 | O-27–O-30（裁决与台账）已在 Phase 1 实现，早于 §17.4 列出的 Phase 4 | `src/api/server.ts:1330–1528` | 提前实现不违反 §17.4（阶段子集只规定最晚何时实现，以及此前如何拒绝）。A1 中依赖 O-30 的子场景在 D2a 上因此归入 Phase 2B（§19.10） |
+| 11 | O-29 对 `intervention`、`decision`、`anomaly`、`note` 之外的 `kind` 一律返回 `400 invalid_request` | `src/api/server.ts:1507–1508` | 已满足「客户端不能提交 `kind: model_policy`」 |
 
 **`0.2` 客户端**（对实现 A1 的实例）
 
@@ -2650,15 +2681,17 @@ A1 没有「兼容模式」：实例不得为了旧客户端放行未分级的�
 | S-48 | 生效值与台账不符被抓 | 用 fake runner 场景（`model_effective`、`effort_effective`、`model_switch`）：(a) 生效模型与准入模型不同但在准入范围内：模型结论 `divergent`，发 `model_mismatch`，`detail.policy_check` 为 `divergent`，不发 `model_policy_breach`，run 照常结束。(b) 生效模型的档位越出准入范围：`out_of_policy`，发 `model_policy_breach`（`detail` 字段齐全），台账有 `stage: effective` 条目；生效规则为 `on_effective_breach: pause` 时，run 转 `paused`，`state_reason.code` 为 `model_policy_breach`，WIP 照常保全（场景在越界回报之前写过文件，因此有 `wip_sha`），`paused_run` 审批打开，`action` 为 `paused`；为 `alert` 时 run 照常结束，`action` 为 `alerted`。(c) 生效模型既不是目录中任何模型的 `id`，也不在其 `aliases` 中：`out_of_policy`（`reason: uncatalogued`）；生效模型是准入模型的别名：`consistent`。(d) 强度（fake 声明 `effort_reporting: session`）：生效强度高于准入范围上限：强度结论 `out_of_policy`；回报的原生取值反向映射不到：`out_of_policy`（`reason: unmapped`）。(e) `model_unreported` 场景：段结束前为 `pending`，段结束后为 `unverified`；fake 声明的 `model_reporting` 不为 `none` 时发 `model_policy_unverified`，用 `--caps` 声明为 `none` 时不发；任何情况下 `effective` 都不是准入值，结论都不是 `consistent`。(f) 先一致、再经 `model_switch` 越界：run 结论为 `out_of_policy`；交互式 run 的第 2 段恢复一致，结论仍为 `out_of_policy`。(g) 经 override 放行的准入值被如实回报：`consistent`，不告警 |
 | S-49 | 策略表、不追溯、回放与审查分级 | (a) 策略表不合法（缺一个 `task_class`、`floor` 高于 `ceiling`、`effort` 取 `default`、`runners` 的键不是已登记的 runner、含未知字段），或者没有策略表：实例不启动。(b) 运行中加载合法新表：`model_policy.version` 加 1，`sha256` 按 JCS 重算一致，`ETag` 变化，发 `capabilities.changed`（`changed.fields` 含 `model_policy`）；加载不合法新表：原表保留，发 `alert`（kind `model_policy_rejected`）。(c) 新表收紧后，已准入的排队 run 的状态与判定段不变（`policy.version` 仍是旧值），照常开工；对它 `PATCH` 时按新表判定。(d) 旧表下被拒的请求，在新表放宽后用同一个键重试，仍回放原来的 `422`；旧表下创建的任务，在新表收紧后同体 `client_ref` 重发，返回 `200`、`Client-Ref-Replayed: true` 与原判定，而不是 `422`。(e) review run 的 `task_class` 低于被审 run：创建成功（`201`），`warnings` 含 `REVIEW_CLASS_BELOW_SUBJECT`，并记入台账 |
 
-S-15（[§7.5](#75-校验规则) 每条规则至少一个正例和一个反例）的范围扩展到 §19.4 的全部 `MODEL_POLICY_*` 规则。声明支持 `0.3` 的实例，「完整一致」的判定范围是 S-01–S-49。
+S-15（[§7.5](#75-校验规则) 每条规则至少一个正例和一个反例）的范围扩展到 §19.4 的全部 `MODEL_POLICY_*` 规则。实现 A1 的实例，「完整一致」的判定范围是 S-01–S-49，与 v0.2 一样只在 Phase 4 之后要求（[§19.9](#199-http-api-变更清单)「版本」）。
 
-**分阶段归属**（按 [§17.4](#174-分阶段一致性子集) 的子场景规则；A1 实现于 Phase 2B）：
+**分阶段归属**：按 [§17.4](#174-分阶段一致性子集) 的子场景规则，子场景用到的操作或字段在哪个阶段实现，子场景就属于哪个阶段。A1 本身于 Phase 2B 实现，从那时起实例声明 `0.3`；A1 依附于后续阶段操作的部分，随这些操作归入后续阶段，此前按 §17.4 以 `501` 拒绝。
 
 | 阶段 | A1 用例与子场景 |
 |---|---|
-| Phase 2（A1 实现时） | S-43；S-44；S-45 (a)–(c)；S-46；S-47 (a)、(d)–(f)，以及 (b)、(c) 中经 run 资源核对的部分；S-48（告警与事件经 JSON 补收页检查）；S-49 (a)–(d) |
-| Phase 3 | S-45 (d)（批量调档） |
-| Phase 4 | S-47 (b)、(c) 中经 O-30 读取台账条目的部分；S-49 (e)（审查角色）；`GET /v0/usage` 的 `group_by=task_class` |
+| Phase 2B（A1 实现时，属于 §17.4 的 Phase 2） | S-43 (a)–(g)；S-44；S-45 (a)–(c)；S-46；S-47 (a)–(j)、(l)、(m)；S-48（告警与事件经 JSON 补收页检查）；S-49 (a)–(d)、(f)、(g)。其中 fallback 与 `auto_continue` 相关的子场景（S-44 (d)、S-47 (g)、(m)、S-43 (e)、S-49 (f)）随 §17.4 Phase 2 的 `fallbacks`、`on_interrupt: auto_continue` 一起实现 |
+| Phase 3 | S-43 (h)、S-45 (d)、S-47 (k)（批量调档） |
+| Phase 4 | S-49 (e)（review/audit 角色）、(h)（`GET /v0/usage`） |
+
+**依赖 O-30 的子场景**：S-43 (e)、S-47 (b)、(c)、S-49 (f)、(g) 中经 O-30 读取或核对台账条目的部分，归入实例实现 O-30 的阶段。§17.4 把 O-26–O-30 列在 Phase 4；D2a 已在 Phase 1 实现了 O-27–O-30（§19.9「D2a 现状核对」第 10 项），所以在 D2a 上这些部分与上表 Phase 2B 的其余部分一起验收。尚未实现 O-30 的实例，这些子场景在上表所列阶段只核对 run 资源、告警与事件，台账部分随 O-30 补测。
 
 **客户端合规**（追加到 [§17.2](#172-客户端合规清单)）：
 
