@@ -1,0 +1,1 @@
+{ "steps": [{ "op": "replay", "from": 0, "to": 4 }, { "op": "hang" }], "on_sigterm": { "from": 4, "stderr": true, "exit": 1 } }

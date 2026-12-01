@@ -1,0 +1,1 @@
+{ "steps": [{ "op": "replay" }, { "op": "stderr_replay" }, { "op": "exit", "code": 1 }] }
