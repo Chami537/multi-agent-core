@@ -2,7 +2,7 @@ import { move, recordCandidate, requestStop } from './lifecycle.js';
 import { emptyUsage, type Finished, type Run, type RunnerEvent, type Usage } from './types.js';
 import { aggregateUsage, counters } from './usage.js';
 
-export function applyEvent(run: Run, event: RunnerEvent, now: number): void {
+export function applyEvent(run: Run, event: RunnerEvent, now: number, deferCandidate = false): void {
   if (run.candidate) { run.protocolViolation = 'output after run.finished'; return; }
   if (event.type === 'session.started') {
     if (!['native_session_id','model','reasoning_effort','native_version'].every(k => k in event.data)) throw new Error('invalid_session_started');
@@ -46,12 +46,12 @@ export function applyEvent(run: Run, event: RunnerEvent, now: number): void {
       || (data.outcome !== 'failed' && data.error !== null)) throw new Error('invalid_finished');
     if (data.outcome === 'awaiting_input' && (run.inputMode !== 'resume' || !data.resume_token)) throw new Error('invalid_resume_candidate');
     if (data.model && typeof data.model === 'object' && !Array.isArray(data.model)) {
-      run.reportedModel = { ...(data.model as Record<string, unknown>) };
+      run.reportedModel = { ...run.reportedModel, ...(data.model as Record<string, unknown>) };
     }
     if (data.reasoning_effort && typeof data.reasoning_effort === 'object' && !Array.isArray(data.reasoning_effort)) {
-      run.reportedEffort = { ...(data.reasoning_effort as Record<string, unknown>) };
+      run.reportedEffort = { ...run.reportedEffort, ...(data.reasoning_effort as Record<string, unknown>) };
     }
-    recordCandidate(run, data, now);
+    if (!deferCandidate) recordCandidate(run, data, now);
   }
   if (run.state === 'running' && (['session.started','message','reasoning','tool.call','tool.result','file.changed','model.changed','turn.completed','native.unknown'].includes(event.type) || usageChanged)) run.clocks.idleSince = now;
 }

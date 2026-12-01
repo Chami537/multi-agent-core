@@ -24,8 +24,8 @@ export function buildModelAndEffortRecords(
   const model_record: ThreeStageValue = {
     ...meta.model_record,
     resolved: resolved ? (run.startResolution?.model ?? run.model) : null,
-    effective: effectiveModel ?? meta.model_record.effective,
-    effective_source: effectiveModel !== null ? modelSource : meta.model_record.effective_source,
+    effective: effectiveModel ?? (run.modelPolicyContext ? null : meta.model_record.effective),
+    effective_source: effectiveModel !== null ? modelSource : run.modelPolicyContext ? 'unknown' : meta.model_record.effective_source,
     auxiliary,
     mismatch: modelMismatch,
   };
@@ -46,9 +46,10 @@ export function buildModelAndEffortRecords(
 
   const effort_record: EffortThreeStageValue = {
     ...meta.effort_record,
+    effective_native: typeof repEffort?.effective_native === 'string' ? repEffort.effective_native : null,
     resolved_native: resolvedNative,
-    effective: effectiveEffort ?? meta.effort_record.effective,
-    effective_source: effectiveEffort !== null ? effortSource : meta.effort_record.effective_source,
+    effective: effectiveEffort ?? (run.modelPolicyContext ? null : meta.effort_record.effective),
+    effective_source: effectiveEffort !== null ? effortSource : run.modelPolicyContext ? 'unknown' : meta.effort_record.effective_source,
     mismatch: effortMismatch,
   };
 

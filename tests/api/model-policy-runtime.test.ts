@@ -1,0 +1,71 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
+import { Runtime } from '../../dist/core/runtime.js';
+import { createApiServer,defaultFakeCapabilities } from '../../dist/api/index.js';
+import { prompt,until } from '../helpers/runtime.js';
+import { testPolicy } from '../helpers/model-policy.js';
+
+describe('S-48 real fake-runner policy reconciliation',()=>{
+ let root:string,rt:Runtime,api:any,url:string,caps:any,policy:any;let key=0;
+ const headers=()=>({Authorization:'Bearer test','Supervisor-Protocol':'0.3','Content-Type':'application/json','Idempotency-Key':`k-${++key}`});
+ const get=async(id:string)=>(await fetch(`${url}/v0/runs/${id}`,{headers:headers()})).json() as Promise<any>;
+ const create=async(script:any,extra={})=>{const r=await fetch(url+'/v0/tasks',{method:'POST',headers:headers(),body:JSON.stringify({project_id:'p',title:'t',goal:'g',level:'L2',runs:[{role:'dev',title:'r',runner:'fake',model:'@mid',reasoning_effort:'medium',task_class:'complex',tier_rationale:'test',instructions:prompt(script),...extra}]})});expect(r.status).toBe(201);return (await r.json() as any).runs[0].id;};
+ const settled=async(id:string)=>{await until(async()=>{await rt.tick();return ['done','failed','paused','interrupted'].includes(rt.store.get(id).state);},8000);return get(id);};
+ const alerts=(id:string)=>rt.store.eventsSince(0,1000).events.filter(e=>e.run_id===id&&e.type==='alert');
+ beforeEach(async()=>{
+  root=mkdtempSync(join(tmpdir(),'mac-a1-run-'));const repo=join(root,'repo');mkdirSync(repo);
+  execFileSync('git',['init','-b','main',repo],{stdio:'ignore'});execFileSync('git',['-C',repo,'config','user.email','test@example.invalid']);execFileSync('git',['-C',repo,'config','user.name','Test']);writeFileSync(join(repo,'base'),'base');execFileSync('git',['-C',repo,'add','.']);execFileSync('git',['-C',repo,'commit','-m','base'],{stdio:'ignore'});
+  rt=new Runtime({root:join(root,'rt'),preserve:async(run,kind)=>{try{return {state:'saved',kind,sha:(()=>{execFileSync('git',['-C',run.workspace,'add','.']);execFileSync('git',['-C',run.workspace,'commit','--allow-empty','-m',`${kind} ${run.id}`],{stdio:'ignore',timeout:5000});return execFileSync('git',['-C',run.workspace,'rev-parse','HEAD'],{encoding:'utf8',timeout:5000}).trim();})(),error:null};}catch(e){return {state:'failed',kind,sha:null,error:String(e)}}},timing:{exitMs:300,graceMs:100,killMs:100}});
+  caps=defaultFakeCapabilities();const high=caps[0].accounts[0].models[0];caps[0].accounts[0].models.push({...high,id:'fake-mid',tier:'mid',aliases:['mid-alias']},{...high,id:'other-mid',tier:'mid'},{...high,id:'fake-low',tier:'low'});
+  policy=testPolicy();policy.classes.forEach((c:any)=>{c.tier.ceiling='mid';});
+  api=createApiServer({runtime:rt,modelPolicy:policy,runners:caps,tokens:[{token:'test',token_id:'test',principal:'test',scopes:['read','submit','control','decide'],projects:['p']}],projects:[{id:'p',name:'p',default_branch:'main',workspace_path:repo,max_level:'L3',forbidden:[],limits:{concurrency:4},defaults:{timeouts:{total_s:120,idle_s:60},reclaim_after_s:3600}}]});url=(await api.listen(0,'127.0.0.1')).url;
+ });
+ afterEach(async()=>{for(const r of rt.store.list()) {rt.host.signal(r.runDir,r.segment,'SIGKILL');} await api.close();rt.close();rmSync(root,{recursive:true,force:true});vi.restoreAllMocks();});
+ const scenario=(steps:any[],extra={})=>({schema:'mac.fake-scenario/0.2',steps,...extra});
+ it('S-48(h): final-only breach pauses before completed candidate, saves WIP, opens approval',async()=>{
+  const id=await create(scenario([{op:'write_file',path:'work.txt',content:'saved'},{op:'complete',model_effective:'fake-low'}],{model_effective:null}));rt.start(id);const r=await settled(id);
+  expect(r.state).toBe('paused');expect(r.state_reason).toMatchObject({code:'model_policy_breach',category:'guard'});expect(r.result.wip_sha).toMatch(/^[a-f0-9]{40}$/);expect(r.model_policy.effective).toMatchObject({model:{check:'out_of_policy'},action:'paused'});expect(rt.store.get(id).candidate?.stopPrecedes).toBe(true);
+  const breach=alerts(id).filter(e=>e.data.kind==='model_policy_breach');expect(breach).toHaveLength(1);expect(breach[0].data.detail).toMatchObject({segment:1,dimension:'model',admitted:'fake-mid',effective:'fake-low',action:'paused'});
+  const approvals=await (await fetch(url+'/v0/approvals',{headers:headers()})).json() as any;expect(approvals.items.some((a:any)=>a.kind==='paused_run'&&a.subject.run_id===id&&a.reason.code==='model_policy_breach')).toBe(true);
+ });
+ it('S-48(a,c): in-range divergence alerts, aliases are consistent',async()=>{
+  for(const [model,check] of [['other-mid','divergent'],['mid-alias','consistent']]) {const id=await create(scenario([{op:'complete'}],{model_effective:model}));rt.start(id);const r=await settled(id);expect(r.state).toBe('done');expect(r.model_policy.effective.model.check).toBe(check);expect(alerts(id).filter(e=>e.data.kind==='model_policy_breach')).toHaveLength(0);if(check==='divergent')expect(alerts(id).find(e=>e.data.kind==='model_mismatch')?.data.detail).toMatchObject({policy_check:'divergent'});}
+ });
+ it('S-48(b,f): model_switch retains worst across recovery to consistent',async()=>{
+  policy.classes.forEach((c:any)=>c.on_effective_breach='alert');expect(api.reloadModelPolicy({...policy,version:2})).toBe(true);
+  const id=await create(scenario([{op:'model_switch',model:'fake-low',reason:'fallback'},{op:'model_switch',model:'fake-mid'},{op:'complete'}]));rt.start(id);const r=await settled(id);expect(r.state).toBe('done');expect(r.model_policy.effective).toMatchObject({model:{effective:'fake-mid',check:'consistent',worst:{check:'out_of_policy',segment:1}},check:'out_of_policy',action:'alerted'});expect(alerts(id).filter(e=>e.data.kind==='model_policy_breach')).toHaveLength(1);
+ });
+ it('S-48(e): unreported stays null, then unverified; reporting none suppresses alert',async()=>{
+  for(const reporting of ['session','none']) {caps[0].features.model_reporting=reporting;const id=await create(scenario([{op:'sleep',ms:60},{op:'complete'}],{model_effective:null}));rt.start(id);const r=await settled(id);expect(r.model_policy.effective.model).toMatchObject({effective:null,check:'unverified'});expect(alerts(id).filter(e=>e.data.kind==='model_policy_unverified'&&(e.data.detail as any).dimension==='model')).toHaveLength(reporting==='none'?0:1);}
+ });
+ it('S-48(h): simultaneous final budget breach wins; A1 still alerts',async()=>{
+  const id=await create(scenario([{op:'step'},{op:'complete',model_effective:'fake-low'}],{model_effective:null}));
+  const launch=vi.spyOn(rt.host,'launch').mockImplementation(()=>{});rt.start(id);launch.mockRestore();
+  const run=rt.store.get(id);rt.store.transaction(()=>{run.maxSteps=0;rt.store.put(run);});
+  const { ingest }=await import('../../dist/store/ingest.js');const { emptyUsage }=await import('../../dist/core/types.js');
+  const path=join(root,'receipt.ndjson');const usage={...emptyUsage(),steps:1,turns:0,completeness:'exact'};
+  const frames=[{type:'session.started',data:{native_session_id:null,native_version:null,model:{effective:null,effective_source:'unknown'},reasoning_effort:{effective:'medium',effective_source:'native_reported'}}},{type:'run.finished',data:{outcome:'completed',error:null,work_started:true,final_message:'done',usage,model:{effective:'fake-low',effective_source:'native_reported'},reasoning_effort:{effective:'medium',effective_source:'native_reported'},steps:1,turns:0,resume_token:null,native_session_id:null,native_exit:null}}];
+  writeFileSync(path,frames.map((e,i)=>JSON.stringify({jsonrpc:'2.0',method:'event',params:{...e,seq:i+1,ts:new Date().toISOString()}})).join('\n')+'\n');ingest(rt.store,id,path);
+  const actual=rt.store.get(id);expect(actual.stop?.kind).toBe('budget');expect(actual.candidate?.stopPrecedes).toBe(true);expect((await get(id)).model_policy.effective.action).toBe('alerted');expect(alerts(id).some(e=>e.data.kind==='model_policy_breach')).toBe(true);
+ });
+ it('S-48(c,d,g): uncatalogued and unmapped evidence breach; admitted override stays consistent',async()=>{
+  for(const extra of [{model_effective:'foreign'},{effort_effective:null,effort_effective_native:'mystery'},{effort_effective:'xhigh'}]) {const id=await create(scenario([{op:'complete'}],extra));rt.start(id);const r=await settled(id);expect(r.state).toBe('paused');expect(r.model_policy.effective.check).toBe('out_of_policy');}
+  const id=await create(scenario([{op:'complete'}]),{model:'@low',policy_override:{bounds:['tier_floor'],override_reason:'needed'}});rt.start(id);const r=await settled(id);expect(r.state).toBe('done');expect(r.model_policy.effective).toMatchObject({model:{check:'consistent'},admitted_range:{tier:{min:'low',max:'mid'}}});expect(alerts(id)).toHaveLength(0);
+ });
+ it('S-48(f): second segment reports current consistent and preserves first segment worst',async()=>{
+  policy.classes.forEach((c:any)=>c.on_effective_breach='alert');expect(api.reloadModelPolicy({...policy,version:2})).toBe(true);
+  const id=await create(scenario([{op:'model_switch',model:'fake-low'},{op:'await_input'},{op:'model_switch',model:'fake-mid'},{op:'complete'}]),{interaction:'interactive'});rt.start(id);
+  await until(async()=>{await rt.tick();return rt.store.get(id).state==='waiting'&&!rt.store.get(id).finalizing;});
+  expect((await get(id)).model_policy.effective.model.worst).toMatchObject({check:'out_of_policy',segment:1});
+  rt.message(id,'next','go');rt.start(id);const r=await settled(id);expect(r.model_policy.effective).toMatchObject({segment:2,model:{effective:'fake-mid',check:'consistent',worst:{check:'out_of_policy',segment:1}},check:'out_of_policy'});
+ });
+ it('S-48(i): no-report T8 is excluded, then successful retry is consistent',async()=>{
+  const id=await create('quota_before_work');rt.start(id);await until(async()=>{await rt.tick();return rt.store.get(id).state==='queued';});
+  expect((await get(id)).model_policy.effective.segment).toBeNull();expect(alerts(id).filter(e=>e.data.kind==='model_policy_unverified')).toHaveLength(0);
+  rt.store.transaction(()=>{const r=rt.store.get(id);r.prompt=prompt(scenario([{op:'complete'}]));rt.store.put(r);});rt.start(id);const r=await settled(id);expect(r.model_policy.effective).toMatchObject({segment:2,check:'consistent'});
+ });
+
+});

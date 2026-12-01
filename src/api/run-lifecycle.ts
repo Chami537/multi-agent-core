@@ -1,3 +1,6 @@
+import { syncPausedApproval } from './approvals.js';
+import { effectiveFeatures } from './capabilities.js';
+import type { RunnerCapability } from './types.js';
 import { resolve, join } from 'node:path';
 import { Runtime } from '../core/runtime.js';
 import type { Run } from '../core/types.js';
@@ -27,11 +30,26 @@ function savePreparation(store: Store, id: string, prep: Preparation): void {
 
 export function configureRunLifecycle(params: {
   runtime: Runtime;
+  runners: RunnerCapability[];
   store: Store;
   projectMap: Map<string, ProjectConfig>;
   getRunMeta: (id: string) => RunMetadata | null;
 }): void {
   const { runtime, store, projectMap, getRunMeta } = params;
+  runtime.setSegmentStartedHook((run) => {
+    const meta = getRunMeta(run.id);
+    if (!meta?.model_policy?.policy_decision) return;
+    const placement = meta.placement.active_fallback_index === null ? 'primary' : `fallback:${meta.placement.active_fallback_index}`;
+    run.modelPolicySegmentBaseline = structuredClone(meta.model_policy.effective);
+    const decision = meta.model_policy.policy_decision;
+    const pd = decision.placements.find(p => p.placement === placement)!;
+    const runner = params.runners.find(r => r.id === pd.runner)!;
+    const account = runner.accounts.find(a => a.id === run.account)!;
+    const model = account.models.find(m => m.id === run.model)!;
+    const features = effectiveFeatures(runner, account);
+    run.modelPolicyContext = { decisionId:decision.decision_id,placement,model:run.model,tier:model.tier,effort:run.reasoningEffort,
+      controlled:model.efforts.some(e=>e!=='default'),rule:structuredClone(pd.rule),catalog:structuredClone(account.models),modelReporting:features.model_reporting,effortReporting:features.effort_reporting };
+  });
   runtime.setPrepareStart((run, now) => {
     const meta = getRunMeta(run.id);
     const project = projectMap.get(run.projectId);
@@ -101,6 +119,7 @@ export function configureRunLifecycle(params: {
   }, (run, now) => {
     const meta = getRunMeta(run.id);
     if (!meta) return;
+    syncPausedApproval(store,run,meta,now);
     meta.ended_at = new Date(now).toISOString();
     store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta), run.id);
     if (run.state !== 'done' || !run.workspaceHead || !meta.lineage || ['review', 'audit'].includes(run.role)) return;

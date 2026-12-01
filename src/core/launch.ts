@@ -10,5 +10,5 @@ export function environmentFailure(finished: Finished): boolean {
 
 // One source for the exact value sent to the fake runner and exposed in the ledger.
 export function nativeEffort(effort: string): string | null {
-  return ({ low: 'l', medium: 'm', high: 'h' } as Record<string, string>)[effort] ?? null;
+  return ({ minimal: 'min', low: 'l', medium: 'm', high: 'h', xhigh: 'xh', max: 'max' } as Record<string, string>)[effort] ?? null;
 }

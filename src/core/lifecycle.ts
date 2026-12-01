@@ -53,7 +53,7 @@ export function candidateOutcome(run: Run): { state: State; reason: string } {
   if (stopFirst) {
     if (run.stop!.kind === 'cancel') return { state: 'cancelled', reason: 'supervisor_cancel' };
     return run.stop!.kind === 'timeout' ? { state: 'interrupted', reason: run.stop!.reason ?? 'timeout_total' }
-      : { state: 'paused', reason: { pause: 'supervisor_pause', guard: 'memory_limit', budget: 'budget_exceeded' }[run.stop!.kind] ?? 'supervisor_pause' };
+      : { state: 'paused', reason: { pause: 'supervisor_pause', guard: run.stop!.reason ?? 'memory_limit', budget: 'budget_exceeded' }[run.stop!.kind] ?? 'supervisor_pause' };
   }
   if (run.protocolViolation) return { state: 'failed', reason: 'protocol_violation' };
   const d = run.candidate?.data;

@@ -1,3 +1,6 @@
+import { reconcileStoredPolicy } from './model-policy.js';
+import { recordCandidate } from '../core/lifecycle.js';
+import type { Finished } from '../core/types.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { buildModelAndEffortRecords } from '../core/model-records.js';
@@ -48,7 +51,12 @@ export function ingest(store: Store, runId: string, path: string, now = Date.now
           if (e.seq !== c.lastSeq + 1 || (c.lastSeq === 0 && e.type !== 'session.started')) throw new ProtocolError('sequence_gap_or_invalid_first_event');
           // Reducer exceptions are protocol violations; injected/storage exceptions propagate and roll back.
           if (reduce === applyEvent) {
-            try { reduce(run, e, now); } catch (error) { run.protocolViolation = String(error); }
+            let valid = true;
+            try { applyEvent(run, e, now, true); } catch (error) { run.protocolViolation = String(error); valid = false; }
+            if (valid) {
+              if (['session.started', 'model.changed', 'run.finished'].includes(e.type)) reconcileStoredPolicy(store, run, now, e.type === 'run.finished', e.type === 'run.finished' ? e.data as unknown as Finished : undefined);
+              if (e.type === 'run.finished') recordCandidate(run, e.data as unknown as Finished, now);
+            }
           } else reduce(run, e, now);
           if (run.stop !== stopBefore) {
             run.version++;
@@ -61,7 +69,7 @@ export function ingest(store: Store, runId: string, path: string, now = Date.now
           if (e.type === 'usage' || e.type === 'run.finished') {
             run.version++; store.emit('run.usage', { usage: run.usage, version: run.version }, run, now);
           }
-          if (reduce === applyEvent && (e.type === 'session.started' || e.type === 'run.finished' || e.type === 'model.changed')) {
+          if (!run.modelPolicyContext && reduce === applyEvent && (e.type === 'session.started' || e.type === 'run.finished' || e.type === 'model.changed')) {
             const hasReport = (e.data.model && typeof e.data.model === 'object') || (e.data.reasoning_effort && typeof e.data.reasoning_effort === 'object');
             if (hasReport) {
               const hasApi = store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='api_runs'").get();

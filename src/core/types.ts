@@ -1,3 +1,5 @@
+import type { PolicyEffective } from './model-policy-admission.js';
+import type { PolicyExecutionContext } from './model-policy-effective.js';
 export type State = 'queued' | 'blocked' | 'held' | 'leasing' | 'running' | 'waiting' | 'paused' | 'done' | 'failed' | 'cancelled' | 'interrupted';
 export const terminal = new Set<State>(['done', 'failed', 'cancelled', 'interrupted']);
 export type InputMode = 'none' | 'stdin' | 'resume';
@@ -35,6 +37,9 @@ export interface LaunchIntent {
 }
 export interface Message { id: string; text: string; state: 'pending' | 'dispatching' | 'delivered' | 'invalidated' }
 export interface Run {
+  modelPolicySegmentBaseline?: PolicyEffective | null;
+  modelPolicyContext?: PolicyExecutionContext;
+  modelPolicyAlerts?: string[];
   id: string; projectId: string; taskId: string; account: string; runner: 'fake';
   state: State; reason: string | null; version: number; inputMode: InputMode;
   role: Role; model: string; reasoningEffort: string; reservation: boolean;

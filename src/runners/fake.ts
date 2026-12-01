@@ -1,10 +1,15 @@
+import { readFileSync, writeFileSync, mkdirSync, realpathSync, existsSync } from 'node:fs';
+import { dirname, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { emptyUsage, type Finished, type StartParams } from '../core/types.js';
 import { scenario, type Scenario } from './scenarios.js';
 
-const unsupportedFlag = process.argv.slice(2).find(a => !['--resume','--mac-runner'].includes(a));
+const args = process.argv.slice(2);
+const capsIndex = args.indexOf('--caps');
+const capsOverride = capsIndex >= 0 ? JSON.parse(readFileSync(args[capsIndex + 1]!, 'utf8')) as Record<string, unknown> : {};
+const unsupportedFlag = args.find((a,i) => !['--resume','--mac-runner','--caps'].includes(a) && !(capsIndex >= 0 && i === capsIndex + 1));
 if (unsupportedFlag) { process.stderr.write(`not_implemented: ${unsupportedFlag}\n`); process.exit(64); }
 const runner = { id: 'fake', name: 'Fake Runner', impl_version: '0.1.0', native_version: null };
 const mode = process.argv.includes('--resume') ? 'resume' : 'stdin';
@@ -63,7 +68,7 @@ function reportEffort(): Record<string, unknown> {
   const effective = script.effort_effective === undefined ? (params.reasoning_effort.effort === 'default' ? 'high' : params.reasoning_effort.effort) : script.effort_effective;
   const mapping: Record<string, string> = { low: 'l', medium: 'm', high: 'h' };
   return { requested: params.reasoning_effort.effort, requested_native: params.reasoning_effort.native,
-    effective, effective_native: effective === null ? null : mapping[effective] ?? null, effective_source: effective === null ? 'unknown' : 'native_reported' };
+    effective, effective_native: script.effort_effective_native ?? (effective === null ? null : mapping[effective] ?? null), effective_source: effective === null && !script.effort_effective_native ? 'unknown' : 'native_reported' };
 }
 function buildUsage(completeness: 'partial' | 'exact'): typeof usage {
   const nativeSessionId = script?.native_session_id !== undefined ? script.native_session_id : `fake-${params.run_id}`;
@@ -164,7 +169,11 @@ async function execute(index = 0): Promise<void> {
         waiting = true; event('input.requested', { turn: turns, prompt_excerpt: op.prompt ?? null });
         await new Promise<void>(resolve => { inputResolve = resolve; }); inputResolve = null; waiting = false; break;
       case 'fail': if (typeof op.work_started === 'boolean') workStarted = op.work_started; finish('failed', op.error as Finished['error'] ?? { code: 'task_failed' }); return;
-      case 'complete': finish('completed', null, String(op.final_message ?? 'complete')); return;
+      case 'complete':
+        if (op.model_effective !== undefined) script.model_effective = op.model_effective as string|null;
+        if (op.effort_effective !== undefined) script.effort_effective = op.effort_effective as string|null;
+        if (op.effort_effective_native !== undefined) script.effort_effective_native = op.effort_effective_native as string|null;
+        finish('completed', null, String(op.final_message ?? 'complete')); return;
       case 'ignore_sigterm': ignoreTerm = true; break;
       case 'spawn_child': {
         const ready = op.wait_ready === true;
@@ -198,8 +207,19 @@ async function execute(index = 0): Promise<void> {
         finish('failed', { code: 'runner_crash', category: 'runner', retryable: false, scope: 'run', message: 'native process crashed', evidence: { exit_code: exit.code, signal: exit.signal } }, null, null, exit);
         return;
       }
+      case 'write_file': {
+        const path = resolve(params.workspace.cwd,String(op.path));
+        const cwd = realpathSync(params.workspace.cwd);
+        if (!path.startsWith(cwd + sep)) throw new Error('scenario_path_outside_workspace');
+        let parent = dirname(path);
+        while (!existsSync(parent)) parent = dirname(parent);
+        if (!(realpathSync(parent) === cwd || realpathSync(parent).startsWith(cwd+sep)) || (existsSync(path) && !realpathSync(path).startsWith(cwd+sep))) throw new Error('scenario_path_outside_workspace');
+        if (params.workspace.read_only) {event('tool.result',{call_id:`write-${i}`,status:'denied',summary:'read_only'});break;}
+        mkdirSync(dirname(path),{recursive:true});writeFileSync(path,String(op.content??''));workStarted=true;event('file.changed',{path:String(op.path),kind:'modified'});break;
+      }
+      case 'model_switch':
       case 'model_changed': {
-        const nextModel = op.model_effective !== undefined ? (op.model_effective as string | null) : script.model_effective;
+        const nextModel = op.model !== undefined ? op.model as string|null : op.model_effective !== undefined ? (op.model_effective as string | null) : script.model_effective;
         if (nextModel !== undefined) script.model_effective = nextModel;
         const payload: Record<string, unknown> = {
           model: {
@@ -241,10 +261,12 @@ function validate(p: Record<string, unknown>, partial = false): void {
   if (!['autonomous', 'interactive'].includes(s.interaction)) throw new RpcError(-32602, 'invalid interaction');
   if (s.workspace.read_only) reject('READ_ONLY_UNSUPPORTED', 'workspace.read_only');
   if (s.forbidden.length) reject('FORBIDDEN_UNSUPPORTED', 'forbidden');
-  if (s.model.id !== 'fake-high') reject('MODEL_UNKNOWN', 'model.id');
-  if (!['default','low','medium','high'].includes(s.reasoning_effort.effort)) reject('EFFORT_UNSUPPORTED', 'reasoning_effort.effort');
-  const mapped: Record<string, string | null> = { default: null, low: 'l', medium: 'm', high: 'h' };
-  if (s.reasoning_effort.native !== mapped[s.reasoning_effort.effort]) reject('EFFORT_UNSUPPORTED', 'reasoning_effort.native');
+  const catalog = capabilities().models;
+  const model = catalog.find(m=>m.id===s.model.id);
+  if (!model) reject('MODEL_UNKNOWN', 'model.id');
+  const effort = model.efforts.find(e=>e.effort===s.reasoning_effort.effort);
+  if (s.reasoning_effort.effort === 'default') { if (s.reasoning_effort.native !== null) reject('EFFORT_UNSUPPORTED', 'reasoning_effort.native'); }
+  else if (!effort || s.reasoning_effort.native !== effort.native) reject('EFFORT_UNSUPPORTED', 'reasoning_effort.effort');
   if (s.limits.max_steps !== null && (!Number.isSafeInteger(s.limits.max_steps) || s.limits.max_steps < 0)) throw new RpcError(-32602, 'invalid max_steps');
   if (s.resume && mode !== 'resume') reject('RESUME_UNSUPPORTED', 'resume');
   if (s.resume) {
@@ -255,14 +277,15 @@ function validate(p: Record<string, unknown>, partial = false): void {
   if (s.conformance && process.env.MAC_CONFORMANCE !== '1') throw new RpcError(-32006, 'conformance mode disabled');
 }
 function reject(rule: string, path: string): never { throw new RpcError(-32005, 'rejected', { violations: [{ rule, path, message: rule }] }); }
-function capabilities(): unknown {
-  return { runner, account: { id: process.env.MAC_ACCOUNT_ID ?? 'fake', status: 'configured' },
+function capabilities() {
+  const base = { runner, account: { id: process.env.MAC_ACCOUNT_ID ?? 'fake', status: 'configured' },
     features: { read_only: { enforceable: false, mechanism: null }, usage: { streaming: true, final_receipt: 'exact', fields: ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'], native_cost: false },
       cancel: { control_message: true, grace_s: 10 }, interaction: { modes: ['autonomous', 'interactive'], input: mode, holds_slot_while_waiting: mode === 'stdin', mid_turn_input: false },
       model_reporting: 'session', effort_reporting: process.env.MAC_FAKE_EFFORT_REPORTING === 'none' ? 'none' : 'session', limits: { max_steps: true }, forbidden_enforcement: [], raw_capture: false, events: { reasoning: true, file_changes: false } },
     models: [{ id: 'fake-high', tier: 'high', aliases: [], efforts: [{ effort: 'low', native: 'l' }, { effort: 'medium', native: 'm' }, { effort: 'high', native: 'h' }], default_effort: 'high', availability: 'assumed', verified_at: null }],
     catalog: { source: 'static', fetched_at: null, note: 'D1 subset' }, probe: { levels: ['auth'], components: ['auth'] },
     conformance: { native_override: true, scenarios: true }, extensions: [] };
+  return { ...base, ...capsOverride, features: { ...base.features, ...(capsOverride.features as object ?? {}) }, models: (capsOverride.models ?? base.models) as typeof base.models };
 }
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', line => {

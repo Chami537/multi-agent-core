@@ -1,3 +1,4 @@
+import { syncPausedApproval } from './approvals.js';
 import { loadModelPolicy, type ModelPolicyInput } from '../core/model-policy.js';
 import { type ModelPolicyRecord, type PolicyDecision } from '../core/model-policy-admission.js';
 import { validateSelection, decisionJournal } from './model-policy.js';
@@ -163,7 +164,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
     return row ? (JSON.parse(row.payload) as RunMetadata) : null;
   };
 
-  configureRunLifecycle({ runtime, store, projectMap, getRunMeta });
+  configureRunLifecycle({ runtime, store, projectMap, getRunMeta, runners: config.runners });
 
   const buildRunFromSpec = (params: {
     runId: string;
@@ -426,9 +427,6 @@ export function createApiServer(config: ServerConfig): ApiServer {
       if (method === 'GET' && path === '/v0/usage') {
         return { op: 'GET /v0/usage', availableIn: 'Phase 4', scope: 'read' };
       }
-      if (method === 'GET' && path === '/v0/approvals') {
-        return { op: 'GET /v0/approvals', availableIn: 'Phase 2', scope: 'read' };
-      }
       if (method === 'GET' && /^\/v0\/runs\/[^/]+\/context-pack$/.test(path)) {
         return { op: 'GET /v0/runs/{run_id}/context-pack', availableIn: 'Phase 4', scope: 'read' };
       }
@@ -493,6 +491,13 @@ export function createApiServer(config: ServerConfig): ApiServer {
         { ...respHeaders, 'Event-Seq': String(seq) },
       );
       return;
+    }
+
+    if (method === 'GET' && path === '/v0/approvals') {
+      if (!requireScope('read')) return;
+      const rows=store.db.prepare('SELECT payload FROM api_approvals ORDER BY rowid').all() as {payload:string}[];
+      const items=rows.map(r=>JSON.parse(r.payload) as Record<string,unknown>).filter(a=>tokens.allowsProject(principal,String(a.project_id)) && (!url.searchParams.has('state') || a.state===url.searchParams.get('state')) && (!url.searchParams.has('project_id') || a.project_id===url.searchParams.get('project_id')));
+      sendJson(res,200,{items,next_cursor:null},{...respHeaders,'Event-Seq':String(store.meta().high)});return;
     }
 
     // GET /v0/capabilities
@@ -2176,6 +2181,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           if (mode === 'resume') {
             const from = source.state;
             move(source, 'interrupted', 'superseded', 'T18', now);
+            syncPausedApproval(store,source,meta,now,'continue',principal.principal,newRunId);
             store.put(source);
             stateEvent(store, source, from, now);
           }

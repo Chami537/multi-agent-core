@@ -1,3 +1,4 @@
+import { reconcileStoredPolicy } from '../store/model-policy.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -5,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Store } from '../store/database.js';
 import { ingest, stateEvent } from '../store/ingest.js';
 import { Host, safeEnvironment } from '../host/manager.js';
-import { bootId, tryLock } from '../host/process.js';
+import { bootId, tryLock, durableJson } from '../host/process.js';
 import { workspaceState } from '../host/workspace.js';
 import { environmentFailure, nativeEffort, noWorkProduced } from './launch.js';
 import { repairTail } from '../host/logs.js';
@@ -50,6 +51,8 @@ export class Runtime {
     this.beforeFinalizeHook = before;
     this.finalizedHook = after;
   }
+  private segmentStartedHook: ((run: Run, now: number) => void) | null = null;
+  setSegmentStartedHook(hook: (run: Run, now: number) => void): void { this.segmentStartedHook = hook; }
   private recoverHook: ((stage: 'before_takeover_commit', run: Run) => void) | null = null;
   setRecoverHook(hook: (stage: 'before_takeover_commit', run: Run) => void): void {
     this.recoverHook = hook;
@@ -60,7 +63,7 @@ export class Runtime {
       this.beforeFinalizeHook?.(run, now);
     }
     finalize(run, preservationOK && !run.deliverableInvalid, now);
-    if (isTerminal(run.state)) this.finalizedHook?.(run, now);
+    if (isTerminal(run.state) || run.state === 'paused') this.finalizedHook?.(run, now);
   }
   constructor(private readonly options: RuntimeOptions) {
     this.root = resolve(options.root); mkdirSync(this.root, { recursive: true, mode: 0o700 });
@@ -138,6 +141,9 @@ export class Runtime {
       r.segment++; r.intent = { runId: r.id, segment: r.segment, segmentKind: isResume ? 'resume' : r.launchAttempts ? 'launch_retry' : 'initial', launchToken: randomUUID(), daemonEpoch: this.epoch, status: 'pending' };
       r.candidate = null; r.stop = null; r.finalizing = false; r.cleanupTermAt = null; r.segmentUsage[r.segment] = emptyUsage(); r.usage = aggregateUsage(r.segmentUsage); r.protocolViolation = null;
       r.workspaceHead = workspaceBefore.head; r.hadWorkEvents = false;
+      delete r.reportedModel; delete r.reportedEffort;
+      r.modelMismatchAlerted = false; r.effortMismatchAlerted = false;
+      this.segmentStartedHook?.(r, now);
       r.outputDrained = false; r.groupEmpty = false; r.preservation = { state: 'not_required', kind: null, error: null, sha: null };
       if (isResume && message) message.state = 'delivered';
       move(r, 'running', null, isResume ? 'T10' : 'T5', now); this.store.put(r); stateEvent(this.store, r, from, now);
@@ -152,8 +158,14 @@ export class Runtime {
       limits: { max_steps: r.maxSteps === null ? null : r.maxSteps - r.previousSteps, total_s: r.timeouts.total_s === null ? null : Math.max(0, r.timeouts.total_s - r.clocks.totalMs / 1000), idle_s: r.timeouts.idle_s }, forbidden: r.forbidden ?? [],
       resume: isResume && message && r.resumeToken ? { token: r.resumeToken, input: { input_id: message.id, text: message.text }, usage_baseline: previousNativeCumulative === null ? null : structuredClone(previousNativeCumulative) } : null,
       raw_dir: null, conformance: null };
+    const fakeArgs: string[] = [];
+    if (r.modelPolicyContext) {
+      const capsPath = join(r.runDir, `caps-${r.segment}.json`);
+      durableJson(capsPath, { models: r.modelPolicyContext.catalog.map(m=>({...m,efforts:(m.efforts??[]).map(e=>({effort:e,native:nativeEffort(e)}))})) });
+      fakeArgs.push('--caps',capsPath);
+    }
     this.host.launch({ runDir: r.runDir, segment: r.segment, token: r.intent!.launchToken,
-      command: [process.execPath, fileURLToPath(new URL('../runners/fake.js', import.meta.url)), ...(r.inputMode === 'resume' ? ['--resume'] : [])],
+      command: [process.execPath, fileURLToPath(new URL('../runners/fake.js', import.meta.url)), ...(r.inputMode === 'resume' ? ['--resume'] : []), ...fakeArgs],
       cwd: r.workspace, env: { ...safeEnvironment(r.workspace, home, artifacts, scratch), MAC_RUN_ID: id }, start });
   }
   message(id: string, messageId: string, text: string): void {
@@ -311,12 +323,12 @@ export class Runtime {
     if (facts.shimAlive && r.intent?.status === 'pending') this.store.transaction(() => { r.intent!.status = 'spawned'; this.store.put(r); });
     if (facts.shimAlive) this.flushCommands(r);
     if (!r.stop && !r.candidate && !r.protocolViolation && facts.shimAlive && !facts.status?.endpointExited) return;
-    if (r.protocolViolation && !r.candidate) this.store.transaction(() => { recordCandidate(r, this.syntheticFinished('failed', 'protocol_violation', r), now, 'host'); this.store.put(r); });
+    if (r.protocolViolation && !r.candidate) this.store.transaction(() => { reconcileStoredPolicy(this.store,r,now,true); recordCandidate(r, this.syntheticFinished('failed', 'protocol_violation', r), now, 'host'); this.store.put(r); });
     const ownsEndpoint = r.state === 'running' || (r.state === 'waiting' && r.inputMode === 'stdin');
     if (!facts.endpointAlive && (!facts.shimAlive || facts.status?.endpointExited) && ownsEndpoint && !r.candidate && !r.stop) {
       // A segment still being fenced/launched is reconciled by recover(), not treated as an immediate crash.
       if (!existsSync(directory) || (crashCode !== 'recovery_failed' && r.intent?.status === 'pending' && !this.host.launchRecord(r.runDir,r.segment))) return;
-      this.store.transaction(() => { recordCandidate(r, this.syntheticFinished('failed', crashCode, r), now, 'host'); this.store.put(r); });
+      this.store.transaction(() => { reconcileStoredPolicy(this.store,r,now,true); recordCandidate(r, this.syntheticFinished('failed', crashCode, r), now, 'host'); this.store.put(r); });
     }
     if (r.candidate || r.stop) {
       const cancel = facts.status?.cancel;
