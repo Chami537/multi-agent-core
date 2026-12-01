@@ -1,14 +1,18 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Finished, RunnerEvent, StartParams } from '../../dist/core/types.js';
+import type { Finished, RunnerEvent, StartParams, Usage } from '../../dist/core/types.js';
+import { loadModelPolicy, effectiveRule } from '../../dist/core/model-policy.js';
+import { evaluateModelPolicy } from '../../dist/core/model-policy-admission.js';
+import { checkEffective } from '../../dist/core/model-policy-effective.js';
 import { binding, capabilities, checkStart, classify, nativeArgs, nativeEnv, parseCatalog, readSnapshot, readSnapshots, RpcError, snapshotDir, Translator, usagePath, writeSnapshot,
   type BridgeOptions, type Catalog, type CatalogModel, type NativeExit, type SessionError } from '../../dist/runners/copilot-map.js';
 import { processInfo } from '../../dist/host/process.js';
 import { createProcessSession, type RunnerSession } from '../conformance/adapter.js';
+import { testPolicy } from '../helpers/model-policy.js';
 import { until } from '../helpers/runtime.js';
 
 const fixtures = resolve('tests/conformance/fixtures/copilot');
@@ -692,4 +696,136 @@ describe('Copilot bridge process over the native stub', () => {
     expect(large.events.find(e => e.type === 'tool.call')!.data).toMatchObject({ input: null, input_truncated: true });
     expect(String(large.events.find(e => e.type === 'tool.result')!.data.output_excerpt).length).toBeLessThanOrEqual(16_384);
   });
+
+  it('RC-08/09: validate before capabilities refuses all models; native version or tier change invalidates old snapshots', async () => {
+    const home = temp();
+    const fresh = bridge({ home, env: { MAC_SESSION_KIND: 'control' } });
+    await fresh.rpc('initialize', control);
+    expect((await fresh.rpc('validate', { start: runStart('ok_simple') })).result).toMatchObject({
+      ok: false, violations: [{ rule: 'MODEL_UNKNOWN', message: expect.stringContaining('capabilities has not been queried') }] });
+
+    const ctrl = bridge({ home, env: { MAC_SESSION_KIND: 'control' } });
+    await ctrl.rpc('initialize', control);
+    await ctrl.rpc('capabilities');
+    expect((await ctrl.rpc('validate', { start: runStart('ok_simple') })).result).toMatchObject({ ok: true });
+
+    const upgraded = bridge({ home, stub: ['--stub-version', '1.0.118'], env: { MAC_SESSION_KIND: 'control' } });
+    await upgraded.rpc('initialize', control);
+    expect((await upgraded.rpc('validate', { start: runStart('ok_simple') })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
+
+    const retiered = bridge({ home, args: ['--tier', 'auto=low'], env: { MAC_SESSION_KIND: 'control' } });
+    await retiered.rpc('initialize', control);
+    expect((await retiered.rpc('validate', { start: runStart('ok_simple') })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
+  });
+
+  it('RC-34: slow capabilities query is cut at its 25 s budget inside the 30 s method limit with no child left behind', async () => {
+    const ctrl = bridge({ stub: ['--stub-server-delay', '60000'], env: { MAC_SESSION_KIND: 'control' } });
+    await ctrl.rpc('initialize', control);
+    const t0 = Date.now();
+    ctrl.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 88, method: 'capabilities', params: {} })}\n`);
+    await until(() => ctrl.rawLines.some(l => l.startsWith('{"jsonrpc":"2.0","id":88')), 30_000);
+    expect(Date.now() - t0).toBeLessThan(29_000);
+    const caps = (JSON.parse(ctrl.rawLines.find(l => l.startsWith('{"jsonrpc":"2.0","id":88'))!) as { result: Record<string, any> }).result;
+    expect(caps.models).toEqual([]);
+    expect(caps.catalog.note).toContain('timed out');
+    await until(() => !readdirSync('/proc').some(p => /^\d+$/.test(p) && (processInfo(Number(p))?.parent === ctrl.child.pid)), 3_000);
+  }, 35_000);
+
+  it('A1 model policy integration: catalog tiers and uncontrolled auto effort enforce admission bounds and check effective divergence', () => {
+    const base = testPolicy();
+    base.classes[0] = { ...base.classes[0]!, task_class: 'mechanical', tier: { floor: 'low', ceiling: 'mid' }, effort: { floor: 'low', ceiling: 'medium' },
+      runners: { copilot: { uncontrolled_effort: 'allow' } } };
+    const policy = loadModelPolicy(base, ['copilot']);
+    const paidCaps = capabilities({}, '1.0.117', paid) as { models: { id: string; tier: string; aliases: string[]; efforts: { effort: string }[] }[] };
+    const modelById = Object.fromEntries(paidCaps.models.map(m => [m.id, m]));
+    const place = (id: string, effort: string) => ({
+      placement: 'primary', runner: 'copilot', account: 'copilot-a', model: id, reasoning_effort: effort,
+      tiers: [modelById[id]!.tier], controlled: [modelById[id]!.efforts.some(e => e.effort !== 'default')], path: 'model',
+    });
+
+    // High-tier opus is rejected for mechanical (floor: low, ceiling: mid).
+    const opusDenied = evaluateModelPolicy({ policy, taskClass: 'mechanical', placements: [place('claude-opus-5.5', 'high')],
+      override: undefined, previous: null, origin: null, decide: false, by: 'u', operation: 'create', now: 1_000 });
+    expect(opusDenied.violations.map(v => v.rule)).toContain('MODEL_POLICY_TIER_ABOVE_CEILING');
+
+    // Controlled low-tier gpt-6-luna at low effort is admitted; uncontrolled auto is allowed via runner override.
+    const lunaAdmitted = evaluateModelPolicy({ policy, taskClass: 'mechanical', placements: [place('gpt-6-luna', 'low')],
+      override: undefined, previous: null, origin: null, decide: false, by: 'u', operation: 'create', now: 1_000 });
+    expect(lunaAdmitted.violations).toEqual([]);
+    const autoAdmitted = evaluateModelPolicy({ policy, taskClass: 'mechanical', placements: [place('auto', 'default')],
+      override: undefined, previous: null, origin: null, decide: false, by: 'u', operation: 'create', now: 1_000 });
+    expect(autoAdmitted.violations).toEqual([]);
+
+    // Runtime checkEffective: auto (mid) routing to gpt-6-luna (low) in paid catalog is within low..mid -> divergent; in auto-only catalog -> out_of_policy (uncatalogued).
+    const rule = effectiveRule(policy, 'mechanical', 'copilot');
+    const fin = translate(nativeLines('ok_simple'), { usage: usageOf('ok_simple') }).fin;
+    const paidEff = checkEffective({ context: { decisionId: 'd1', placement: 'primary', model: 'auto', tier: 'mid', effort: 'default', controlled: false, rule,
+      catalog: paidCaps.models.map(m => ({ id: m.id, tier: m.tier, aliases: m.aliases })), modelReporting: 'per_event', effortReporting: 'session' },
+      previous: null, segment: 1, reported: { model: fin.model, reasoning_effort: fin.reasoning_effort }, ended: true, retryWithoutReports: false, now: 2_000 });
+    expect(paidEff.model).toMatchObject({ effective: 'gpt-6-luna', tier: 'low', check: 'divergent' });
+
+    const autoOnlyCaps = capabilities({}, '1.0.117', account) as { models: { id: string; tier: string; aliases: string[] }[] };
+    const autoEff = checkEffective({ context: { decisionId: 'd2', placement: 'primary', model: 'auto', tier: 'mid', effort: 'default', controlled: false, rule,
+      catalog: autoOnlyCaps.models.map(m => ({ id: m.id, tier: m.tier, aliases: m.aliases })), modelReporting: 'per_event', effortReporting: 'session' },
+      previous: null, segment: 1, reported: { model: fin.model, reasoning_effort: fin.reasoning_effort }, ended: true, retryWithoutReports: false, now: 2_000 });
+    expect(autoEff.model).toMatchObject({ effective: 'gpt-6-luna', tier: null, check: 'out_of_policy', reason: 'uncatalogued' });
+  });
+});
+
+// Real CLI, real account, billable (two minimal turns on `auto` to keep credits minimal). Opt in with
+// MAC_COPILOT_LIVE=1; MAC_COPILOT_BIN is optional. The account home is a temporary directory whose
+// .copilot / .config/gh / .cache/copilot symlink to the real ones so catalog snapshots never land in real HOME.
+const liveBin = process.env.MAC_COPILOT_BIN ?? (spawnSync('sh', ['-c', 'command -v copilot'], { encoding: 'utf8' }).stdout.trim() || 'copilot');
+describe.skipIf(process.env.MAC_COPILOT_LIVE !== '1')('Copilot bridge live smoke (RC-44/45/46/48, manual)', () => {
+  it('drives the real copilot CLI through an interactive tool turn into MAC_ARTIFACTS_DIR and one resumed turn', async () => {
+    const home = temp(), work = temp(), artifacts = temp(), scratch = temp();
+    const realHome = process.env.HOME ?? homedir();
+    if (existsSync(join(realHome, '.copilot'))) symlinkSync(join(realHome, '.copilot'), join(home, '.copilot'));
+    if (existsSync(join(realHome, '.config', 'gh'))) {
+      mkdirSync(join(home, '.config'), { recursive: true });
+      symlinkSync(join(realHome, '.config', 'gh'), join(home, '.config', 'gh'));
+    }
+    if (existsSync(join(realHome, '.cache', 'copilot'))) {
+      mkdirSync(join(home, '.cache'), { recursive: true });
+      symlinkSync(join(realHome, '.cache', 'copilot'), join(home, '.cache', 'copilot'));
+    }
+    const env = { MAC_CONFORMANCE: '0', MAC_ACCOUNT_HOME: home };
+    const ctrl = createProcessSession(process.execPath, [BRIDGE, '--copilot-bin', liveBin], { ...env, MAC_SESSION_KIND: 'control' });
+    sessions.push(ctrl);
+    const hello = await ctrl.rpc('initialize', { ...control, conformance: false });
+    expect((hello.result!.runner as { native_version: string | null }).native_version).toMatch(/^\d+\.\d+\.\d+/);
+    expect((await ctrl.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'ok', billable: false });
+    ctrl.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'capabilities', params: {} })}\n`);
+    await until(() => ctrl.rawLines.some(l => l.startsWith('{"jsonrpc":"2.0","id":99')), 30_000);
+    const caps = (JSON.parse(ctrl.rawLines.find(l => l.startsWith('{"jsonrpc":"2.0","id":99'))!) as { result: { models: { id: string; efforts: { effort: string; native: string | null }[] }[] } }).result;
+    const model = caps.models.find(m => m.id === 'auto') ?? caps.models[0]!;
+    const effort = model.efforts.find(e => e.effort === 'low') ?? model.efforts[0]!;
+    const base = start({ model: { id: model.id }, reasoning_effort: effort, interaction: 'interactive',
+      workspace: { cwd: work, read_only: false, artifacts_dir: artifacts, scratch_dir: scratch, readonly_paths: [] } });
+    const turn = async (s: StartParams) => {
+      const r = createProcessSession(process.execPath, [BRIDGE, '--copilot-bin', liveBin], { ...env, MAC_SESSION_KIND: 'run' });
+      sessions.push(r);
+      await r.rpc('initialize', { ...init, conformance: false });
+      expect((await r.rpc('run.start', s)).result?.accepted).toBe(true);
+      const fin = await finished(r, 180_000);
+      r.closeStdin();
+      expect((await r.waitForExit(15_000)).code).toBe(0);
+      frames(r);
+      return { r, fin };
+    };
+    const first = await turn({ ...base, prompt: { text: 'Use bash to run: echo smoke > "$MAC_ARTIFACTS_DIR/smoke.txt" — then reply with the single word: done', format: 'markdown' } });
+    expect(first.fin).toMatchObject({ outcome: 'awaiting_input', error: null, work_started: true });
+    expect(first.r.events.some(e => e.type === 'tool.call' && e.data.kind === 'shell')).toBe(true);
+    expect(readFileSync(join(artifacts, 'smoke.txt'), 'utf8').trim()).toBe('smoke');
+    expect(first.fin.usage).toMatchObject({ completeness: 'exact', basis: { native_scope: 'session', cache_in_input: true, source: 'usage-output-file' } });
+    expect(typeof (first.fin.usage.extra as Record<string, unknown>).nano_aiu).toBe('number');
+    const second = await turn({ ...base, segment: 2, prompt: { text: 'unused', format: 'markdown' },
+      resume: { token: first.fin.resume_token!, input: { input_id: 'live-2', text: 'Reply with the single word: resumed' }, usage_baseline: first.fin.usage.native_cumulative } });
+    expect(second.fin).toMatchObject({ outcome: 'awaiting_input', resume_token: first.fin.resume_token, usage: { completeness: 'exact' } });
+    expect(String(second.fin.final_message).toLowerCase()).toContain('resumed');
+    const cum1 = first.fin.usage.native_cumulative as Record<string, number>, cum2 = second.fin.usage.native_cumulative as Record<string, number>;
+    expect(second.fin.usage.input_tokens).toBe(cum2.input_tokens! - cum1.input_tokens!);
+    console.log('COPILOT_LIVE_SMOKE_USAGE', JSON.stringify({ turn1_extra: first.fin.usage.extra, turn2_extra: second.fin.usage.extra,
+      turn1_model: first.fin.model.effective, turn2_model: second.fin.model.effective }));
+  }, 400_000);
 });

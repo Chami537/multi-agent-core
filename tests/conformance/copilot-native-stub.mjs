@@ -21,6 +21,7 @@ const log = entry => { if (own['launch-log']) appendFileSync(own['launch-log'], 
 
 if (argv.includes('--version')) {
   if (own.version === 'none') process.exit(1);
+  if (own.version) { process.stdout.write(`GitHub Copilot CLI ${own.version}.\n`); process.exit(0); }
   process.stdout.write(readFileSync(join(fixtures, 'version.stdout'), 'utf8'));
   process.exit(0);
 }
