@@ -7,6 +7,11 @@ discovery, events, usage accounting, and conformance-checked runner integration.
 
 ## Status
 
+- The A1 model-policy implementation exposes Supervisor Protocol **0.3** with
+  explicit instance configuration and gates on every implemented selection
+  operation. Configuration, client obligations and test coverage are documented
+  in [`docs/model-policy-implementation.md`](docs/model-policy-implementation.md).
+
 - **Phase 1 was conditionally accepted on 2026-11-28** after 279 tests passed.
 - The **Claude adapter (D2c)** is still pending; the Claude adapter must be
   delivered before Phase 2 begins or with the first Phase 2 batch.
