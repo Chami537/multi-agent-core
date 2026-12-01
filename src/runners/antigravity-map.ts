@@ -69,15 +69,24 @@ export function parseCatalog(stdout: string, defaults: Record<string, string | n
 // so the account home is the HOME the native runs with.
 export function accountHome(env: NodeJS.ProcessEnv): string { return env.MAC_ACCOUNT_HOME ?? env.HOME ?? '/nonexistent'; }
 // The catalog is a remote query (seconds, network), which validate may not make (§7). capabilities stores what
-// it reported here, and validate judges a start against exactly that.
+// it reported here, and validate and run.start both judge a start against it (§7: what validate accepts, run.start
+// accepts). Only a catalog that was read is stored: a failed refresh leaves the last good one in place. It holds
+// for the native version and tier registration it was parsed under; for any other, there is no snapshot.
+export interface SnapshotBinding { native_version: string | null; tiers: Record<string, Tier> }
+export const binding = (nativeVersion: string | null, options: BridgeOptions): SnapshotBinding =>
+  ({ native_version: nativeVersion, tiers: Object.fromEntries(Object.entries(options.tiers).sort(([a], [b]) => a.localeCompare(b))) });
 const snapshotPath = (env: NodeJS.ProcessEnv) => join(accountHome(env), '.mac-runner', 'antigravity-catalog.json');
-export function writeSnapshot(env: NodeJS.ProcessEnv, catalog: Catalog): void {
+export function writeSnapshot(env: NodeJS.ProcessEnv, catalog: Catalog, bound: SnapshotBinding): void {
+  if (!catalog.ok) return;
   const path = snapshotPath(env);
   mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(`${path}.tmp`, JSON.stringify(catalog)); renameSync(`${path}.tmp`, path);
+  writeFileSync(`${path}.tmp`, JSON.stringify({ ...catalog, binding: bound })); renameSync(`${path}.tmp`, path);
 }
-export function readSnapshot(env: NodeJS.ProcessEnv): Catalog | null {
-  try { const c = JSON.parse(readFileSync(snapshotPath(env), 'utf8')) as Catalog; return c.ok && Array.isArray(c.models) ? c : null; } catch { return null; }
+export function readSnapshot(env: NodeJS.ProcessEnv, bound: SnapshotBinding): Catalog | null {
+  try {
+    const { binding: stored, ...c } = JSON.parse(readFileSync(snapshotPath(env), 'utf8')) as Catalog & { binding?: unknown };
+    return c.ok && Array.isArray(c.models) && JSON.stringify(stored) === JSON.stringify(bound) ? c : null;
+  } catch { return null; }
 }
 
 export function capabilities(env: NodeJS.ProcessEnv, nativeVersion: string | null, catalog: Catalog): Record<string, unknown> {

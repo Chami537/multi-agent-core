@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Finished, RunnerEvent, StartParams, Usage } from '../../dist/core/types.js';
-import { capabilities, checkStart, classify, families, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, RpcError, settings, Translator, writeSnapshot,
+import { binding, capabilities, checkStart, classify, families, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, RpcError, settings, Translator, writeSnapshot,
   type BridgeOptions, type Catalog, type NativeExit } from '../../dist/runners/antigravity-map.js';
 import { processInfo } from '../../dist/host/process.js';
 import { createProcessSession, type RunnerSession } from '../conformance/adapter.js';
@@ -54,16 +54,21 @@ describe('Antigravity bridge: model catalog (agy models, agy 1.5.20)', () => {
     expect(parseEffortReport('{"status":"ERROR","error":"invalid model selection"}')).toBeNull();
   });
 
-  it('the snapshot written by capabilities is what validate reads; a missing or corrupt one is no catalog', () => {
+  it('the snapshot written by capabilities is what validate reads; a failed refresh keeps the last good one; another native version or tier registration has none', () => {
     const home = temp();
-    const env = { MAC_ACCOUNT_HOME: home };
-    expect(readSnapshot(env)).toBeNull();
-    writeSnapshot(env, account);
+    const env = { MAC_ACCOUNT_HOME: home }, bound = binding('1.5.20', options);
+    expect(readSnapshot(env, bound)).toBeNull();
+    writeSnapshot(env, account, bound);
     expect(existsSync(join(home, '.mac-runner', 'antigravity-catalog.json'))).toBe(true);
-    expect(readSnapshot(env)).toEqual(account);
-    mkdirSync(join(home, '.mac-runner'), { recursive: true });
-    writeSnapshot(env, { ok: false, models: [], fetched_at: null, note: 'agy models failed' });
-    expect(readSnapshot(env)).toBeNull();
+    expect(readSnapshot(env, bound)).toEqual(account);
+    writeSnapshot(env, { ok: false, models: [], fetched_at: null, note: 'agy models failed' }, bound);
+    expect(readSnapshot(env, bound)).toEqual(account);
+    expect(readSnapshot(env, binding('1.5.21', options))).toBeNull();
+    expect(readSnapshot(env, binding(null, options))).toBeNull();
+    expect(readSnapshot(env, binding('1.5.20', { ...options, tiers: { 'solo-model': 'low' } }))).toBeNull();
+    expect(binding('1', { ...options, tiers: { b: 'low', a: 'mid' } })).toEqual(binding('1', { ...options, tiers: { a: 'mid', b: 'low' } }));
+    writeFileSync(join(home, '.mac-runner', 'antigravity-catalog.json'), '{not json');
+    expect(readSnapshot(env, bound)).toBeNull();
   });
 });
 
@@ -494,7 +499,7 @@ describe('Antigravity bridge process over the native stub', () => {
     expect((await ctrl.rpc('capabilities')).result).toEqual(caps);
     expect(launches(log).filter(e => e.query?.[0] === 'models')).toHaveLength(1);
     const before = launches(log).length;
-    const other = bridge({ home, stub: ['--stub-launch-log', log], env: { MAC_SESSION_KIND: 'control' } });
+    const other = bridge({ home, stub: ['--stub-launch-log', log], env: { MAC_SESSION_KIND: 'control' }, args: ['--tier', 'gemini-5-oxygen=mid'] });
     await other.rpc('initialize', control);
     const t0 = Date.now();
     expect((await other.rpc('validate', { start: runStart('ok_simple', { model: { id: 'gemini-5-oxygen' }, reasoning_effort: { effort: 'low', native: 'low' } }) })).result)
@@ -508,6 +513,45 @@ describe('Antigravity bridge process over the native stub', () => {
     expect((await fresh.rpc('validate', { start: runStart('ok_simple') })).result).toMatchObject({ ok: false,
       violations: [{ rule: 'MODEL_UNKNOWN', message: expect.stringContaining('capabilities has not been queried') }] });
     expect(launches(log)).toHaveLength(before);
+  });
+
+  // RC-08/09 (review probe snapshot_refresh_failure): another session's failed refresh used to overwrite the snapshot,
+  // so a control session still validated what a new run session then refused with -32005.
+  it('RC-08/09: validate and run.start judge against the same snapshot; a failed refresh does not replace it', async () => {
+    const home = temp(), d = temp();
+    const s = runStart('ok_simple', { workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } });
+    const open = async (kind: 'control' | 'run', stub: string[] = [], args: string[] = []) => {
+      const b = bridge({ home, stub, args, env: { MAC_SESSION_KIND: kind } });
+      await b.rpc('initialize', kind === 'control' ? control : init);
+      return b;
+    };
+    const ctrl = await open('control');
+    await ctrl.rpc('capabilities');
+    expect((await ctrl.rpc('validate', { start: s })).result).toMatchObject({ ok: true });
+    const failing = await open('control', ['--stub-catalog', 'none']);
+    expect((await failing.rpc('capabilities')).result).toMatchObject({ models: [] });
+    // The failing session keeps to what it declared (nothing); the others still see the good snapshot.
+    expect((await failing.rpc('validate', { start: s })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN', message: expect.stringContaining('timed out') }] });
+    expect((await ctrl.rpc('validate', { start: s })).result).toMatchObject({ ok: true });
+    const run = await open('run', ['--stub-catalog', 'none']);
+    expect((await run.rpc('run.start', s)).result).toMatchObject({ accepted: true });
+    expect(await finished(run)).toMatchObject({ outcome: 'completed' });
+
+    // A successful refresh that drops a model: the session that declared it no longer validates it, and run.start refuses it alike.
+    const oxygen = runStart('ok_simple', { model: { id: 'gemini-5-oxygen' }, reasoning_effort: { effort: 'low', native: 'low' } });
+    const wide = await open('control', ['--stub-catalog', 'extra'], ['--tier', 'gemini-5-oxygen=mid']);
+    await wide.rpc('capabilities');
+    expect((await wide.rpc('validate', { start: oxygen })).result).toMatchObject({ ok: true });
+    const narrow = await open('control', [], ['--tier', 'gemini-5-oxygen=mid']);
+    await narrow.rpc('capabilities');
+    expect((await wide.rpc('validate', { start: oxygen })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
+    expect((await (await open('run', ['--stub-catalog', 'extra'], ['--tier', 'gemini-5-oxygen=mid'])).rpc('run.start', oxygen)).error?.code).toBe(-32005);
+    // A model the snapshot gained is still refused by a session that never declared it.
+    expect((await ctrl.rpc('validate', { start: oxygen })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
+
+    // Another native version has no snapshot: validate refuses everything rather than trust a catalog of a different binary.
+    const upgraded = await open('control', ['--stub-version', '1.5.21']);
+    expect((await upgraded.rpc('validate', { start: s })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN', message: expect.stringContaining('native version') }] });
   });
 
   it('with no catalog every model is unknown and nothing launches; a signed-out account skips the effort queries', async () => {

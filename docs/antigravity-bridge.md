@@ -72,9 +72,12 @@ stdin 是一行 `{"event":"user","message":{"role":"user","content":"<prompt 或
 - **`default_effort`** 取自 `agy --model <家族> --output-format json -p /effort` 的 `command.data.current`（本地命令报告，不建会话、零用量）。查询失败时为 `default`，并写入 `catalog.note`。
 - **目录查询要访问远端**：`agy models` 约 2–4 秒，每个家族的 `/effort` 约 4–5 秒；把代理指向不可达地址后两者都失败（`timed out waiting for available models`）。
   §7 要求 validate 5 秒内返回且不访问原生网络服务，所以：
-  - `capabilities` 做真实查询（每个会话一次，30 秒时限内），并把结果写成账号目录下的快照 `<home>/.mac-runner/antigravity-catalog.json`；
-  - `validate` 只读本会话已查到的目录或这份快照，从不查询原生工具；账号从未查询过 capabilities 时，validate 对任何模型报 `MODEL_UNKNOWN`，并说明原因；
-  - `run.start` 先用本会话目录或快照，都没有时才做一次真实查询（它本来就要访问网络，时限 30 秒）。
+  - `capabilities` 做真实查询（每个会话一次；整个查询共用 25 秒预算，`/effort` 放不进剩余时间的家族缺省强度记为未知），查到目录时写成账号目录下的快照
+    `<home>/.mac-runner/antigravity-catalog.json`。快照绑定原生版本与 `--tier` 登记；版本或登记不同就当作没有快照。查询失败不写快照，上一份成功的快照保留；
+  - `run.start` 先读这份快照，没有时才做一次真实查询（它本来就要访问网络，时限 30 秒）；
+  - `validate` 从不查询原生工具，按 `run.start` 此刻会读到的同一份快照判断，因此 validate 接受的组合 `run.start` 一定接受（§7、RC-09）。本会话自己声明过目录时，
+    还要求组合在本会话的声明之内（RC-08）：别的会话刷新出的新模型不会被这个会话放行，本会话查询失败时它什么都不接受。
+    账号从未查询过 capabilities（或原生版本已变）时，validate 对任何模型报 `MODEL_UNKNOWN`，并说明原因。
   查询失败时 `models` 为空、`catalog.note` 说明原因，不编造目录；未登录时不再做 `/effort` 查询。
 - **tier 是 runner 缺省档位（A1 中的 `tier_source: runner_default`）**：`gemini-<版本>-hydrogen` 为 `high`。原生目录不带任何档次说明，这一档是判断：
   它是该账号唯一提供的模型家族，也是 agy 的缺省主模型，并提供到 `xhigh` 的强度。没有规则的家族不进入目录，直到登记项用 `--tier` 给出；实例配置仍可按 A1 覆盖。
@@ -190,7 +193,9 @@ MAC_AGY_LIVE=1 [MAC_AGY_BIN=<agy>] [MAC_AGY_LIVE_GEMINI=<账号的 .gemini 目�
 
 1. **validate 依赖跨进程的目录快照**。§7 要求 validate 无副作用、不访问原生网络服务；AGY 的目录只能远端查询，所以桥在 `capabilities` 时把目录写进账号目录
    （`<home>/.mac-runner/antigravity-catalog.json`），validate 只读它。由此：(a) 端点会在账号目录里写一个自己的文件；(b) 宿主若从未对该账号调用 capabilities，
-   validate 会拒绝所有模型；(c) validate 的结论跟随最近一次 capabilities，而不是当下的远端目录。宿主按 §6.1 在实例启动时调用 capabilities，正常流程不受影响。
+   validate 会拒绝所有模型；(c) validate 的结论跟随最近一次成功的 capabilities，而不是当下的远端目录；(d) 原生升级后旧快照作废，要重新调用 capabilities。
+   宿主按 §6.1 在实例启动时调用 capabilities，正常流程不受影响。validate 与随后的 `run.start` 之间若有别的会话成功刷新了目录，`run.start` 按新目录判断，
+   这与宿主在两次调用之间重新取 capabilities 是同一种情形。
 2. **账号目录即原生 `HOME`**。agent 的 shell 命令看到的 `HOME` 是账号目录：其中的 `.gitconfig`、ssh 密钥等会生效，用户真实 HOME 中的不会。宿主应把 git 身份经
    `GIT_CONFIG_*` 注入（已在白名单中），账号目录中不要放与 agent 无关的凭证。
 3. **流式快照与回执的口径不同**：流式 `usage` 为 `segment` 口径（逐次调用之和），回执为 `session` 口径（`result.usage` 减基线）。续接段基线缺失时回执四项为 `null`、

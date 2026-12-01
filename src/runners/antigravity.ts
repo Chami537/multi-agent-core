@@ -4,7 +4,7 @@
 import { spawnSync } from 'node:child_process';
 import { nativeCommand, serveBridge } from './bridge.js';
 import { errorObject } from './claude-map.js';
-import { capabilities, checkStart, families, graceS, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, tiers, Translator, writeSnapshot,
+import { binding, capabilities, checkStart, families, graceS, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, tiers, Translator, writeSnapshot,
   type BridgeOptions, type Catalog, type Tier } from './antigravity-map.js';
 
 const options: BridgeOptions = { agyBin: 'agy', passEnv: [], tiers: {} };
@@ -34,7 +34,7 @@ function lookupVersion(): string | null {
   try { const result = native(['--version'], 5_000); return result.status === 0 ? /\d+\.\d+\.\d+\S*/.exec(result.stdout)?.[0] ?? null : null; } catch { return null; }
 }
 // `agy models` and the per-family `/effort` report are remote queries (seconds each), so they run for capabilities
-// (or a run.start that finds no snapshot), once per session, and their result is stored for validate.
+// (or a run.start that finds no snapshot), once per session, and a result that lists models is stored for validate.
 function queryCatalog(): Catalog {
   if (catalog) return catalog;
   const deadline = Date.now() + catalogBudgetMs, left = (cap: number) => Math.min(cap, deadline - Date.now());
@@ -51,12 +51,19 @@ function queryCatalog(): Catalog {
     }
     catalog = parseCatalog(result.stdout, defaults, options, fetchedAt);
   }
-  try { writeSnapshot(env, catalog); } catch (e) { process.stderr.write(`catalog snapshot not written: ${String(e)}\n`); }
+  try { writeSnapshot(env, catalog, binding(nativeVersion, options)); } catch (e) { process.stderr.write(`catalog snapshot not written: ${String(e)}\n`); }
   return catalog;
 }
-// validate may not reach the native's network services (§7): it judges against the catalog capabilities reported.
-function snapshot(): Catalog {
-  return catalog ?? readSnapshot(env) ?? { ok: false, models: [], fetched_at: null, note: 'no catalog snapshot for this account; capabilities has not been queried' };
+const snapshot = () => readSnapshot(env, binding(nativeVersion, options));
+// validate may not reach the native's network services (§7). It judges against the snapshot a run.start would read
+// now, so that what it accepts run.start accepts too, and never beyond what this session's capabilities declared.
+function validate(params: Record<string, unknown>): ReturnType<typeof checkStart> {
+  const stored = snapshot() ?? { ok: false, models: [], fetched_at: null,
+    note: catalog && !catalog.ok ? catalog.note : 'no catalog snapshot for this account and native version; capabilities has not been queried' };
+  const checked = checkStart(params, env, stored, true);
+  if (!catalog) return checked;
+  const declared = checkStart(params, env, catalog, true).violations.filter(v => !checked.violations.some(c => c.rule === v.rule && c.path === v.path));
+  return { start: checked.start, violations: [...checked.violations, ...declared] };
 }
 // `agy models` needs the account's credentials and answers without starting a conversation: exit 0 with the list,
 // or exit 1 and "Please sign in" when signed out.
@@ -83,7 +90,7 @@ serveBridge({
   graceS,
   initialize: () => { nativeVersion = lookupVersion(); return { ...capabilities(env, nativeVersion, { ok: true, models: [], fetched_at: null, note: null }).runner as object }; },
   capabilities: () => capabilities(env, nativeVersion, queryCatalog()),
-  check: (params, partial) => checkStart(params, env, partial ? snapshot() : (catalog ?? readSnapshot(env) ?? queryCatalog()), partial),
+  check: (params, partial) => (partial ? validate(params) : checkStart(params, env, snapshot() ?? queryCatalog())),
   probe: () => probeAuth(),
   prepare: (start, emit) => ({ argv: [...nativeCommand(env, options.agyBin), ...nativeArgs(start)], env: nativeEnv(env, options, start),
     stdin: nativeInput(start.resume ? start.resume.input.text : start.prompt.text), nativeSessionId: start.resume?.token ?? null,
