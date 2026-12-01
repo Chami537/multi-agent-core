@@ -1,11 +1,15 @@
-// Pure half of the Antigravity CLI bridge: catalog parsing, capability declaration, start validation and the
-// native argv/env of `agy` print mode. Every native fact used here was checked against agy 1.5.20 recordings
+// Pure half of the Antigravity CLI bridge: catalog parsing, capability declaration, start validation, the
+// native argv/env of `agy` print mode, and the translation of its stream-json lines into Runner Protocol
+// events. Every native fact used here was checked against agy 1.5.20 recordings
 // (tests/conformance/fixtures/antigravity); see docs/antigravity-bridge.md for the evidence behind each choice.
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { StartParams } from '../core/types.js';
-import { RpcError, strict, type Violation } from './claude-map.js';
+import { emptyUsage, type Finished, type StartParams, type Usage } from '../core/types.js';
+import { redact } from '../host/logs.js';
+import type { Emit, NativeExit, NativeTranslator } from './bridge.js';
+import { clip, errorObject, RpcError, strict, type ErrorObject, type Evidence, type Violation } from './claude-map.js';
 
+export type { NativeExit } from './bridge.js';
 export { RpcError } from './claude-map.js';
 export const runner = { id: 'antigravity', name: 'Antigravity CLI', impl_version: '0.1.0' } as const;
 export const graceS = 10;
@@ -164,4 +168,235 @@ export function nativeEnv(env: NodeJS.ProcessEnv, options: BridgeOptions, start:
     if (start.conformance) out.MAC_CONFORMANCE_SCENARIO = JSON.stringify(start.conformance.scenario);
   }
   return out;
+}
+
+// Tool names as agy 1.5.20 advertises them in init.tools (plus the write_file/read_file names its steps use).
+const toolKinds: [RegExp, string][] = [[/^(run_command|send_command_input|command_status)$/, 'shell'], [/^(read_file|view_file|view_file_outline|list_dir|read_resource)$/, 'read'],
+  [/^(write_file|write_to_file)$/, 'write'], [/^(replace_file_content|multi_replace_file_content|sed_file|notebook_edit)$/, 'edit'], [/^(grep_search|find_by_name|search_web)$/, 'search'],
+  [/^(read_url_content|read_browser_page|open_browser_url)$/, 'fetch'], [/^call_mcp_tool$/, 'mcp'], [/^(invoke_subagent|browser_subagent|define_subagent|manage_subagents)$/, 'task']];
+function toolSummary(tool: string, params: Record<string, unknown>): string {
+  const first = ['CommandLine', 'Path', 'AbsolutePath', 'TargetFile', 'DirectoryPath', 'Url', 'Query', 'SearchPath'].map(k => params[k]).find(v => typeof v === 'string' && v)
+    ?? Object.values(params).find(v => typeof v === 'string' && v);
+  return clip(typeof first === 'string' ? first : tool, 2048).text;
+}
+
+const statusLine = /^([A-Z][A-Z_]+) \(code (\d{3})\):\s*([\s\S]*)$/;
+const quotaText = /exhausted your quota|quota (?:exceeded|exhausted)|out of quota|prepaid balance is insufficient|insufficient[_ ]quota/i;
+const regionText = /location is not supported|not available in your (?:country|region)|(?:country|region|territory) (?:is )?not supported|unsupported[_ ]country/i;
+const overflowText = /exceeds the maximum number of tokens|context (?:window|length) (?:exceeded|limit)|context_length_exceeded|prompt is too long/i;
+const authText = /authentication (?:failed|required)|please sign in|run 'agy' to log in|not logged in|invalid authentication credentials/i;
+function relative(text: string): number | null {
+  const m = /(?:retry after|try again in|resets? in)\s+(\d+)\s*(s|sec|seconds?|m|min|minutes?|h|hours?)\b/i.exec(text);
+  if (!m) return null;
+  const unit = m[2]!.toLowerCase();
+  return Number(m[1]) * (unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1);
+}
+// Canonical Google API status names with an unambiguous class; the others fall through to the HTTP code.
+const structuredCodes: Record<string, string> = { UNAUTHENTICATED: 'auth_failed', UNAVAILABLE: 'upstream_unavailable', INVALID_ARGUMENT: 'invalid_request' };
+// result.error is the only failure report. Remote errors keep the Google API form `STATUS (code NNN): message`
+// (historical region sample); local failures are plain text (auth_failed and model_unavailable recordings). The
+// status name decides first, then the HTTP code, text patterns only as a fallback; stderr only if the error says nothing.
+export function classify(message: string | null, stderr: string, at: number): ErrorObject {
+  const raw = message ?? '';
+  const m = statusLine.exec(raw.trim());
+  const code = m ? m[1]! : null, status = m ? Number(m[2]) : null, text = m ? m[3]!.trim() : raw.trim();
+  const native = { code, status, excerpt: message };
+  const by = (c: string, classified_by: Evidence['classified_by'], timing: Parameters<typeof errorObject>[4] = {}, resets: Evidence['resets_at_from'] = null) =>
+    errorObject(c, text || raw || c, native, { classified_by, resets_at_from: resets }, timing);
+  const quota = (classified_by: Evidence['classified_by']) => {
+    const iso = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/.exec(text)?.[0];
+    if (iso) return by('quota_exhausted', classified_by, { resets_at: new Date(iso).toISOString() }, 'text');
+    const rel = relative(text);
+    return rel === null ? by('quota_exhausted', classified_by) : by('quota_exhausted', classified_by, { resets_at: new Date(at + rel * 1000).toISOString() }, 'relative');
+  };
+  if (regionText.test(text)) return by('region_restricted', 'text_pattern');
+  if (overflowText.test(text)) return by('context_overflow', 'text_pattern');
+  if (code === 'RESOURCE_EXHAUSTED') return quotaText.test(text) ? quota('text_pattern') : by('rate_limited', 'structured', { retry_after_s: relative(text) });
+  if (code === 'NOT_FOUND' && /model/i.test(text)) return by('model_unavailable', 'structured');
+  if (code !== null && structuredCodes[code]) return by(structuredCodes[code]!, 'structured');
+  if (status === 401 || status === 403) return by('auth_failed', 'http_status');
+  if (status === 429) return quotaText.test(text) ? quota('text_pattern') : by('rate_limited', 'http_status', { retry_after_s: relative(text) });
+  if (status !== null && status >= 500 && status <= 504) return by('upstream_unavailable', 'http_status');
+  if (status === 404 && /model/i.test(text)) return by('model_unavailable', 'http_status');
+  if (status === 400 || status === 413) return by('invalid_request', 'http_status');
+  // agy's own model selection: an unknown model, or an effort the family does not have.
+  if (/invalid model selection/.test(text)) return by(/not recognized as a known model/.test(text) ? 'model_unavailable' : 'invalid_request', 'text_pattern');
+  if (quotaText.test(text)) return quota('text_pattern');
+  if (authText.test(text) || (status === null && authText.test(stderr))) return by('auth_failed', 'text_pattern');
+  return by('runner_internal', status !== null ? 'http_status' : 'exit_code');
+}
+
+type Counter = 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'cache_write_tokens';
+const counters: Counter[] = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'];
+// agy never reports cache writes; that counter is null by declaration, not missing.
+const reported: Counter[] = ['input_tokens', 'output_tokens', 'cache_read_tokens'];
+interface Counts extends Record<Counter, number | null> { extra: Record<string, number> }
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+const add = (a: number | null, b: number | null): number | null => (a === null || b === null ? null : a + b);
+// input_tokens excludes cache hits (they are cache_read_tokens) and output_tokens includes thinking_tokens:
+// total_tokens = input + output in every recording.
+function counts(u: Record<string, unknown>): Counts {
+  const thinking = num(u.thinking_tokens);
+  return { input_tokens: num(u.input_tokens), output_tokens: num(u.output_tokens), cache_read_tokens: num(u.cache_read_tokens), cache_write_tokens: null,
+    extra: thinking === null ? {} : { thinking_tokens: thinking } };
+}
+interface NativeResult { status: string; error: string | null; response: string | null; conversationId: string | null; usage: Counts | null }
+
+export interface TranslatorOptions { start: StartParams; nativeVersion: string | null; now?: () => number }
+export class Translator implements NativeTranslator {
+  started = false; workStarted = false; turns = 0; sessionId: string | null;
+  private steps = new Map<number, Counts>(); private texts = new Map<number, string>(); private tools = new Map<number, number>(); private unknownSeen = new Set<string>();
+  private turnBegan = false; private result: NativeResult | null = null; private lastText: string | null = null; private last: string | null = null;
+  private readonly now: () => number;
+  constructor(private readonly o: TranslatorOptions, private readonly emit: Emit) { this.sessionId = o.start.resume?.token ?? null; this.now = o.now ?? Date.now; }
+
+  // init.model echoes the --model argument verbatim (`gemini-4-hydrogen` for --effort low), and no later line
+  // names a model or an effort: neither is evidence of what ran.
+  private model(): Record<string, unknown> { return { requested: this.o.start.model.id, effective: null, effective_source: 'unknown', auxiliary: [], evidence: null }; }
+  private effort(): Record<string, unknown> {
+    return { requested: this.o.start.reasoning_effort.effort, requested_native: this.o.start.reasoning_effort.native, effective_native: null, effective: null, effective_source: 'unknown' };
+  }
+  private ensureStarted(conversationId?: unknown): void {
+    if (this.started) return;
+    this.started = true;
+    if (typeof conversationId === 'string' && conversationId) this.sessionId = conversationId;
+    this.emit('session.started', { native_session_id: this.sessionId, model: this.model(), reasoning_effort: this.effort(), native_version: this.o.nativeVersion });
+  }
+  // Reported every time, except the further updates of a step already reported (deltas would repeat it per token).
+  private unknown(type: string, text: string, step?: number): void {
+    if (step !== undefined) { if (this.unknownSeen.has(`${type}#${step}`)) return; this.unknownSeen.add(`${type}#${step}`); }
+    this.emit('native.unknown', { native_type: type, excerpt: clip(redact(text), 4096).text });
+  }
+
+  line(text: string): void {
+    let o: Record<string, unknown>;
+    try { const parsed: unknown = JSON.parse(text); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object'); o = parsed as Record<string, unknown>; }
+    catch { this.ensureStarted(); this.unknown('non_json', text); return; }
+    const type = String(o.event);
+    if (type === 'init') {
+      if (this.started && typeof o.conversation_id === 'string' && o.conversation_id) this.sessionId = o.conversation_id;
+      this.ensureStarted(o.conversation_id); return;
+    }
+    this.ensureStarted();
+    if (type === 'step_update' && o.step_update && typeof o.step_update === 'object') return this.step(o.step_update as Record<string, unknown>, text);
+    if (type === 'result' && o.result && typeof o.result === 'object') return this.finished(o.result as Record<string, unknown>);
+    this.unknown(type, text);
+  }
+  private step(u: Record<string, unknown>, text: string): void {
+    const index = typeof u.step_index === 'number' ? u.step_index : -1, kind = String(u.step_type), done = u.state === 'DONE';
+    if (typeof u.conversation_id === 'string' && u.conversation_id && !this.sessionId) this.sessionId = u.conversation_id;
+    if (kind === 'user_input') { this.turnBegan = true; return; }
+    if (kind === 'agent_response' || kind === 'system_message') {
+      if (typeof u.text_delta === 'string') this.texts.set(index, (this.texts.get(index) ?? '') + u.text_delta);
+      if (!done || this.texts.get(index) === undefined && !(u.usage && typeof u.usage === 'object')) return;
+      const body = this.texts.get(index);
+      this.texts.delete(index);
+      if (body?.trim()) {
+        this.workStarted = this.workStarted || kind === 'agent_response';
+        if (kind === 'agent_response') this.lastText = body;
+        const { text: clipped, truncated } = clip(body, 262144);
+        this.emit('message', { role: kind === 'agent_response' ? 'assistant' : 'system', text: clipped, truncated, final: false });
+      }
+      // A step's DONE can be printed again (seen on resume); its usage is that step's single model call.
+      if (kind === 'agent_response' && u.usage && typeof u.usage === 'object') { this.steps.set(index, counts(u.usage as Record<string, unknown>)); this.streamUsage(); }
+      return;
+    }
+    if (kind !== 'tool') { this.unknown(`step/${kind}`, text, index); return; }
+    const info = (u.tool_info && typeof u.tool_info === 'object' ? u.tool_info : {}) as { name?: unknown; parameters?: unknown; output?: unknown };
+    const tool = typeof u.tool_name === 'string' ? u.tool_name : String(info.name);
+    const params = (info.parameters && typeof info.parameters === 'object' ? info.parameters : {}) as Record<string, unknown>;
+    const id = `step_${index}`;
+    if (!this.tools.has(index)) {
+      this.tools.set(index, this.now()); this.workStarted = true;
+      const big = Buffer.byteLength(JSON.stringify(params)) > 65536;
+      this.emit('tool.call', { call_id: id, tool, kind: toolKinds.find(([re]) => re.test(tool))?.[1] ?? 'other', summary: toolSummary(tool, params),
+        input: big ? null : params, ...(big ? { input_truncated: true } : {}) });
+    }
+    if (u.state === 'ACTIVE') return;
+    if (this.tools.get(index) === -1) return;
+    const output = typeof info.output === 'string' && info.output ? info.output : null;
+    const exit = output ? /Command exited with code (-?\d+)\./.exec(output) : null;
+    const exitCode = exit ? Number(exit[1]) : null;
+    this.emit('tool.result', { call_id: id, status: done && (exitCode === null || exitCode === 0) ? 'ok' : 'error', summary: null, output_excerpt: output === null ? null : clip(output, 16384).text,
+      exit_code: exitCode, duration_ms: typeof u.duration_seconds === 'number' ? Math.round(u.duration_seconds * 1000) : this.now() - this.tools.get(index)! });
+    this.tools.set(index, -1);
+  }
+  private finished(r: Record<string, unknown>): void {
+    this.result = { status: String(r.status), error: typeof r.error === 'string' ? r.error : null, response: typeof r.response === 'string' ? r.response : null,
+      conversationId: typeof r.conversation_id === 'string' && r.conversation_id ? r.conversation_id : null,
+      usage: r.usage && typeof r.usage === 'object' ? counts(r.usage as Record<string, unknown>) : null };
+    if (this.result.conversationId) this.sessionId = this.result.conversationId;
+    if (!this.turnBegan) return;
+    this.turns++;
+    this.emit('turn.completed', { turn: this.turns, stop_reason: this.result.status === 'SUCCESS' ? 'end_turn' : 'other' });
+  }
+
+  // The segment's own model calls, summed as they finish: the streamed snapshot, and the receipt of a native
+  // that died before its result line.
+  private streamed(): Usage {
+    const all = [...this.steps.values()];
+    const usage: Usage = { ...emptyUsage(), extra: {}, steps: this.steps.size, turns: this.turns, completeness: all.length ? 'partial' : 'unknown',
+      basis: { native_scope: 'segment', aggregation: 'cumulative', cache_in_input: false, source: all.length ? 'step_update.usage' : null } };
+    if (!all.length) return usage;
+    for (const k of reported) usage[k] = all.reduce<number | null>((a, c) => add(a, c[k]), 0);
+    if (all.every(c => c.extra.thinking_tokens !== undefined)) usage.extra.thinking_tokens = all.reduce((a, c) => a + c.extra.thinking_tokens!, 0);
+    return usage;
+  }
+  private streamUsage(): void {
+    const next = this.streamed(), key = JSON.stringify([...reported.map(k => next[k]), next.steps]);
+    if (key === this.last) return;
+    this.last = key; this.emit('usage', { ...next });
+  }
+  // §11.1 rule 4: result.usage is the conversation's cumulative count. A new conversation's cumulative is the
+  // segment; a resumed one's segment is cumulative − baseline, null (never 0, never negative) wherever either side
+  // is missing or the counter went backwards. A result without a conversation (agy failed before creating one) counts only itself.
+  usage(cancelled: boolean): Usage {
+    const r = this.result?.usage;
+    if (!r) return this.streamed();
+    const usage: Usage = { ...emptyUsage(), extra: {}, steps: this.steps.size, turns: this.turns, completeness: cancelled ? 'partial' : 'exact',
+      basis: { native_scope: 'session', aggregation: 'cumulative', cache_in_input: false, source: 'result.usage' },
+      native_cumulative: { ...Object.fromEntries(counters.map(k => [k, r[k]])), extra: { ...r.extra } } };
+    const resume = this.o.start.resume;
+    if (!this.result!.conversationId || !resume) {
+      for (const k of counters) usage[k] = r[k];
+      usage.extra = { ...r.extra };
+      if (!this.result!.conversationId) { usage.basis.native_scope = 'segment'; usage.native_cumulative = null; }
+      return usage;
+    }
+    const base = resume.usage_baseline;
+    if (!base || this.sessionId !== resume.token) { usage.completeness = 'unknown'; return usage; }
+    const reset: string[] = [];
+    let missing = false;
+    for (const k of reported) {
+      const cur = r[k], prev = num(base[k]);
+      if (cur === null || prev === null) { missing = true; continue; }
+      if (cur < prev) { reset.push(k); continue; }
+      usage[k] = cur - prev;
+    }
+    const baseExtra = (base.extra && typeof base.extra === 'object' ? base.extra : {}) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(r.extra)) if (num(baseExtra[k]) !== null && v >= num(baseExtra[k])!) usage.extra[k] = v - num(baseExtra[k])!;
+    if (reset.length) usage.extra.usage_reset = reset;
+    if (missing || reset.length) usage.completeness = 'unknown';
+    return usage;
+  }
+
+  finish(exit: NativeExit, interactive: boolean): Finished {
+    this.ensureStarted();
+    let outcome: Finished['outcome'], error: Finished['error'] = null;
+    const tail = exit.stderr.trim().split('\n').slice(-20).join('\n') || null;
+    if (exit.cancelled) outcome = 'cancelled';
+    else if (this.result?.status === 'SUCCESS') outcome = interactive ? 'awaiting_input' : 'completed';
+    else {
+      outcome = 'failed';
+      if (exit.spawnError) error = errorObject('runner_internal', `cannot start native tool: ${exit.spawnError}`, { code: null, status: null, excerpt: exit.spawnError }, { classified_by: 'structured', resets_at_from: null });
+      else if (this.result) error = classify(this.result.error ?? tail, exit.stderr, this.now());
+      else error = errorObject('runner_crash', `native process exited without a result (code ${exit.code}, signal ${exit.signal})`,
+        { code: exit.code === null ? exit.signal : String(exit.code), status: null, excerpt: tail }, { classified_by: 'exit_code', resets_at_from: null });
+    }
+    const text = this.result?.status === 'SUCCESS' && this.result.response ? this.result.response : this.lastText;
+    const final = text === null ? null : clip(text, 32768);
+    return { outcome, error, work_started: this.workStarted, final_message: final?.text ?? null, ...(final?.truncated ? { final_message_truncated: true } : {}),
+      usage: this.usage(exit.cancelled), model: this.model(), reasoning_effort: this.effort(), steps: this.steps.size, turns: this.turns,
+      resume_token: outcome === 'awaiting_input' ? this.sessionId : null, native_session_id: this.sessionId, native_exit: { code: exit.code, signal: exit.signal } };
+  }
 }

@@ -2,9 +2,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { StartParams } from '../../dist/core/types.js';
-import { capabilities, checkStart, families, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, RpcError, settings, writeSnapshot,
-  type BridgeOptions, type Catalog } from '../../dist/runners/antigravity-map.js';
+import type { Finished, RunnerEvent, StartParams, Usage } from '../../dist/core/types.js';
+import { capabilities, checkStart, classify, families, nativeArgs, nativeEnv, nativeInput, parseCatalog, parseEffortReport, readSnapshot, RpcError, settings, Translator, writeSnapshot,
+  type BridgeOptions, type Catalog, type NativeExit } from '../../dist/runners/antigravity-map.js';
 
 const fixtures = resolve('tests/conformance/fixtures/antigravity');
 const SID = '8aa90852-334b-423b-9a3e-557b69a8d105';
@@ -127,5 +127,181 @@ describe('Antigravity bridge: native command and environment', () => {
       TMPDIR: '/run/scratch', MAC_RUN_ID: 'run-agy', MAC_ARTIFACTS_DIR: '/run/artifacts' });
     expect(nativeEnv(env, { ...options, passEnv: ['GEMINI_API_KEY'] }, null)).toMatchObject({ GEMINI_API_KEY: 'k', HOME: '/accounts/agy-a' });
     expect(nativeEnv({ PATH: '/bin', HOME: '/home/u' }, options, null)).toEqual({ PATH: '/bin', HOME: '/home/u', AGY_CLI_DISABLE_AUTO_UPDATE: '1' });
+  });
+});
+
+function nativeLines(fixture: string, vars: Record<string, string> = {}): string[] {
+  const all = { '<session-id>': SID, '<cwd>': '/work', ...vars };
+  return readFileSync(join(fixtures, fixture, 'native.stdout'), 'utf8').split('\n').filter(Boolean)
+    .map(line => Object.entries(all).reduce((text, [k, v]) => text.split(k).join(v), line));
+}
+const stderrOf = (fixture: string) => readFileSync(join(fixtures, fixture, 'native.stderr'), 'utf8');
+function translate(lines: string[], opts: { start?: StartParams; exit?: Partial<NativeExit> } = {}): { events: RunnerEvent[]; fin: Finished } {
+  const events: RunnerEvent[] = [];
+  let clock = 1_000;
+  const s = opts.start ?? start();
+  const t = new Translator({ start: s, nativeVersion: '1.5.20', now: () => (clock += 5) },
+    (type, data) => events.push({ seq: events.length + 1, ts: new Date(clock).toISOString(), type, data }));
+  for (const line of lines) t.line(line);
+  const fin = t.finish({ code: 0, signal: null, cancelled: false, spawnError: null, stderr: '', ...opts.exit }, s.interaction === 'interactive');
+  events.push({ seq: events.length + 1, ts: new Date(clock).toISOString(), type: 'run.finished', data: fin as unknown as Record<string, unknown> });
+  return { events, fin };
+}
+const types = (events: RunnerEvent[]) => events.map(e => e.type);
+const unreported = { model: { requested: 'gemini-4-hydrogen', effective: null, effective_source: 'unknown', auxiliary: [], evidence: null },
+  reasoning_effort: { requested: 'low', requested_native: 'low', effective_native: null, effective: null, effective_source: 'unknown' } };
+const resumeStart = (baseline: Record<string, unknown> | null) => start({ segment: 2, interaction: 'interactive',
+  resume: { token: SID, input: { input_id: 'm-2', text: 'Append world' }, usage_baseline: baseline } });
+const segmentBasis = { native_scope: 'segment', aggregation: 'cumulative', cache_in_input: false, source: 'step_update.usage' };
+const sessionBasis = { native_scope: 'session', aggregation: 'cumulative', cache_in_input: false, source: 'result.usage' };
+// ok_tools' result.usage, as segment 1 reported it in native_cumulative.
+const turn1Cumulative = { input_tokens: 19000, output_tokens: 441, cache_read_tokens: 33252, cache_write_tokens: null, extra: { thinking_tokens: 242 } };
+
+describe('Antigravity bridge mapping: native recordings (agy 1.5.20)', () => {
+  it('ok_simple: init opens the session; text deltas form one message; each model call streams usage; init.model is not evidence', () => {
+    const { events, fin } = translate(nativeLines('ok_simple'), { start: start({ reasoning_effort: { effort: 'low', native: 'low' } }) });
+    expect(types(events)).toEqual(['session.started', 'message', 'usage', 'turn.completed', 'run.finished']);
+    expect(events[0]!.data).toEqual({ native_session_id: SID, native_version: '1.5.20', ...unreported });
+    expect(events[1]!.data).toEqual({ role: 'assistant', text: 'pong\n', truncated: false, final: false });
+    expect(events[2]!.data).toEqual({ input_tokens: 9955, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: null, extra: { thinking_tokens: 0 }, completeness: 'partial',
+      native_cost_usd: null, steps: 1, turns: 0, basis: segmentBasis, native_cumulative: null });
+    expect(events[3]!.data).toEqual({ turn: 1, stop_reason: 'end_turn' });
+    expect(fin).toMatchObject({ outcome: 'completed', error: null, work_started: true, final_message: 'pong\n', steps: 1, turns: 1, resume_token: null,
+      native_session_id: SID, native_exit: { code: 0, signal: null }, ...unreported });
+    const cumulative = { input_tokens: 9955, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: null, extra: { thinking_tokens: 0 } };
+    expect(fin.usage).toEqual({ ...cumulative, completeness: 'exact', native_cost_usd: null, steps: 1, turns: 1, native_cumulative: cumulative, basis: sessionBasis });
+  });
+
+  it('ok_tools: tool steps pair into tool.call/tool.result with the exit code agy prints; the receipt equals the streamed sum', () => {
+    const { events, fin } = translate(nativeLines('ok_tools'));
+    expect(types(events)).toEqual(['session.started', 'usage', 'tool.call', 'tool.result', 'usage', 'tool.call', 'tool.result', 'usage', 'tool.call', 'tool.result',
+      'usage', 'tool.call', 'tool.result', 'message', 'usage', 'turn.completed', 'run.finished']);
+    const calls = events.filter(e => e.type === 'tool.call').map(e => e.data);
+    expect(calls).toEqual([
+      { call_id: 'step_2', tool: 'run_command', kind: 'shell', summary: 'cat does-not-exist.txt', input: { CommandLine: 'cat does-not-exist.txt' } },
+      { call_id: 'step_4', tool: 'run_command', kind: 'shell', summary: 'echo tool-ok', input: { CommandLine: 'echo tool-ok' } },
+      { call_id: 'step_6', tool: 'write_file', kind: 'write', summary: '/work/note.txt', input: { Path: '/work/note.txt' } },
+      { call_id: 'step_8', tool: 'read_file', kind: 'read', summary: '/work/note.txt', input: { Path: '/work/note.txt' } }]);
+    const results = events.filter(e => e.type === 'tool.result').map(e => e.data);
+    expect(results[0]).toEqual({ call_id: 'step_2', status: 'error', summary: null, exit_code: 1, duration_ms: 108,
+      output_excerpt: 'Created At: 2026-12-01T14:06:18+08:00\nCompleted At: 2026-12-01T14:06:18+08:00\nCommand exited with code 1.\n\nCommand output:\ncat: does-not-exist.txt: No such file or directory\r\n' });
+    expect(results.slice(1).map(r => [r.status, r.exit_code, r.output_excerpt === null])).toEqual([['ok', 0, false], ['ok', null, true], ['ok', null, false]]);
+    const streamed = events.filter(e => e.type === 'usage').map(e => e.data as unknown as Usage);
+    expect(streamed.map(u => [u.steps, u.input_tokens])).toEqual([[1, 10031], [2, 12354], [3, 14564], [4, 16793], [5, 19000]]);
+    expect(fin).toMatchObject({ outcome: 'completed', steps: 5, turns: 1, final_message: 'All four steps completed, and [note.txt](file:///work/note.txt) contains `hello`.\n' });
+    expect(fin.usage).toMatchObject({ ...turn1Cumulative, completeness: 'exact', steps: 5, basis: sessionBasis });
+    expect(fin.usage.input_tokens).toBe(streamed.at(-1)!.input_tokens);
+  });
+
+  it('resume_turn2: the receipt is the whole conversation; the segment is cumulative minus the baseline, never negative, never guessed', () => {
+    const lines = nativeLines('resume_turn2');
+    const { events, fin } = translate(lines, { start: resumeStart(turn1Cumulative) });
+    expect(types(events).slice(0, 3)).toEqual(['session.started', 'usage', 'tool.call']);
+    expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: SID, native_session_id: SID, steps: 3, turns: 1 });
+    expect(fin.usage).toEqual({ input_tokens: 6777, output_tokens: 223, cache_read_tokens: 27007, cache_write_tokens: null, extra: { thinking_tokens: 109 }, completeness: 'exact',
+      native_cost_usd: null, steps: 3, turns: 1, basis: sessionBasis,
+      native_cumulative: { input_tokens: 25777, output_tokens: 664, cache_read_tokens: 60259, cache_write_tokens: null, extra: { thinking_tokens: 351 } } });
+    // The segment's own model calls add up to the same numbers.
+    expect(events.filter(e => e.type === 'usage').at(-1)!.data).toMatchObject({ input_tokens: 6777, output_tokens: 223, cache_read_tokens: 27007, steps: 3 });
+
+    const missing = translate(lines, { start: resumeStart(null) }).fin.usage;
+    expect(missing).toMatchObject({ input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, completeness: 'unknown' });
+    expect(missing.native_cumulative).toMatchObject({ input_tokens: 25777 });
+    const reset = translate(lines, { start: resumeStart({ ...turn1Cumulative, input_tokens: 999_999 }) }).fin.usage;
+    expect(reset).toMatchObject({ input_tokens: null, output_tokens: 223, completeness: 'unknown', extra: { usage_reset: ['input_tokens'] } });
+    const partialBaseline = translate(lines, { start: resumeStart({ input_tokens: 19000 }) }).fin.usage;
+    expect(partialBaseline).toMatchObject({ input_tokens: 6777, output_tokens: null, completeness: 'unknown' });
+    const other = translate(nativeLines('resume_turn2', { '<session-id>': '0f000000-0000-4000-8000-000000000000' }), { start: resumeStart(turn1Cumulative) }).fin;
+    expect(other.usage).toMatchObject({ input_tokens: null, output_tokens: null, cache_read_tokens: null, completeness: 'unknown' });
+    expect(other).toMatchObject({ native_session_id: '0f000000-0000-4000-8000-000000000000', resume_token: '0f000000-0000-4000-8000-000000000000' });
+  });
+
+  it('auth_failed: a result with no session is classified from its text before any work; its zero usage is the native saying no call was made', () => {
+    const { events, fin } = translate(nativeLines('auth_failed'), { exit: { code: 1, stderr: stderrOf('auth_failed') } });
+    expect(types(events)).toEqual(['session.started', 'run.finished']);
+    expect(events[0]!.data).toMatchObject({ native_session_id: null });
+    expect(fin).toMatchObject({ outcome: 'failed', work_started: false, final_message: null, steps: 0, turns: 0, native_session_id: null, native_exit: { code: 1, signal: null } });
+    expect(fin.error).toMatchObject({ code: 'auth_failed', category: 'auth', scope: 'account', retryable: true, message: 'authentication failed or timed out',
+      native: { code: null, status: null, excerpt: 'authentication failed or timed out' }, evidence: { classified_by: 'text_pattern', attribution: null } });
+    expect(fin.usage).toMatchObject({ input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: null, completeness: 'exact',
+      basis: { native_scope: 'segment', source: 'result.usage' }, native_cumulative: null });
+  });
+
+  it('model_unavailable: agy rejects an unknown model locally, before a session exists', () => {
+    const { fin } = translate(nativeLines('model_unavailable'), { start: start({ model: { id: 'gemini-9-nonexistent' }, reasoning_effort: { effort: 'default', native: null } }), exit: { code: 1 } });
+    expect(fin).toMatchObject({ outcome: 'failed', work_started: false, model: { requested: 'gemini-9-nonexistent', effective: null } });
+    expect(fin.error).toMatchObject({ code: 'model_unavailable', category: 'request', scope: 'account', retryable: false, evidence: { classified_by: 'text_pattern' },
+      native: { excerpt: expect.stringContaining('model gemini-9-nonexistent is not recognized as a known model') } });
+  });
+
+  it('cancel_midtool: agy reports the interruption with the usage so far, which stays partial', () => {
+    const { events, fin } = translate(nativeLines('cancel_midtool'), { exit: { code: 1, cancelled: true, stderr: stderrOf('cancel_midtool') } });
+    expect(types(events)).toEqual(['session.started', 'usage', 'tool.call', 'turn.completed', 'run.finished']);
+    expect(events[3]!.data).toEqual({ turn: 1, stop_reason: 'other' });
+    expect(fin).toMatchObject({ outcome: 'cancelled', error: null, work_started: true, steps: 1, turns: 1, native_exit: { code: 1, signal: null } });
+    expect(fin.usage).toMatchObject({ input_tokens: 9966, output_tokens: 149, cache_read_tokens: 0, completeness: 'partial', basis: sessionBasis });
+  });
+});
+
+describe('Antigravity bridge mapping: stream edge cases', () => {
+  const okTools = nativeLines('ok_tools');
+  it('a DONE repeated for the same step is counted once; a native killed before its result keeps the streamed sum as a partial receipt', () => {
+    const withRepeat = [...okTools.slice(0, 3), okTools[2]!, ...okTools.slice(3, 6)];
+    const { events, fin } = translate(withRepeat, { exit: { code: null, signal: 'SIGKILL', cancelled: true } });
+    expect(events.filter(e => e.type === 'usage')).toHaveLength(2);
+    expect(fin).toMatchObject({ outcome: 'cancelled', steps: 2, turns: 0 });
+    expect(fin.usage).toMatchObject({ input_tokens: 12354, output_tokens: 231, cache_read_tokens: 7982, completeness: 'partial', basis: segmentBasis, native_cumulative: null });
+  });
+
+  it('unknown events, step types and non-JSON lines become native.unknown once each, and the run carries on', () => {
+    const lines = [okTools[0]!, '{"event":"heartbeat","n":1}', 'plain text', okTools[1]!,
+      '{"event":"step_update","step_update":{"conversation_id":"x","step_index":3,"state":"ACTIVE","step_type":"browser_subagent"}}',
+      '{"event":"step_update","step_update":{"conversation_id":"x","step_index":3,"state":"DONE","step_type":"browser_subagent"}}', ...nativeLines('ok_simple').slice(2)];
+    const { events, fin } = translate(lines);
+    expect(events.filter(e => e.type === 'native.unknown').map(e => e.data.native_type)).toEqual(['heartbeat', 'non_json', 'step/browser_subagent']);
+    expect(fin.outcome).toBe('completed');
+  });
+
+  it('a native that exits without a result is a crash; one that never starts is runner_internal', () => {
+    const crash = translate(okTools.slice(0, 5), { exit: { code: 2, stderr: 'panic: boom\n' } }).fin;
+    expect(crash).toMatchObject({ outcome: 'failed', work_started: true, error: { code: 'runner_crash', native: { code: '2', excerpt: 'panic: boom' }, evidence: { classified_by: 'exit_code' } } });
+    expect(crash.usage).toMatchObject({ input_tokens: 10031, completeness: 'partial', basis: segmentBasis });
+    const never = translate([], { exit: { code: null, spawnError: 'spawn agy ENOENT' } }).fin;
+    expect(never).toMatchObject({ outcome: 'failed', work_started: false, error: { code: 'runner_internal', message: 'cannot start native tool: spawn agy ENOENT' } });
+    expect(never.usage).toMatchObject({ input_tokens: null, completeness: 'unknown' });
+  });
+
+  it('a successful result with a non-zero exit still completes; interactive turns await input with the conversation id', () => {
+    const { fin } = translate(nativeLines('ok_simple'), { start: start({ interaction: 'interactive' }), exit: { code: 1 } });
+    expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: SID, error: null });
+  });
+});
+
+describe('Antigravity bridge mapping: error classification (synthetic texts; agy wraps Google API errors as STATUS (code N): message)', () => {
+  const at = Date.parse('2026-12-01T06:00:00Z');
+  it('maps canonical status names and HTTP codes, then text, and never guesses a reset time', () => {
+    const c = (text: string, stderr = '') => classify(text, stderr, at);
+    expect(c('FAILED_PRECONDITION (code 400): User location is not supported for the API use.')).toMatchObject({ code: 'region_restricted', retryable: false,
+      native: { code: 'FAILED_PRECONDITION', status: 400 }, evidence: { classified_by: 'text_pattern' } });
+    expect(c('RESOURCE_EXHAUSTED (code 429): You have exhausted your quota on this model.')).toMatchObject({ code: 'quota_exhausted', resets_at: null,
+      native: { code: 'RESOURCE_EXHAUSTED', status: 429 }, evidence: { classified_by: 'text_pattern', resets_at_from: null } });
+    expect(c('RESOURCE_EXHAUSTED (code 429): Quota exceeded; resets at 2026-12-08T05:59:17Z')).toMatchObject({ code: 'quota_exhausted', resets_at: '2026-12-08T05:59:17.000Z',
+      evidence: { resets_at_from: 'text' } });
+    expect(c('RESOURCE_EXHAUSTED (code 429): You have exhausted your quota on this model. Quota resets in 3h.')).toMatchObject({ resets_at: '2026-12-01T09:00:00.000Z',
+      evidence: { resets_at_from: 'relative' } });
+    expect(c('RESOURCE_EXHAUSTED (code 429): Too many requests, retry after 30s')).toMatchObject({ code: 'rate_limited', retry_after_s: 30, evidence: { classified_by: 'structured' } });
+    expect(c('UNAVAILABLE (code 503): The model is overloaded. Please try again later.')).toMatchObject({ code: 'upstream_unavailable', category: 'upstream',
+      evidence: { classified_by: 'structured', attribution: 'upstream' } });
+    expect(c('INTERNAL (code 500): Internal error encountered.')).toMatchObject({ code: 'upstream_unavailable', evidence: { classified_by: 'http_status' } });
+    expect(c('UNAUTHENTICATED (code 401): Request had invalid authentication credentials.')).toMatchObject({ code: 'auth_failed', evidence: { classified_by: 'structured' } });
+    expect(c('PERMISSION_DENIED (code 403): The caller does not have permission')).toMatchObject({ code: 'auth_failed', evidence: { classified_by: 'http_status' } });
+    expect(c('INVALID_ARGUMENT (code 400): The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).')).toMatchObject({ code: 'context_overflow' });
+    expect(c('INVALID_ARGUMENT (code 400): Request contains an invalid argument.')).toMatchObject({ code: 'invalid_request', evidence: { classified_by: 'structured' } });
+    expect(c('NOT_FOUND (code 404): models/gemini-x is not found')).toMatchObject({ code: 'model_unavailable', evidence: { classified_by: 'structured' } });
+    expect(c('invalid model selection (--model "gemini-4-hydrogen" --effort "max"): gemini-4-hydrogen has no "max" effort (available: low, medium, high, xhigh)'))
+      .toMatchObject({ code: 'invalid_request', evidence: { classified_by: 'text_pattern' } });
+    expect(c("Your organization's prepaid balance is insufficient.")).toMatchObject({ code: 'quota_exhausted', evidence: { classified_by: 'text_pattern' } });
+    expect(c('error', "Error: authentication required. Run 'agy' to log in, then retry.\n")).toMatchObject({ code: 'auth_failed', native: { excerpt: 'error' } });
+    expect(c('something odd')).toMatchObject({ code: 'runner_internal', evidence: { classified_by: 'exit_code' } });
   });
 });
