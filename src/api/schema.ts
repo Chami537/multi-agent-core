@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 export function ensureApiSchema(db: DatabaseSync): void {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS api_batch_plans (principal TEXT NOT NULL,method TEXT NOT NULL,path TEXT NOT NULL,idempotency_key TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(principal,method,path,idempotency_key));
     CREATE TABLE IF NOT EXISTS api_auto_continues (run_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS api_approvals (run_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS api_model_policy (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);

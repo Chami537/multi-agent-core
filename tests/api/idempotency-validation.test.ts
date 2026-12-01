@@ -69,15 +69,14 @@ describe('API Idempotency, Strict Validation, and Phase 1 Boundaries', () => {
   });
 
   it('§17.4: rejects out-of-phase endpoints and fields with 501 and writes NO idempotency record', async () => {
-    const rEndpoint = await fetch(`${baseUrl}/v0/runs/batch-adjust`, {
-      method: 'POST',
+    const rEndpoint = await fetch(`${baseUrl}/v0/runs/unused/context-pack`, {
+      method: 'GET',
       headers: hdrs('key-501-ep'),
-      body: JSON.stringify({}),
     });
     expect(rEndpoint.status).toBe(501);
     const bEp = await rEndpoint.json() as { error: { code: string; details: { operation: string; available_in: string } } };
     expect(bEp.error.code).toBe('not_implemented');
-    expect(bEp.error.details.available_in).toBe('Phase 3');
+    expect(bEp.error.details.available_in).toBe('Phase 4');
 
     const rField = await fetch(`${baseUrl}/v0/tasks`, {
       method: 'POST',

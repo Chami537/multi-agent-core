@@ -1,3 +1,4 @@
+import { batchRequestValid, beginBatch, recoverBatches } from './batch-adjust.js';
 import { chooseDispatchTarget, specFromRun } from './dispatch.js';
 import { policyJournal } from './model-policy.js';
 import { syncPausedApproval } from './approvals.js';
@@ -449,9 +450,6 @@ export function createApiServer(config: ServerConfig): ApiServer {
 
     // Out-of-phase endpoints -> 501 not_implemented (before idempotency!)
     const outOfPhaseMatch = ((): { op: string; availableIn: string; scope: Scope } | null => {
-      if (method === 'POST' && path === '/v0/runs/batch-adjust') {
-        return { op: 'POST /v0/runs/batch-adjust', availableIn: 'Phase 3', scope: 'control' };
-      }
       if (method === 'GET' && /^\/v0\/tasks\/[^/]+\/reviews$/.test(path)) {
         return { op: 'GET /v0/tasks/{task_id}/reviews', availableIn: 'Phase 4', scope: 'read' };
       }
@@ -815,6 +813,16 @@ export function createApiServer(config: ServerConfig): ApiServer {
         });
       }
     };
+
+    if(method==='POST' && path==='/v0/runs/batch-adjust') {
+      if(!requireScope('control')) return;
+      await withIdempotency(true,async scope=> {
+        if(!batchRequestValid(bodyObj)) return {status:400,body:{error:{code:'invalid_request',message:'Invalid batch-adjust request',retryable:false,retry_after_s:null,request_id:requestId}}};
+        if(bodyObj.filter.project_id&&!tokens.allowsProject(principal,bodyObj.filter.project_id)) return {status:403,body:{error:{code:'project_not_authorized',message:'Project not authorized',retryable:false,retry_after_s:null,request_id:requestId}}};
+        const body=beginBatch({store,runners:config.runners,projectMap,policy:()=>modelPolicy,idempotency},scope,bodyObj,principal.principal,principal.projects);
+        return {status:200,body,alreadyCommittedInTx:true,projectId:bodyObj.filter.project_id??null};
+      });return;
+    }
 
     // O-06: POST /v0/tasks
     if (method === 'POST' && path === '/v0/tasks') {
@@ -2413,6 +2421,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       return true;
     },
     async listen(port = config.port ?? 0, host = config.host ?? '127.0.0.1') {
+      recoverBatches({store,runners:config.runners,projectMap,policy:()=>modelPolicy,idempotency});
       await recoverStartPreparations(runtime);
       await recoverWorktreeReleases({ store, projectMap });
       return new Promise((resolvePromise, rejectPromise) => {

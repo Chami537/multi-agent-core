@@ -76,7 +76,7 @@ export class IdempotencyManager {
 
   cleanStaleInProgress(): void {
     this.store.transaction(() => {
-      this.store.db.prepare(`DELETE FROM api_idempotency WHERE status='in_progress' AND boot_id!=?`).run(this.bootId);
+      this.store.db.prepare(`DELETE FROM api_idempotency WHERE status='in_progress' AND boot_id!=? AND NOT EXISTS (SELECT 1 FROM api_batch_plans p WHERE p.principal=api_idempotency.principal AND p.method=api_idempotency.method AND p.path=api_idempotency.path AND p.idempotency_key=api_idempotency.idempotency_key)`).run(this.bootId);
     });
   }
 
@@ -102,7 +102,8 @@ export class IdempotencyManager {
       if (row) {
         const status = row.status as string;
         if (status === 'in_progress') {
-          if (row.boot_id === this.bootId && this.inFlight.has(slot)) {
+          const plan=this.store.db.prepare('SELECT 1 FROM api_batch_plans WHERE principal=? AND method=? AND path=? AND idempotency_key=?').get(scope.principal,scope.method,scope.path,scope.key);
+          if (plan || (row.boot_id === this.bootId && this.inFlight.has(slot))) {
             return { action: 'in_progress' as const };
           }
           // Orphaned in_progress from crashed/uncleaned request in same or old boot
@@ -183,7 +184,7 @@ export class IdempotencyManager {
       try {
         this.store.transaction(() => {
           this.store.db
-            .prepare(`DELETE FROM api_idempotency WHERE principal=? AND method=? AND path=? AND idempotency_key=? AND status='in_progress'`)
+            .prepare(`DELETE FROM api_idempotency WHERE principal=? AND method=? AND path=? AND idempotency_key=? AND status='in_progress' AND NOT EXISTS (SELECT 1 FROM api_batch_plans p WHERE p.principal=api_idempotency.principal AND p.method=api_idempotency.method AND p.path=api_idempotency.path AND p.idempotency_key=api_idempotency.idempotency_key)`)
             .run(scope.principal, scope.method, scope.path, scope.key);
         });
       } catch {

@@ -129,4 +129,39 @@ describe('A1 API admission, policy snapshots and atomic journals',()=>{
     const widened=await patch(id,{fallbacks:[fallback,fallback]},'control');expect(widened.status).toBe(422);expect(widened.body.error.violations.some((v:any)=>v.override_not_carried==='placement_changed'&&v.placement==='fallback:1')).toBe(true);
   });
 
+  it('S-43(h),S-45(d): batch-adjust admits each item independently, including 0.2 requests',async()=>{
+    const high=await create(spec({reasoning_effort:'high'})),medium=await create(),legacy=await create();const legacyId=legacy.body.runs[0].id;
+    rt.store.transaction(()=>{const m=JSON.parse((rt.store.db.prepare('SELECT payload FROM api_runs WHERE id=?').get(legacyId) as any).payload);delete m.model_policy;rt.store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(m),legacyId);});
+    const body={filter:{project_id:'p',states:['queued'],include_critical:false},adjust:{effort_delta:1},tier_rationale:'batch test',dry_run:false};
+    const r=await post('/v0/runs/batch-adjust',body,headers('0.2'));expect(r.status).toBe(200);expect(r.body.matched).toBe(3);
+    const results=r.body.results;expect(results.find((r:any)=>r.run_id===high.body.runs[0].id)).toMatchObject({outcome:'skipped',reason:'validation_failed',violations:expect.arrayContaining([expect.objectContaining({rule:'MODEL_POLICY_EFFORT_ABOVE_CEILING'})])});
+    expect(results.find((r:any)=>r.run_id===medium.body.runs[0].id).outcome).toBe('adjusted');expect(results.find((r:any)=>r.run_id===legacyId)).toMatchObject({outcome:'skipped',reason:'validation_failed',violations:expect.arrayContaining([expect.objectContaining({rule:'MODEL_POLICY_UNCLASSIFIED'})])});
+    expect((await getRun(medium.body.runs[0].id)).model_policy.policy_decision.operation).toBe('batch_adjust');
+  });
+  it('S-47(k): batch carries, shrinks, or refuses further breach of origin bounds',async()=>{
+    const p=testPolicy({version:2});p.classes[0].tier.floor='low';p.classes[1].tier.floor='low';p.classes[1].tier.ceiling='mid';p.classes[2].tier.floor='high';expect(api.reloadModelPolicy(p)).toBe(true);
+    const a=await create(spec({task_class:'mechanical',reasoning_effort:'max',policy_override:{bounds:['effort_ceiling'],override_reason:'needed'}}));
+    const b=await create(spec({task_class:'standard',policy_override:{bounds:['tier_ceiling'],override_reason:'needed'}}));
+    const c=await create(spec({model:'@mid',policy_override:{bounds:['tier_floor'],override_reason:'needed'}}));
+    const body={filter:{project_id:'p'},adjust:{tier_delta:-1},tier_rationale:'reduce',dry_run:false},h=headers();const r=await post('/v0/runs/batch-adjust',body,h);expect(r.status).toBe(200);
+    expect((await getRun(a.body.runs[0].id)).model_policy.policy_decision.override.bounds).toEqual(['effort_ceiling']);expect((await getRun(b.body.runs[0].id)).model_policy.policy_decision.override).toBeNull();
+    expect(r.body.results.find((r:any)=>r.run_id===c.body.runs[0].id)).toMatchObject({outcome:'skipped',reason:'validation_failed',violations:expect.arrayContaining([expect.objectContaining({override_not_carried:'beyond_approved'})])});
+    expect((await post('/v0/runs/batch-adjust',body,h)).body).toEqual(r.body);
+  });
+  it('§10.7: durable batch progress recovers without repeating an adjusted item',async()=>{
+    const a=await create(),b=await create(),aId=a.body.runs[0].id,bId=b.body.runs[0].id;
+    rt.store.db.exec(`CREATE TRIGGER fail_second BEFORE UPDATE ON api_runs WHEN NEW.id='${bId}' BEGIN SELECT RAISE(ABORT,'batch_fault'); END`);
+    const body={filter:{project_id:'p'},adjust:{effort_delta:1},tier_rationale:'increase',dry_run:false},h=headers();expect((await post('/v0/runs/batch-adjust',body,h)).status).toBe(500);
+    const first=await getRun(aId);expect(first.reasoning_effort.requested).toBe('high');expect((await post('/v0/runs/batch-adjust',body,h)).status).toBe(409);
+    rt.store.db.exec('DROP TRIGGER fail_second');await api.close();api=createApiServer(cfg);url=(await api.listen(0,'127.0.0.1')).url;
+    const replay=await post('/v0/runs/batch-adjust',body,h);expect(replay.status).toBe(200);expect(replay.headers.get('idempotent-replayed')).toBe('true');expect(await getRun(aId)).toEqual(first);expect((await getRun(bId)).reasoning_effort.requested).toBe('high');
+  });
+
+  it('§10.7: batch dry-run has no decisions, and critical/started targets are skipped',async()=>{
+    const a=await create(),b=await create(spec({critical:true}));const id=a.body.runs[0].id,before=await getRun(id);
+    const body={filter:{project_id:'p'},adjust:{effort_delta:1},tier_rationale:'preview',dry_run:true};const r=await post('/v0/runs/batch-adjust',body);expect(r.status).toBe(200);expect(r.body.results.find((r:any)=>r.run_id===id).outcome).toBe('adjusted');expect(r.body.results.find((r:any)=>r.run_id===b.body.runs[0].id).reason).toBe('critical');expect(await getRun(id)).toEqual(before);
+    expect((rt.store.db.prepare('SELECT COUNT(*) c FROM api_journal').get() as any).c).toBe(2);
+    const invalid=await post('/v0/runs/batch-adjust',{...body,policy_override:null});expect(invalid.status).toBe(400);
+  });
+
 });
