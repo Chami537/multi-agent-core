@@ -1,4 +1,4 @@
-import type { RunSpec, RunPatch, ContinueRequest, ModelPolicy, ClassRule, TaskClass, PolicyOverride, ModelPolicyRecord } from '../../dist/api/index.js';
+import type { RunSpec, RunPatch, ContinueRequest, ModelPolicy, ClassRule, TaskClass, PolicyOverride, ModelPolicyRecord } from '../../src/api/index.js';
 const taskClass:TaskClass='complex';
 const override:PolicyOverride={bounds:['tier_floor'],override_reason:'specific exception'};
 const spec:RunSpec={role:'dev',title:'t',instructions:'work',runner:'fake',model:'@mid',reasoning_effort:'medium',tier_rationale:'reason',task_class:taskClass,policy_override:override};
