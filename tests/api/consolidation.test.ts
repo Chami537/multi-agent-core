@@ -1,3 +1,4 @@
+import { legacyTestPolicy } from '../helpers/model-policy.js';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,19 +16,19 @@ describe('D2A consolidation: real fault windows and state invariants', () => {
   let root: string, repo: string, runtime: Runtime, api: ReturnType<typeof createApiServer>, url: string;
   let key = 0;
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', timeout: 5000 }).trim();
-  const headers = (idem = `k-${++key}`) => ({ Authorization: 'Bearer test', 'Supervisor-Protocol': '0.2', 'Content-Type': 'application/json', 'Idempotency-Key': idem });
+  const headers = (idem = `k-${++key}`) => ({ Authorization: 'Bearer test', 'Supervisor-Protocol': '0.3', 'Content-Type': 'application/json', 'Idempotency-Key': idem });
   const projects = () => [{ id: 'p', name: 'P', default_branch: 'main', workspace_path: repo, max_level: 'L3' as const, forbidden: [], limits: { concurrency: 4 }, defaults: { timeouts: { total_s: 600, idle_s: 120 }, reclaim_after_s: 3600 } }];
   const newApi = () => {
     const runners = defaultFakeCapabilities();
     runners[0]!.features.interaction.input = 'stdin';
     runners[0]!.features.interaction.holds_slot_while_waiting = true;
-    return createApiServer({ runtime, tokens: [{ token: 'test', token_id: 't', principal: 'u', projects: ['p'], scopes: ['read', 'submit', 'control', 'decide'] }], projects: projects(), runners });
+    return createApiServer({ modelPolicy: legacyTestPolicy(), runtime, tokens: [{ token: 'test', token_id: 't', principal: 'u', projects: ['p'], scopes: ['read', 'submit', 'control', 'decide'] }], projects: projects(), runners });
   };
   const post = (path: string, body: unknown, idem?: string) => fetch(`${url}/v0/${path}`, { method: 'POST', headers: headers(idem), body: JSON.stringify(body) });
   const meta = (id: string) => JSON.parse((runtime.store.db.prepare('SELECT payload FROM api_runs WHERE id=?').get(id) as { payload: string }).payload);
   const task = (id: string) => JSON.parse((runtime.store.db.prepare('SELECT payload FROM api_tasks WHERE id=?').get(id) as { payload: string }).payload);
   const events = () => runtime.store.eventsSince(0, 1000).events;
-  const spec = (extra = {}) => ({ role: 'dev', title: 'R', instructions: prompt('ok'), runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 'test', ...extra });
+  const spec = (extra = {}) => ({ role: 'dev', title: 'R', instructions: prompt('ok'), runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 'test', ...extra });
   async function create(extra = {}, count = 1, level = 'L2') {
     const response = await post('tasks', { project_id: 'p', title: 'T', goal: 'G', level, runs: Array.from({ length: count }, () => spec(extra)) });
     expect(response.status).toBe(201);
@@ -232,7 +233,7 @@ describe('D2A consolidation: real fault windows and state invariants', () => {
   });
 
   it('R5: queued resolution is null, start records exact native input, reports emit versioned ledger events', async () => {
-    const created = await create({ reasoning_effort: 'low' }), id = created.runs[0]!.id;
+    const created = await create({ task_class: 'complex', reasoning_effort: 'low' }), id = created.runs[0]!.id;
     expect(created.runs[0]!.model).toMatchObject({ requested: '@high', resolved: null, effective: null });
     expect(created.runs[0]!.reasoning_effort).toMatchObject({ requested: 'low', resolved_native: null, effective: null });
     const launchCall = vi.spyOn(runtime.host, 'launch');
@@ -249,7 +250,7 @@ describe('D2A consolidation: real fault windows and state invariants', () => {
   });
 
   it('R5: model.changed updates effective values with a versioned event in the cursor transaction', async () => {
-    const created = await create({ reasoning_effort: 'low' }), id = created.runs[0]!.id;
+    const created = await create({ task_class: 'complex', reasoning_effort: 'low' }), id = created.runs[0]!.id;
     vi.spyOn(runtime.host, 'launch').mockImplementation(() => {}); runtime.start(id);
     const before = runtime.store.get(id), high = runtime.store.meta().high;
     const file = join(root, 'reports.ndjson');

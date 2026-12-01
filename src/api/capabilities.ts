@@ -1,3 +1,4 @@
+import type { ModelPolicy } from '../core/model-policy.js';
 import type { Store } from '../store/database.js';
 import { canonicalJson, sha256Hex } from './protocol.js';
 import {
@@ -29,6 +30,7 @@ export function effectiveFeatures(runner: RunnerCapability, account: AccountCapa
 
 export function buildCapabilitiesPayload(params: {
   instanceId: string;
+  modelPolicy: ModelPolicy;
   store: Store;
   runners: RunnerCapability[];
   unadmitted: UnadmittedEntry[];
@@ -79,6 +81,7 @@ export function buildCapabilitiesPayload(params: {
     protocol: PROTOCOL_VERSION,
     instance_id: params.instanceId,
     vocabulary: VOCABULARY,
+    model_policy: params.modelPolicy,
     runners,
     unadmitted: params.unadmitted,
   };
@@ -89,6 +92,7 @@ export function buildCapabilitiesPayload(params: {
     instance_id: params.instanceId,
     as_of: new Date(params.now ?? Date.now()).toISOString(),
     vocabulary: VOCABULARY,
+    model_policy: params.modelPolicy,
     scheduler: {
       global: { limit: params.globalLimit, running },
       projects,
@@ -135,8 +139,8 @@ export function defaultFakeCapabilities(): RunnerCapability[] {
         usage: { streaming: true, final_receipt: 'exact', fields: ['input_tokens', 'output_tokens'] },
         cancel: { control_message: true, grace_s: 10 },
         interaction: { modes: ['autonomous', 'interactive'], input: 'resume', holds_slot_while_waiting: false, mid_turn_input: false },
-        model_reporting: 'final',
-        effort_reporting: 'final',
+        model_reporting: 'session',
+        effort_reporting: 'session',
         limits: { max_steps: true },
         forbidden_enforcement: [],
       },

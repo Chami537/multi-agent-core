@@ -119,6 +119,6 @@ export function negotiateVersion(req: IncomingMessage, isWrite: boolean): Versio
     return { ok: true, effective: trimmed };
   }
   // Read request: min(client MINOR, highest supported MINOR)
-  const effectiveMinor = Math.min(minor, 2);
+  const effectiveMinor = Math.min(minor, Number(PROTOCOL_VERSION.split('.')[1]));
   return { ok: true, effective: `0.${effectiveMinor}` };
 }

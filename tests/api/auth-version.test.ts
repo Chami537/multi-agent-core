@@ -1,3 +1,4 @@
+import { legacyTestPolicy } from '../helpers/model-policy.js';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -48,7 +49,7 @@ describe('API Auth, Version Negotiation, and L4 Rejection', () => {
         defaults: { timeouts: { total_s: 600, idle_s: 120 }, reclaim_after_s: 3600 },
       },
     ];
-    api = createApiServer({
+    api = createApiServer({ modelPolicy: legacyTestPolicy(),
       instanceId: 'test-inst',
       runtime,
       tokens,
@@ -71,7 +72,7 @@ describe('API Auth, Version Negotiation, and L4 Rejection', () => {
     const body = await res.json() as Record<string, unknown>;
     expect(body.service).toBe('multi-agent-core');
     expect(body.instance_id).toBe('test-inst');
-    expect((body.protocols as Record<string, unknown>).supervisor).toEqual({ versions: ['0.2'], base_path: '/v0' });
+    expect((body.protocols as Record<string, unknown>).supervisor).toEqual({ versions: ['0.2', '0.3'], base_path: '/v0' });
   });
 
   it('S-04: rejects missing, invalid, and expired tokens with 401; insufficient scope with 403', async () => {
@@ -114,12 +115,12 @@ describe('API Auth, Version Negotiation, and L4 Rejection', () => {
   it('S-02/S-03: version negotiation on GET vs POST', async () => {
     const rGetNoHdr = await fetch(`${baseUrl}/v0/whoami`, { headers: { Authorization: `Bearer ${fullToken}` } });
     expect(rGetNoHdr.status).toBe(200);
-    expect(rGetNoHdr.headers.get('supervisor-protocol')).toBe('0.2');
+    expect(rGetNoHdr.headers.get('supervisor-protocol')).toBe('0.3');
     expect(rGetNoHdr.headers.get('warning')).toContain('missing Supervisor-Protocol');
 
     const rGetHigher = await fetch(`${baseUrl}/v0/whoami`, { headers: { Authorization: `Bearer ${fullToken}`, 'Supervisor-Protocol': '0.5' } });
     expect(rGetHigher.status).toBe(200);
-    expect(rGetHigher.headers.get('supervisor-protocol')).toBe('0.2');
+    expect(rGetHigher.headers.get('supervisor-protocol')).toBe('0.3');
 
     const rGetOld = await fetch(`${baseUrl}/v0/whoami`, { headers: { Authorization: `Bearer ${fullToken}`, 'Supervisor-Protocol': '0.1' } });
     expect(rGetOld.status).toBe(400);
@@ -137,7 +138,7 @@ describe('API Auth, Version Negotiation, and L4 Rejection', () => {
 
     const rPostHigher = await fetch(`${baseUrl}/v0/tasks`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${fullToken}`, 'Supervisor-Protocol': '0.3', 'Idempotency-Key': 'k-hi-ver', 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${fullToken}`, 'Supervisor-Protocol': '0.4', 'Idempotency-Key': 'k-hi-ver', 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     });
     expect(rPostHigher.status).toBe(400);

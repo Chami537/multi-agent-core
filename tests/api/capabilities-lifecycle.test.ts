@@ -1,3 +1,4 @@
+import { legacyTestPolicy } from '../helpers/model-policy.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,7 +17,7 @@ describe('API Capabilities, 3-Stage Model/Effort, and Run/Task Lifecycle', () =>
 
   const hdrs = (key?: string): Record<string, string> => ({
     Authorization: `Bearer ${token}`,
-    'Supervisor-Protocol': '0.2',
+    'Supervisor-Protocol': '0.3',
     'Content-Type': 'application/json',
     ...(key ? { 'Idempotency-Key': key } : {}),
   });
@@ -39,7 +40,7 @@ describe('API Capabilities, 3-Stage Model/Effort, and Run/Task Lifecycle', () =>
     advisoryRunner.features.read_only.enforceable = false;
     advisoryRunner.accounts[0]!.id = 'adv-acc';
 
-    api = createApiServer({
+    api = createApiServer({ modelPolicy: legacyTestPolicy(),
       runtime,
       tokens: [{ token, token_id: 't1', principal: 'xiaoba', scopes: ['read', 'submit', 'control', 'decide'], projects: ['site'] }],
       projects: [{
@@ -86,7 +87,7 @@ describe('API Capabilities, 3-Stage Model/Effort, and Run/Task Lifecycle', () =>
         level: 'L2',
         runs: [{
           role: 'dev', title: 'r', instructions: 'x', runner: 'fake',
-          model: '@high', reasoning_effort: 'xhigh', tier_rationale: 'test',
+          model: '@high', task_class: 'complex', reasoning_effort: 'xhigh', tier_rationale: 'test',
         }],
       }),
     });
@@ -104,7 +105,7 @@ describe('API Capabilities, 3-Stage Model/Effort, and Run/Task Lifecycle', () =>
         level: 'L2',
         runs: [{
           role: 'dev', title: 'r', instructions: 'x', runner: 'advisory-fake',
-          model: '@high', reasoning_effort: 'high', tier_rationale: 'test', read_only: true,
+          model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 'test', read_only: true,
         }],
       }),
     });
@@ -122,7 +123,7 @@ describe('API Capabilities, 3-Stage Model/Effort, and Run/Task Lifecycle', () =>
         level: 'L1',
         runs: [{
           role: 'dev', title: 'r', instructions: 'x', runner: 'advisory-fake',
-          model: '@high', reasoning_effort: 'high', tier_rationale: 'test', read_only: true,
+          model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 'test', read_only: true,
           degrade: [{ capability: 'read_only', mode: 'advisory', reason: 'allow advisory' }],
         }],
       }),
@@ -141,7 +142,7 @@ describe('API Capabilities, 3-Stage Model/Effort, and Run/Task Lifecycle', () =>
         level: 'L2',
         runs: [{
           role: 'dev', title: 'r', instructions: 'x', runner: 'advisory-fake',
-          model: '@high', reasoning_effort: 'high', tier_rationale: 'test', read_only: true,
+          model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 'test', read_only: true,
           degrade: [{ capability: 'read_only', mode: 'advisory', reason: 'allow advisory' }],
         }],
       }),
@@ -168,7 +169,7 @@ describe('API Capabilities, 3-Stage Model/Effort, and Run/Task Lifecycle', () =>
           instructions: prompt('interactive:2'),
           runner: 'fake',
           model: '@high',
-          reasoning_effort: 'default',
+          task_class: 'complex', reasoning_effort: 'high',
           tier_rationale: 'e2e test',
           interaction: 'interactive',
         }],

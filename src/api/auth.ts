@@ -21,6 +21,7 @@ export class TokenRegistry {
 
   constructor(configs: TokenConfig[]) {
     for (const cfg of configs) {
+      if (cfg.principal === 'framework') throw new Error('reserved_principal');
       const hash = cfg.tokenHash ?? (cfg.token ? sha256Hex(cfg.token) : null);
       if (!hash) throw new Error(`token_config_missing_secret: ${cfg.token_id}`);
       this.byHash.set(hash, {

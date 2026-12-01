@@ -1,3 +1,4 @@
+import { TASK_CLASSES, OVERRIDE_BOUNDS } from '../core/model-policy.js';
 import { effectiveFeatures } from './capabilities.js';
 import {
   L4_ACTIONS,
@@ -29,7 +30,7 @@ export const TASK_CREATE_FIELDS = [
 ] as const;
 
 export const RUN_SPEC_FIELDS = [
-  'ref', 'role', 'title', 'instructions', 'runner', 'account', 'model', 'reasoning_effort',
+  'task_class', 'policy_override', 'ref', 'role', 'title', 'instructions', 'runner', 'account', 'model', 'reasoning_effort',
   'tier_rationale', 'fallbacks', 'priority', 'critical', 'depends_on', 'base', 'workspace',
   'read_only', 'toolchain_write', 'review_of', 'target_branch', 'integrate_sources',
   'interaction', 'budget', 'timeouts', 'on_interrupt', 'degrade', 'waivers', 'context', 'client_ref',
@@ -40,6 +41,7 @@ export const BASE_FIELDS = ['kind', 'ref', 'sha', 'run_id'] as const;
 export const TIMEOUTS_FIELDS = ['total_s', 'idle_s', 'waiting_s'] as const;
 export const CONTEXT_FIELDS = ['notes'] as const;
 export const PATCH_RUN_FIELDS = [
+  'task_class', 'policy_override',
   'title', 'priority', 'critical', 'depends_on', 'runner', 'account', 'fallbacks',
   'model', 'reasoning_effort', 'tier_rationale', 'budget', 'timeouts', 'degrade', 'waivers',
 ] as const;
@@ -47,25 +49,26 @@ export const CONTINUE_FIELDS = [
   'mode', 'verdicts', 'ruling_id', 'notes', 'overrides', 'rehome_dependents', 'source_version',
 ] as const;
 export const OVERRIDES_FIELDS = [
+  'task_class', 'policy_override',
   'runner', 'account', 'model', 'reasoning_effort', 'tier_rationale', 'interaction',
   'instructions_append', 'degrade', 'timeouts', 'budget', 'fallbacks', 'depends_on',
   'waivers', 'priority', 'critical',
 ] as const;
 
-export function collectTaskCreateUnknownFields(body: Record<string, unknown>): string[] {
+export function collectTaskCreateUnknownFields(body: Record<string, unknown>, version = '0.3'): string[] {
   const unknown = findUnknownFields(body, TASK_CREATE_FIELDS);
   if (Array.isArray(body.runs)) {
     body.runs.forEach((run, i) => {
       if (run && typeof run === 'object' && !Array.isArray(run)) {
-        unknown.push(...collectRunSpecUnknownFields(run as Record<string, unknown>, `runs[${i}]`));
+        unknown.push(...collectRunSpecUnknownFields(run as Record<string, unknown>, `runs[${i}]`, version));
       }
     });
   }
   return unknown;
 }
 
-export function collectRunSpecUnknownFields(spec: Record<string, unknown>, prefix: string): string[] {
-  const unknown = findUnknownFields(spec, RUN_SPEC_FIELDS, prefix);
+export function collectRunSpecUnknownFields(spec: Record<string, unknown>, prefix: string, version = '0.3'): string[] {
+  const unknown = findUnknownFields(spec, versionedFields(RUN_SPEC_FIELDS, version), prefix);
   if (Array.isArray(spec.degrade)) {
     spec.degrade.forEach((d, idx) => {
       unknown.push(...findUnknownFields(d, DEGRADE_FIELDS, `${prefix}.degrade[${idx}]`));
@@ -80,7 +83,12 @@ export function collectRunSpecUnknownFields(spec: Record<string, unknown>, prefi
   if (spec.context && typeof spec.context === 'object' && !Array.isArray(spec.context)) {
     unknown.push(...findUnknownFields(spec.context, CONTEXT_FIELDS, `${prefix}.context`));
   }
+  if (isPlainObject(spec.policy_override)) unknown.push(...findUnknownFields(spec.policy_override, ['bounds', 'override_reason'], prefix ? `${prefix}.policy_override` : 'policy_override'));
   return unknown;
+}
+
+export function versionedFields(fields: readonly string[], version: string): readonly string[] {
+  return version === '0.2' ? fields.filter(f => !['task_class', 'policy_override'].includes(f)) : fields;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -91,6 +99,16 @@ export function validateRunSpecTypes(spec: Record<string, unknown>, prefix: stri
   const v: Violation[] = [];
   const p = (f: string) => (prefix ? `${prefix}.${f}` : f);
 
+  if (spec.task_class !== undefined && spec.task_class !== null && !(TASK_CLASSES as readonly unknown[]).includes(spec.task_class)) {
+    v.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: p('task_class'), message: 'Invalid task_class' });
+  }
+  if (spec.policy_override !== undefined && spec.policy_override !== null) {
+    const o = spec.policy_override;
+    if (!isPlainObject(o) || !Array.isArray(o.bounds) || o.bounds.length < 1 || o.bounds.length > 5 || new Set(o.bounds).size !== o.bounds.length || o.bounds.some(b => !(OVERRIDE_BOUNDS as readonly unknown[]).includes(b))
+      || (o.override_reason !== undefined && o.override_reason !== null && (typeof o.override_reason !== 'string' || [...o.override_reason].length > 500))) {
+      v.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: p('policy_override'), message: 'Invalid policy_override structure' });
+    }
+  }
   if (spec.client_ref !== undefined && spec.client_ref !== null) {
     if (typeof spec.client_ref !== 'string' || spec.client_ref.length < 1 || spec.client_ref.length > 128) {
       v.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: p('client_ref'), message: 'client_ref must be 1..128 chars' });

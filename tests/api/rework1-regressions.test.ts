@@ -1,3 +1,4 @@
+import { legacyTestPolicy } from '../helpers/model-policy.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -38,7 +39,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
 
   const hdrs = (key?: string, tok = fullToken): Record<string, string> => ({
     Authorization: `Bearer ${tok}`,
-    'Supervisor-Protocol': '0.2',
+    'Supervisor-Protocol': '0.3',
     'Content-Type': 'application/json',
     ...(key ? { 'Idempotency-Key': key } : {}),
   });
@@ -85,7 +86,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
     aliasRunner.features.read_only.enforceable = true;
     aliasRunner.accounts[0]!.models[0]!.aliases = ['fake-alias'];
 
-    api = createApiServer({
+    api = createApiServer({ modelPolicy: legacyTestPolicy(),
       runtime,
       tokens: makeTokens(),
       projects: makeProjects(),
@@ -112,7 +113,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
         level: 'L2',
         runs: [{
           role: 'dev', title: 'R', instructions: prompt('interactive:2'), runner: 'fake',
-          model: '@high', reasoning_effort: 'default', tier_rationale: 'test', interaction: 'interactive',
+          model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 'test', interaction: 'interactive',
         }],
       }),
     });
@@ -225,7 +226,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
     // R4-A SSE isolation
     const ac = new AbortController();
     const sseRes = await fetch(`${baseUrl}/v0/events?since=0`, {
-      headers: { Authorization: `Bearer ${siteOnlyToken}`, 'Supervisor-Protocol': '0.2', Accept: 'text/event-stream' },
+      headers: { Authorization: `Bearer ${siteOnlyToken}`, 'Supervisor-Protocol': '0.3', Accept: 'text/event-stream' },
       signal: ac.signal,
     });
     const reader = sseRes.body!.getReader();
@@ -253,7 +254,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
       headers: hdrs('r4c-l1-fake'),
       body: JSON.stringify({
         project_id: 'site', title: 'L1', goal: 'g', level: 'L1',
-        runs: [{ role: 'dev', title: 'r', instructions: 'hi', runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't', read_only: true }],
+        runs: [{ role: 'dev', title: 'r', instructions: 'hi', runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't', read_only: true }],
       }),
     });
     expect(rFail.status).toBe(422);
@@ -265,7 +266,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
       headers: hdrs('r4c-l1-ro'),
       body: JSON.stringify({
         project_id: 'site', title: 'L1 RO', goal: 'g', level: 'L1',
-        runs: [{ role: 'dev', title: 'r', instructions: 'hi', runner: 'fake-ro', model: '@high', reasoning_effort: 'default', tier_rationale: 't', read_only: true }],
+        runs: [{ role: 'dev', title: 'r', instructions: 'hi', runner: 'fake-ro', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't', read_only: true }],
       }),
     });
     expect(rOk.status).toBe(201);
@@ -291,7 +292,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
       headers: hdrs('r4d-wt'),
       body: JSON.stringify({
         project_id: 'site', title: 'WT', goal: 'g', level: 'L2',
-        runs: [{ role: 'dev', title: 'wt', instructions: prompt('ok'), runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't', workspace: 'worktree' }],
+        runs: [{ role: 'dev', title: 'wt', instructions: prompt('ok'), runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't', workspace: 'worktree' }],
       }),
     });
     expect(rCreate.status).toBe(201);
@@ -311,7 +312,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
       headers: hdrs('r4d-inplace'),
       body: JSON.stringify({
         project_id: 'site', title: 'IP', goal: 'g', level: 'L3',
-        runs: [{ role: 'dev', title: 'ip', instructions: prompt('ok'), runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't', workspace: 'in_place' }],
+        runs: [{ role: 'dev', title: 'ip', instructions: prompt('ok'), runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't', workspace: 'in_place' }],
       }),
     });
     expect(rInPlace.status).toBe(201);
@@ -325,7 +326,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
       headers: hdrs('r7-create'),
       body: JSON.stringify({
         project_id: 'site', title: 'R7', goal: 'g', level: 'L2',
-        runs: [{ role: 'dev', title: 'r', instructions: prompt('ok'), runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't' }],
+        runs: [{ role: 'dev', title: 'r', instructions: prompt('ok'), runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't' }],
       }),
     });
     const runId = (await rCreate.json() as { runs: { id: string }[] }).runs[0]!.id;
@@ -354,7 +355,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
     });
 
     await api.close();
-    api = createApiServer({ runtime, tokens: makeTokens(), projects: makeProjects(), runners: defaultFakeCapabilities() });
+    api = createApiServer({ modelPolicy: legacyTestPolicy(), runtime, tokens: makeTokens(), projects: makeProjects(), runners: defaultFakeCapabilities() });
     baseUrl = (await api.listen(0, '127.0.0.1')).url;
 
     expect(existsSync(wtDir)).toBe(false);
@@ -372,7 +373,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
         runs: [{
           role: 'dev', title: 'r',
           instructions: prompt({ schema: 'mac.fake-scenario/0.2', model_effective: 'fake-other', effort_effective: 'low', steps: [{ op: 'complete', final_message: 'done' }] }),
-          runner: 'fake', model: '@high', reasoning_effort: 'high', tier_rationale: 't',
+          runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't',
         }],
       }),
     });
@@ -401,7 +402,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
       headers: hdrs('r3a-bad-type'),
       body: JSON.stringify({
         project_id: 'site', title: 't', goal: 'g', level: 'L2',
-        runs: [{ role: 'dev', title: 'r', instructions: 'x', runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't', depends_on: 'not-array', timeouts: { total_s: -1 } }],
+        runs: [{ role: 'dev', title: 'r', instructions: 'x', runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't', depends_on: 'not-array', timeouts: { total_s: -1 } }],
       }),
     });
     expect(rBadType.status).toBe(400);
@@ -412,7 +413,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
       headers: hdrs('r3-task'),
       body: JSON.stringify({
         project_id: 'site', title: 'T', goal: 'G', level: 'L2',
-        runs: [{ role: 'dev', title: 'R1', instructions: prompt('ok'), runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't', client_ref: 'c1' }],
+        runs: [{ role: 'dev', title: 'R1', instructions: prompt('ok'), runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't', client_ref: 'c1' }],
       }),
     });
     const created = await rCreate.json() as { task: { id: string }; runs: { id: string; version: number }[] };
@@ -425,8 +426,8 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
       headers: hdrs('r2-dup-batch'),
       body: JSON.stringify({
         runs: [
-          { role: 'dev', title: 'A', instructions: 'x', runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't', client_ref: 'dup' },
-          { role: 'dev', title: 'B', instructions: 'x', runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't', client_ref: 'dup' },
+          { role: 'dev', title: 'A', instructions: 'x', runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't', client_ref: 'dup' },
+          { role: 'dev', title: 'B', instructions: 'x', runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't', client_ref: 'dup' },
         ],
       }),
     });
@@ -436,14 +437,14 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
     const rPatchBad = await fetch(`${baseUrl}/v0/runs/${runId}`, {
       method: 'PATCH',
       headers: { ...hdrs('r3b-bad'), 'If-Match': `"${created.runs[0]!.version}"` },
-      body: JSON.stringify({ reasoning_effort: 'xhigh' }),
+      body: JSON.stringify({ task_class: 'complex', reasoning_effort: 'xhigh' }),
     });
     expect(rPatchBad.status).toBe(422);
 
     const rPatchOk = await fetch(`${baseUrl}/v0/runs/${runId}`, {
       method: 'PATCH',
       headers: { ...hdrs('r3b-ok'), 'If-Match': `"${created.runs[0]!.version}"` },
-      body: JSON.stringify({ title: 'Patched R1', reasoning_effort: 'low', timeouts: { idle_s: 45 } }),
+      body: JSON.stringify({ title: 'Patched R1', task_class: 'complex', reasoning_effort: 'low', timeouts: { idle_s: 45 } }),
     });
     expect(rPatchOk.status).toBe(200);
     const patched = await rPatchOk.json() as { title: string; reasoning_effort: { requested: string }; timeouts: { idle_s: number } };
@@ -500,7 +501,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
   it('R6-B: SSE active connection emits stream.reset and cleans up timers', async () => {
     const ac = new AbortController();
     const sseRes = await fetch(`${baseUrl}/v0/events?since=0`, {
-      headers: { Authorization: `Bearer ${fullToken}`, 'Supervisor-Protocol': '0.2', Accept: 'text/event-stream' },
+      headers: { Authorization: `Bearer ${fullToken}`, 'Supervisor-Protocol': '0.3', Accept: 'text/event-stream' },
       signal: ac.signal,
     });
     expect(sseRes.status).toBe(200);

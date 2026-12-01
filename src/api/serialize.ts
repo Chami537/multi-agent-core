@@ -1,3 +1,4 @@
+import { emptyPolicyRecord } from '../core/model-policy-admission.js';
 import { buildModelAndEffortRecords } from '../core/model-records.js';
 import { isTerminal } from '../core/state-machine.js';
 import type { Run, State } from '../core/types.js';
@@ -92,6 +93,7 @@ export function serializeRunResult(run: Run, meta: RunMetadata): Record<string, 
     degraded: meta.degraded,
     usage: serializeUsage(run),
     model: model_record,
+    model_policy: meta.model_policy ?? emptyPolicyRecord(),
     reasoning_effort: effort_record,
     turns: run.candidate?.data.turns ?? null,
     steps: run.usage.steps,
@@ -115,7 +117,7 @@ export function serializeRun(run: Run, meta: RunMetadata, release: ReleaseState 
     state_reason: run.reason
       ? {
           code: run.reason,
-          category: 'framework',
+          category: run.reason === 'model_policy_breach' ? 'guard' : 'framework',
           source: 'framework',
           message: run.reason,
           retryable: false,
@@ -128,6 +130,7 @@ export function serializeRun(run: Run, meta: RunMetadata, release: ReleaseState 
     waiting_on: null,
     placement: meta.placement,
     model: model_record,
+    model_policy: meta.model_policy ?? emptyPolicyRecord(),
     reasoning_effort: effort_record,
     tier_rationale: meta.tier_rationale,
     priority: meta.priority,

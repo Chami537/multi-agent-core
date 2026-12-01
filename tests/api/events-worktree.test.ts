@@ -1,3 +1,4 @@
+import { legacyTestPolicy } from '../helpers/model-policy.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,7 @@ describe('API SSE Events Catchup/Reset and Worktree Release', () => {
 
   const hdrs = (key?: string): Record<string, string> => ({
     Authorization: `Bearer ${token}`,
-    'Supervisor-Protocol': '0.2',
+    'Supervisor-Protocol': '0.3',
     'Content-Type': 'application/json',
     ...(key ? { 'Idempotency-Key': key } : {}),
   });
@@ -35,7 +36,7 @@ describe('API SSE Events Catchup/Reset and Worktree Release', () => {
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repoPath });
 
     runtime = new Runtime({ root: join(root, 'rt'), preserve: markerPreserver });
-    api = createApiServer({
+    api = createApiServer({ modelPolicy: legacyTestPolicy(),
       runtime,
       tokens: [{ token, token_id: 't1', principal: 'xiaoba', scopes: ['read', 'submit', 'control', 'decide'], projects: ['site'] }],
       projects: [{
@@ -70,7 +71,7 @@ describe('API SSE Events Catchup/Reset and Worktree Release', () => {
         title: 'SSE Task',
         goal: 'Test SSE',
         level: 'L2',
-        runs: [{ role: 'dev', title: 'R1', instructions: 'hi', runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't' }],
+        runs: [{ role: 'dev', title: 'R1', instructions: 'hi', runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't' }],
       }),
     });
     expect(rCreate.status).toBe(201);
@@ -85,7 +86,7 @@ describe('API SSE Events Catchup/Reset and Worktree Release', () => {
     // SSE catchup from seq 1
     const ac = new AbortController();
     const sseRes = await fetch(`${baseUrl}/v0/events`, {
-      headers: { Authorization: `Bearer ${token}`, 'Supervisor-Protocol': '0.2', Accept: 'text/event-stream', 'Last-Event-ID': '1' },
+      headers: { Authorization: `Bearer ${token}`, 'Supervisor-Protocol': '0.3', Accept: 'text/event-stream', 'Last-Event-ID': '1' },
       signal: ac.signal,
     });
     expect(sseRes.status).toBe(200);
@@ -100,7 +101,7 @@ describe('API SSE Events Catchup/Reset and Worktree Release', () => {
     }, 2000);
     ac.abort();
     expect(collected).toContain('retry: 3000');
-    expect(collected).toContain('id: 2');
+    expect(Number(/id: (\d+)/.exec(collected)?.[1])).toBeGreaterThan(1);
     expect(collected).toContain('event: run.created');
 
     // Simulate retention prune advancing complete_from_seq
@@ -111,7 +112,7 @@ describe('API SSE Events Catchup/Reset and Worktree Release', () => {
 
     // Requesting since=1 (< complete_from_seq - 1) must emit stream.reset without id: and close
     const resetRes = await fetch(`${baseUrl}/v0/events?since=1`, {
-      headers: { Authorization: `Bearer ${token}`, 'Supervisor-Protocol': '0.2', Accept: 'text/event-stream' },
+      headers: { Authorization: `Bearer ${token}`, 'Supervisor-Protocol': '0.3', Accept: 'text/event-stream' },
     });
     const resetText = await resetRes.text();
     expect(resetText).toContain('event: stream.reset');
@@ -128,7 +129,7 @@ describe('API SSE Events Catchup/Reset and Worktree Release', () => {
         title: 'Worktree Task',
         goal: 'Test worktree release',
         level: 'L2',
-        runs: [{ role: 'dev', title: 'R1', instructions: 'hi', runner: 'fake', model: '@high', reasoning_effort: 'default', tier_rationale: 't' }],
+        runs: [{ role: 'dev', title: 'R1', instructions: 'hi', runner: 'fake', model: '@high', task_class: 'complex', reasoning_effort: 'high', tier_rationale: 't' }],
       }),
     });
     const created = await rCreate.json() as { runs: { id: string }[] };

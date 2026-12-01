@@ -1,3 +1,6 @@
+import { loadModelPolicy, type ModelPolicyInput } from '../core/model-policy.js';
+import { type ModelPolicyRecord, type PolicyDecision } from '../core/model-policy-admission.js';
+import { validateSelection, decisionJournal } from './model-policy.js';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -54,7 +57,7 @@ import {
   OVERRIDES_FIELDS,
   PATCH_RUN_FIELDS,
   TIMEOUTS_FIELDS,
-  validateRunSpec,
+  versionedFields,
   validateRunSpecTypes,
   validateTaskLevel,
 } from './validation.js';
@@ -120,6 +123,7 @@ function queryToObject(url: URL): Record<string, string | string[]> {
 
 export interface ApiServer {
   readonly server: Server;
+  reloadModelPolicy(input: ModelPolicyInput): boolean;
   listen(port?: number, host?: string): Promise<{ port: number; host: string; url: string }>;
   close(): Promise<void>;
 }
@@ -127,8 +131,15 @@ export interface ApiServer {
 export function createApiServer(config: ServerConfig): ApiServer {
   const { runtime } = config;
   const store = runtime.store;
+  let modelPolicy = loadModelPolicy(config.modelPolicy, config.runners.map(r => r.id));
   ensureApiSchema(store.db);
 
+  const persistedPolicy = store.db.prepare('SELECT payload FROM api_model_policy WHERE id=1').get() as {payload:string}|undefined;
+  if (persistedPolicy) {
+    const old = JSON.parse(persistedPolicy.payload) as typeof modelPolicy;
+    if (modelPolicy.version < old.version || (modelPolicy.version === old.version && (modelPolicy.id !== old.id || modelPolicy.sha256 !== old.sha256))) throw new Error('MODEL_POLICY_VERSION_INVALID');
+  }
+  store.transaction(() => store.db.prepare('INSERT INTO api_model_policy(id,payload) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(JSON.stringify(modelPolicy)));
   const instanceId = config.instanceId ?? 'mac-instance';
   const implVersion = config.implVersion ?? '0.1.0';
   const runBranchPrefix = config.runBranchPrefix ?? 'mac';
@@ -164,11 +175,14 @@ export function createApiServer(config: ServerConfig): ApiServer {
     now: number;
     continues?: { run_id: string; mode: string; sha: string | null } | null;
     lineage?: RunMetadata['lineage'];
+    previous?: ModelPolicyRecord | null | undefined;
+    operation?: PolicyDecision['operation'] | undefined;
   }): { run: Run; meta: RunMetadata; warnings: WarningItem[] } => {
     const { runId, taskId, taskLevel, project, spec, principal, now } = params;
-    const check = validateRunSpec({
+    const check = validateSelection({
       spec,
       pathPrefix: 'run',
+      policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: params.previous, operation: params.operation,
       taskLevel,
       project,
       runners: config.runners,
@@ -242,6 +256,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
     const baseObj = (spec.base as Record<string, unknown> | undefined) ?? { kind: 'branch', ref: project.default_branch };
     const meta: RunMetadata = {
       id: runId,
+      model_policy: check.modelPolicy!,
       task_id: taskId,
       project_id: project.id,
       ref: typeof spec.ref === 'string' ? spec.ref : null,
@@ -495,6 +510,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         unadmitted: config.unadmitted ?? [],
         projectLimits,
         globalLimit: 6,
+        modelPolicy,
       });
       const ifNoneMatch = req.headers['if-none-match'];
       if (ifNoneMatch === etag) {
@@ -562,7 +578,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       if (Array.isArray(bodyObj.runs)) {
         bodyObj.runs.forEach((r, i) => {
           if (r && typeof r === 'object' && !Array.isArray(r)) {
-            unknown.push(...collectRunSpecUnknownFields(r as Record<string, unknown>, `runs[${i}]`));
+            unknown.push(...collectRunSpecUnknownFields(r as Record<string, unknown>, `runs[${i}]`, ver.effective));
           }
         });
       }
@@ -584,7 +600,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           typeViolations.push(...validateRunSpecTypes(r as Record<string, unknown>, `runs[${i}]`, false));
         }
       });
-      if (typeViolations.length > 0) {
+      if (typeViolations.length > 0 && ver.effective === '0.2') {
         sendError(res, { status: 400, code: 'invalid_request', message: typeViolations[0]!.message, requestId, details: { violations: typeViolations }, headers: respHeaders });
         return;
       }
@@ -628,7 +644,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           violations.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: `runs[${i}]`, message: 'RunSpec must be an object' });
           return;
         }
-        const resRun = validateRunSpec({
+        const resRun = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'),
           spec: r as Record<string, unknown>,
           pathPrefix: `runs[${i}]`,
           taskLevel: level,
@@ -637,10 +653,11 @@ export function createApiServer(config: ServerConfig): ApiServer {
         });
         violations.push(...resRun.violations);
         warnings.push(...resRun.warnings);
-        if (resRun.resolved) {
+        {
           resolvedList.push({
+            model_policy: resRun.modelPolicy ? { outcome: resRun.modelPolicy.policy_decision!.outcome, policy: resRun.modelPolicy.policy_decision!.policy, placements: resRun.modelPolicy.policy_decision!.placements } : null,
             ref: (r as Record<string, unknown>).ref ?? null,
-            candidates: resRun.resolved.candidates.map(c => ({
+            candidates: (resRun.resolved?.candidates ?? []).map(c => ({
               runner: c.runner,
               account: c.account,
               model: c.model,
@@ -650,6 +667,10 @@ export function createApiServer(config: ServerConfig): ApiServer {
           });
         }
       });
+      if (violations.some(v => v.rule === 'SCHEMA_INVALID')) {
+        for (let i = violations.length - 1; i >= 0; i--) if (violations[i]!.rule.startsWith('MODEL_POLICY_')) violations.splice(i, 1);
+        for (const item of resolvedList as { model_policy: unknown }[]) item.model_policy = null;
+      }
       sendJson(res, 200, { ok: violations.length === 0, violations, warnings, resolved: resolvedList }, respHeaders);
       return;
     }
@@ -764,7 +785,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       if (!requireScope('submit')) return;
 
       await withIdempotency(true, async scope => {
-        const unknown = collectTaskCreateUnknownFields(bodyObj);
+        const unknown = collectTaskCreateUnknownFields(bodyObj, ver.effective);
         if (unknown.length > 0) {
           return { status: 400, body: { error: { code: 'invalid_request', message: 'Unknown fields in request', retryable: false, retry_after_s: null, request_id: requestId, details: { unknown_fields: unknown } } } };
         }
@@ -878,7 +899,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
               seenRunRefs.add(spec.client_ref);
             }
             if (violations.every(v => v.path !== 'level')) {
-              const resRun = validateRunSpec({
+              const resRun = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'),
                 spec,
                 pathPrefix: `runs[${i}]`,
                 taskLevel: bodyObj.level as Level,
@@ -892,7 +913,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         }
 
         if (violations.length > 0) {
-          const hasOnlySchema = violations.every(v => v.rule === 'SCHEMA_INVALID');
+          const hasOnlySchema = violations.some(v => v.rule === 'SCHEMA_INVALID');
           const status = hasOnlySchema ? 400 : 422;
           const code = hasOnlySchema ? 'invalid_request' : 'validation_failed';
           return {
@@ -958,6 +979,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
             store.db
               .prepare('INSERT INTO api_runs(id, task_id, project_id, client_ref, spec_fingerprint, payload, created_at) VALUES (?,?,?,?,?,?,?)')
               .run(run.id, task.id, project.id, meta.client_ref, specFp, JSON.stringify(meta), now);
+            decisionJournal(store, meta, now);
             store.emit('run.created', { run: respPayload.runs[i], version: run.version }, run, now);
             stateEvent(store, run, null, now);
           }
@@ -1086,7 +1108,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         if (Array.isArray(bodyObj.runs)) {
           bodyObj.runs.forEach((r, i) => {
             if (r && typeof r === 'object' && !Array.isArray(r)) {
-              unknown.push(...collectRunSpecUnknownFields(r as Record<string, unknown>, `runs[${i}]`));
+              unknown.push(...collectRunSpecUnknownFields(r as Record<string, unknown>, `runs[${i}]`, ver.effective));
             }
           });
         }
@@ -1175,14 +1197,14 @@ export function createApiServer(config: ServerConfig): ApiServer {
             violations.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: `runs[${i}]`, message: 'RunSpec must be an object' });
             return;
           }
-          const resRun = validateRunSpec({ spec: r as Record<string, unknown>, pathPrefix: `runs[${i}]`, taskLevel: task.level, project, runners: config.runners });
+          const resRun = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), spec: r as Record<string, unknown>, pathPrefix: `runs[${i}]`, taskLevel: task.level, project, runners: config.runners });
           violations.push(...resRun.violations);
           warnings.push(...resRun.warnings);
         });
         if (violations.length > 0) {
           return {
-            status: 422,
-            body: { error: { code: 'validation_failed', message: `${violations.length} validation error(s)`, retryable: false, retry_after_s: null, request_id: requestId, violations } },
+            status: violations.some(v => v.rule === 'SCHEMA_INVALID') ? 400 : 422,
+            body: { error: { code: violations.some(v => v.rule === 'SCHEMA_INVALID') ? 'invalid_request' : 'validation_failed', message: `${violations.length} validation error(s)`, retryable: false, retry_after_s: null, request_id: requestId, violations: violations.some(v => v.rule === 'SCHEMA_INVALID') ? violations.filter(v => !v.rule.startsWith('MODEL_POLICY_')) : violations } },
             projectId: task.project_id,
           };
         }
@@ -1191,7 +1213,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         const createdRuns: { run: Run; meta: RunMetadata }[] = [];
         for (const r of runsInput as Record<string, unknown>[]) {
           const runId = ulid('run', now);
-          const built = buildRunFromSpec({ runId, taskId: task.id, taskLevel: task.level, project, spec: r, principal, now });
+          const built = buildRunFromSpec({ runId, taskId: task.id, taskLevel: task.level, project, spec: r, principal, now, operation: 'append' });
           createdRuns.push({ run: built.run, meta: built.meta });
         }
         task.run_ids.push(...createdRuns.map(x => x.run.id));
@@ -1208,6 +1230,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
             store.db
               .prepare('INSERT INTO api_runs(id, task_id, project_id, client_ref, spec_fingerprint, payload, created_at) VALUES (?,?,?,?,?,?,?)')
               .run(run.id, task.id, project.id, meta.client_ref, specFp, JSON.stringify(meta), now);
+            decisionJournal(store, meta, now);
             store.emit('run.created', { run: respRuns[i], version: run.version }, run, now);
             stateEvent(store, run, null, now);
           }
@@ -1604,7 +1627,9 @@ export function createApiServer(config: ServerConfig): ApiServer {
     if (method === 'PATCH' && runMatch) {
       if (!requireScope('control')) return;
       const runId = runMatch[1]!;
-      const unknown = findUnknownFields(bodyObj, PATCH_RUN_FIELDS);
+      const unknown = findUnknownFields(bodyObj, versionedFields(PATCH_RUN_FIELDS, ver.effective));
+      unknown.push(...findUnknownFields(bodyObj.policy_override, ['bounds', 'override_reason'], 'policy_override'));
+
       if (Array.isArray(bodyObj.degrade)) {
         bodyObj.degrade.forEach((d, idx) => {
           unknown.push(...findUnknownFields(d, DEGRADE_FIELDS, `degrade[${idx}]`));
@@ -1651,6 +1676,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const taskRow = getTaskRow(meta.task_id);
       const taskLevel: Level = taskRow ? (JSON.parse(taskRow.payload) as TaskRecord).level : 'L2';
       const candidateSpec: Record<string, unknown> = {
+        task_class: 'task_class' in bodyObj ? bodyObj.task_class : meta.model_policy?.task_class,
+        ...('policy_override' in bodyObj ? {policy_override: bodyObj.policy_override} : {}),
         role: meta.role,
         title: bodyObj.title ?? meta.title,
         instructions: meta.instructions,
@@ -1669,7 +1696,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
           : run.timeouts,
         critical: bodyObj.critical ?? meta.critical,
       };
-      const check = validateRunSpec({
+      const check = validateSelection({
+        policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, operation: 'patch', classPath: 'task_class', overridePath: 'policy_override',
         spec: candidateSpec,
         pathPrefix: 'run',
         taskLevel,
@@ -1685,6 +1713,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const primary = resolved.candidates[0]!;
       const readOnlyDegraded = primary.degraded.some(d => d.capability === 'read_only');
 
+      meta.model_policy = check.modelPolicy!;
       meta.title = String(candidateSpec.title);
       meta.critical = Boolean(candidateSpec.critical);
       meta.tier_rationale = String(candidateSpec.tier_rationale);
@@ -1734,6 +1763,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const serialized = store.transaction(() => {
         store.put(run);
         store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta), run.id);
+        decisionJournal(store, meta);
         store.emit('run.updated', { version: run.version, changes: bodyObj }, run);
         return serializeRun(run, meta, getReleaseState(store, run.id));
       });
@@ -2000,7 +2030,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
             return { status: 400, body: { error: { code: 'invalid_request', message: 'overrides must be an object', retryable: false, retry_after_s: null, request_id: requestId } } };
           }
           const ov = bodyObj.overrides as Record<string, unknown>;
-          unknown.push(...findUnknownFields(ov, OVERRIDES_FIELDS, 'overrides'));
+          unknown.push(...findUnknownFields(ov.policy_override, ['bounds', 'override_reason'], 'overrides.policy_override'));
+          unknown.push(...findUnknownFields(ov, versionedFields(OVERRIDES_FIELDS, ver.effective), 'overrides'));
           if (Array.isArray(ov.degrade)) {
             ov.degrade.forEach((d, idx) => unknown.push(...findUnknownFields(d, DEGRADE_FIELDS, `overrides.degrade[${idx}]`)));
           }
@@ -2078,6 +2109,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
         const notesSuffix = typeof bodyObj.notes === 'string' && bodyObj.notes.length > 0 ? `\n\n[Continue Notes]\n${bodyObj.notes}` : '';
         const appendSuffix = typeof overrides.instructions_append === 'string' && overrides.instructions_append.length > 0 ? `\n\n${overrides.instructions_append}` : '';
         const newSpec: Record<string, unknown> = {
+          task_class: 'task_class' in overrides ? overrides.task_class : meta.model_policy?.task_class,
+          ...('policy_override' in overrides ? {policy_override: overrides.policy_override} : {}),
           role: meta.role,
           title: meta.title,
           instructions: `${meta.instructions}${notesSuffix}${appendSuffix}`,
@@ -2102,7 +2135,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           waivers: overrides.waivers ?? meta.waivers,
           budget: overrides.budget ?? null,
         };
-        const check = validateRunSpec({ spec: newSpec, pathPrefix: 'overrides', taskLevel: task.level, project, runners: config.runners });
+        const check = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, operation: 'continue', classPath: 'overrides.task_class', overridePath: 'overrides.policy_override', spec: newSpec, pathPrefix: 'overrides', taskLevel: task.level, project, runners: config.runners });
         if (check.violations.length > 0) {
           return { status: 422, body: { error: { code: 'validation_failed', message: 'Validation failed on continue', retryable: false, retry_after_s: null, request_id: requestId, violations: check.violations } }, projectId: meta.project_id };
         }
@@ -2123,7 +2156,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           principal,
           now,
           continues: { run_id: source.id, mode: String(mode), sha: baseSha },
-          lineage,
+          lineage, previous: meta.model_policy, operation: 'continue',
         });
 
         meta.continued_by.push(newRunId);
@@ -2165,6 +2198,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           store.db
             .prepare('INSERT INTO api_runs(id, task_id, project_id, client_ref, spec_fingerprint, payload, created_at) VALUES (?,?,?,?,?,?,?)')
             .run(built.run.id, task.id, project.id, null, sha256Hex(canonicalJson(newSpec)), JSON.stringify(built.meta), now);
+          decisionJournal(store, built.meta, now);
           store.emit('run.created', { run: serializedNew, version: built.run.version }, built.run, now);
           stateEvent(store, built.run, null, now);
           idempotency.completeInTransaction(scope, 201, respStr, now, project.id);
@@ -2319,6 +2353,22 @@ export function createApiServer(config: ServerConfig): ApiServer {
 
   return {
     server,
+    reloadModelPolicy(input) {
+      let next;
+      try {
+        next = loadModelPolicy(input, config.runners.map(r => r.id));
+        if (next.version !== modelPolicy.version + 1) throw new Error('MODEL_POLICY_VERSION_INVALID');
+      } catch {
+        store.transaction(() => store.emit('alert', {kind:'model_policy_rejected',detail:{reason:'invalid_configuration'}}));
+        return false;
+      }
+      store.transaction(() => {
+        store.db.prepare('INSERT INTO api_model_policy(id,payload) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(JSON.stringify(next));
+        store.emit('capabilities.changed', {changed:{fields:['model_policy']}});
+      });
+      modelPolicy = next;
+      return true;
+    },
     async listen(port = config.port ?? 0, host = config.host ?? '127.0.0.1') {
       await recoverStartPreparations(runtime);
       await recoverWorktreeReleases({ store, projectMap });

@@ -1,3 +1,5 @@
+import type { ModelPolicyInput } from '../core/model-policy.js';
+import type { ModelPolicyRecord } from '../core/model-policy-admission.js';
 import type { Runtime } from '../core/runtime.js';
 import type { Role } from '../core/types.js';
 
@@ -6,12 +8,13 @@ export type Level = 'L1' | 'L2' | 'L3' | 'L4';
 export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'default';
 export type Tier = 'low' | 'mid' | 'high';
 
-export const PROTOCOL_VERSION = '0.2';
-export const SUPPORTED_VERSIONS = ['0.2'] as const;
+export const PROTOCOL_VERSION = '0.3';
+export const SUPPORTED_VERSIONS = ['0.2', '0.3'] as const;
 
 export const L4_ACTIONS = ['push', 'write_base_branch', 'deploy', 'modify_secrets'] as const;
 
 export const VOCABULARY = {
+  task_classes: ['mechanical', 'standard', 'complex', 'expert'] as const,
   tiers: ['low', 'mid', 'high'] as const,
   effort_ladder: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const,
   effort_special: ['default'] as const,
@@ -72,8 +75,8 @@ export interface RunnerFeatures {
   usage: { streaming: boolean; final_receipt: 'exact' | 'partial' | 'none'; fields: string[] };
   cancel: { control_message: boolean; grace_s: number };
   interaction: { modes: ('autonomous' | 'interactive')[]; input: 'none' | 'stdin' | 'resume'; holds_slot_while_waiting: boolean; mid_turn_input: boolean };
-  model_reporting: 'per_event' | 'final' | 'none';
-  effort_reporting: 'per_event' | 'final' | 'none';
+  model_reporting: 'per_event' | 'session' | 'none';
+  effort_reporting: 'per_event' | 'session' | 'none';
   limits: { max_steps: boolean };
   forbidden_enforcement: { action: string; level: 'enforced' | 'advisory' | 'audit' }[];
 }
@@ -123,6 +126,7 @@ export interface UnadmittedEntry {
 }
 
 export interface ServerConfig {
+  modelPolicy: ModelPolicyInput;
   instanceId?: string;
   implVersion?: string;
   runtime: Runtime;
@@ -154,6 +158,7 @@ export interface Violation {
 }
 
 export interface WarningItem {
+  review_run_id?: string | null;
   rule: string;
   path: string;
   message: string;
@@ -170,6 +175,7 @@ export interface ThreeStageValue {
 }
 
 export interface EffortThreeStageValue {
+  effective_native?: string | null;
   requested: string;
   resolved_native: string | null;
   effective: string | null;
@@ -204,6 +210,7 @@ export interface TaskRecord {
 }
 
 export interface RunMetadata {
+  model_policy?: ModelPolicyRecord;
   id: string;
   task_id: string;
   project_id: string;
@@ -268,7 +275,7 @@ export interface RulingRecord {
 export interface JournalRecord {
   id: string;
   task_id: string;
-  kind: 'intervention' | 'decision' | 'anomaly' | 'note';
+  kind: 'intervention' | 'decision' | 'anomaly' | 'note' | 'model_policy';
   data: Record<string, unknown>;
   by: string;
   at: string;

@@ -1,3 +1,4 @@
+import { legacyTestPolicy } from '../helpers/model-policy.js';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,7 @@ describe('API Idempotency, Strict Validation, and Phase 1 Boundaries', () => {
 
   const hdrs = (key?: string): Record<string, string> => ({
     Authorization: `Bearer ${token}`,
-    'Supervisor-Protocol': '0.2',
+    'Supervisor-Protocol': '0.3',
     'Content-Type': 'application/json',
     ...(key ? { 'Idempotency-Key': key } : {}),
   });
@@ -25,7 +26,7 @@ describe('API Idempotency, Strict Validation, and Phase 1 Boundaries', () => {
     const repoPath = join(root, 'repo');
     mkdirSync(repoPath, { recursive: true });
     runtime = new Runtime({ root: join(root, 'rt'), preserve: markerPreserver });
-    api = createApiServer({
+    api = createApiServer({ modelPolicy: legacyTestPolicy(),
       runtime,
       tokens: [{ token, token_id: 't1', principal: 'xiaoba', scopes: ['read', 'submit', 'control', 'decide'], projects: ['site'] }],
       projects: [{
@@ -113,7 +114,7 @@ describe('API Idempotency, Strict Validation, and Phase 1 Boundaries', () => {
         instructions: 'do work',
         runner: 'fake',
         model: '@high',
-        reasoning_effort: 'default',
+        task_class: 'complex', reasoning_effort: 'high',
         tier_rationale: 'testing',
         client_ref: 'cref-run-1',
       }],

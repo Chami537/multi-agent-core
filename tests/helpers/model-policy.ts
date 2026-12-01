@@ -1,0 +1,3 @@
+// Deployment-like fixtures are explicit; production code supplies no policy defaults.
+export const testPolicy = (extra = {}) => ({id:'test',version:1,activated_at:'2026-12-01T00:00:00.000Z',classes:['mechanical','standard','complex','expert'].map(task_class=>({task_class,tier:{floor:'mid',ceiling:'high'},effort:{floor:'medium',ceiling:'high'},uncontrolled_effort:'deny',on_effective_breach:'pause',runners:{}})),...extra});
+export const legacyTestPolicy = () => ({id:'legacy-test',version:1,activated_at:'2026-12-01T00:00:00.000Z',classes:['mechanical','standard','complex','expert'].map(task_class=>({task_class,tier:{floor:'low',ceiling:'high'},effort:{floor:'minimal',ceiling:'max'},uncontrolled_effort:'allow',on_effective_breach:'alert',runners:{}}))});
