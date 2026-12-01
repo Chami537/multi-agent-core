@@ -138,6 +138,10 @@ describe(`${SUITE}: bridge-honest variants`, () => {
       { label: 'missing_baseline', baseline: null, session: null, input: null, output: null, cacheRead: null, cacheWrite: null, nanoAiu: undefined, completeness: 'unknown', reset: undefined },
       { label: 'counter_reset', baseline: { ...turn1Cumulative, input_tokens: 999_999, output_tokens: 999_999 }, session: null, input: null, output: null, cacheRead: 13358, cacheWrite: 51, nanoAiu: 14875500, completeness: 'unknown',
         reset: ['input_tokens', 'output_tokens'] },
+      { label: 'credit_reset', baseline: { ...turn1Cumulative, extra: { ...turn1Cumulative.extra, nano_aiu: 999_999_999 } }, session: null, input: 13412, output: 17, cacheRead: 13358, cacheWrite: 51, nanoAiu: null, completeness: 'unknown',
+        reset: ['nano_aiu'] },
+      { label: 'missing_credit_baseline', baseline: { ...turn1Cumulative, extra: { reasoning_tokens: 0, premium_requests: 1, ai_credits_status: 'complete' } }, session: null, input: 13412, output: 17, cacheRead: 13358, cacheWrite: 51, nanoAiu: null, completeness: 'unknown',
+        reset: undefined },
       { label: 'session_change', baseline: turn1Cumulative, session: '0f000000-0000-4000-8000-000000000000', input: null, output: null, cacheRead: null, cacheWrite: null, nanoAiu: undefined, completeness: 'unknown', reset: undefined },
     ] as const;
     for (const c of cases) {

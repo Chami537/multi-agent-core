@@ -247,7 +247,15 @@ describe('Copilot bridge mapping: native recordings (copilot 1.0.117)', () => {
     const reset = translate(lines, { start: resumeStart({ ...turn1Cumulative, input_tokens: 999_999 }), usage }).fin.usage;
     expect(reset).toMatchObject({ input_tokens: null, output_tokens: 17, completeness: 'unknown', extra: { usage_reset: ['input_tokens'] } });
     const partialBaseline = translate(lines, { start: resumeStart({ input_tokens: 13361 }), usage }).fin.usage;
-    expect(partialBaseline).toMatchObject({ input_tokens: 13412, output_tokens: null, completeness: 'unknown' });
+    expect(partialBaseline).toMatchObject({ input_tokens: 13412, output_tokens: null, completeness: 'unknown',
+      extra: { reasoning_tokens: null, nano_aiu: null, premium_requests: null, ai_credits_status: 'complete' } });
+    const creditReset = translate(lines, { start: resumeStart({ ...turn1Cumulative, extra: { ...turn1Cumulative.extra, nano_aiu: 999_999_999 } }), usage }).fin.usage;
+    expect(creditReset).toMatchObject({ input_tokens: 13412, output_tokens: 17, cache_read_tokens: 13358, cache_write_tokens: 51, completeness: 'unknown',
+      extra: { reasoning_tokens: 8, nano_aiu: null, premium_requests: 1, ai_credits_status: 'complete', usage_reset: ['nano_aiu'] } });
+    const missingExtraBase = translate(lines, { start: resumeStart({ ...turn1Cumulative, extra: { reasoning_tokens: 0, premium_requests: 1 } }), usage }).fin.usage;
+    expect(missingExtraBase).toMatchObject({ input_tokens: 13412, output_tokens: 17, completeness: 'unknown',
+      extra: { reasoning_tokens: 8, nano_aiu: null, premium_requests: 1, ai_credits_status: 'complete' } });
+    expect((missingExtraBase.extra as Record<string, unknown>).usage_reset).toBeUndefined();
     const other = '0f000000-0000-4000-8000-000000000000';
     const moved = translate(nativeLines('resume_turn2', { '<session-id>': other }), { start: resumeStart(turn1Cumulative), usage }).fin;
     expect(moved.usage).toMatchObject({ input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, completeness: 'unknown' });
@@ -878,6 +886,33 @@ describe('Copilot bridge process over the native stub', () => {
         requested: 'low', requested_native: 'low', effective_native: 'low', effective: 'low', effective_source: 'native_reported',
       });
     }
+  });
+
+  it('COP-04 probe: bridge process marks resume completeness unknown when credits reset or lack baseline', async () => {
+    const base = { input_tokens: 13361, output_tokens: 6, cache_read_tokens: 0, cache_write_tokens: 13358,
+      extra: { reasoning_tokens: 0, nano_aiu: 999_999_999, premium_requests: 1, ai_credits_status: 'complete' } };
+    const s1 = bridge();
+    await s1.rpc('initialize', init);
+    expect((await s1.rpc('run.start', runStart('resume_turn2', { segment: 2, interaction: 'interactive',
+      resume: { token: SID, input: { input_id: 'r2', text: 'continue' }, usage_baseline: base } }))).result?.accepted).toBe(true);
+    const fin1 = await finished(s1);
+    s1.closeStdin();
+    expect((await s1.waitForExit()).code).toBe(0);
+    expect(fin1.usage).toMatchObject({ input_tokens: 13412, output_tokens: 17, cache_read_tokens: 13358, cache_write_tokens: 51, completeness: 'unknown',
+      extra: { reasoning_tokens: 8, nano_aiu: null, premium_requests: 1, ai_credits_status: 'complete', usage_reset: ['nano_aiu'] } });
+
+    const s2 = bridge();
+    await s2.rpc('initialize', init);
+    const missingBase = { input_tokens: 13361, output_tokens: 6, cache_read_tokens: 0, cache_write_tokens: 13358,
+      extra: { reasoning_tokens: 0, premium_requests: 1, ai_credits_status: 'complete' } };
+    expect((await s2.rpc('run.start', runStart('resume_turn2', { segment: 2, interaction: 'interactive',
+      resume: { token: SID, input: { input_id: 'r2', text: 'continue' }, usage_baseline: missingBase } }))).result?.accepted).toBe(true);
+    const fin2 = await finished(s2);
+    s2.closeStdin();
+    expect((await s2.waitForExit()).code).toBe(0);
+    expect(fin2.usage).toMatchObject({ input_tokens: 13412, output_tokens: 17, completeness: 'unknown',
+      extra: { reasoning_tokens: 8, nano_aiu: null, premium_requests: 1, ai_credits_status: 'complete' } });
+    expect((fin2.usage.extra as Record<string, unknown>).usage_reset).toBeUndefined();
   });
 });
 

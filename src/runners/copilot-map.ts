@@ -469,9 +469,14 @@ export class Translator implements NativeTranslator {
       usage[k] = cur - prev;
     }
     const baseExtra = obj(base.extra) ?? {};
-    for (const [k, v] of Object.entries(r.extra)) {
-      if (typeof v === 'string') usage.extra[k] = v;
-      else if (num(v) !== null && num(baseExtra[k]) !== null && (v as number) >= num(baseExtra[k])!) usage.extra[k] = (v as number) - num(baseExtra[k])!;
+    for (const k of new Set([...Object.keys(r.extra), ...Object.keys(baseExtra)])) {
+      const rawCur = r.extra[k], rawPrev = baseExtra[k];
+      if (typeof rawCur === 'string') { usage.extra[k] = rawCur; continue; }
+      if (rawCur === undefined && typeof rawPrev !== 'number') continue;
+      const cur = num(rawCur), prev = num(rawPrev);
+      if (cur === null || prev === null) { usage.extra[k] = null; missing = true; continue; }
+      if (cur < prev) { usage.extra[k] = null; reset.push(k); continue; }
+      usage.extra[k] = cur - prev;
     }
     if (reset.length) usage.extra.usage_reset = reset;
     if (missing || reset.length) usage.completeness = 'unknown';
