@@ -1,9 +1,15 @@
-import { readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { createInterface } from 'node:readline';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { Finished, RunnerEvent, StartParams } from '../../dist/core/types.js';
+import { processInfo } from '../../dist/host/process.js';
 import { clip } from '../../dist/runners/claude-map.js';
 import { capabilities, checkStart, classify, nativeArgs, nativeEnv, parseCatalog, RpcError, Translator, type BridgeOptions, type Catalog, type NativeExit } from '../../dist/runners/codex-map.js';
+import { createProcessSession, type RunnerSession } from '../conformance/adapter.js';
+import { until } from '../helpers/runtime.js';
 
 const fixtures = resolve('tests/conformance/fixtures/codex');
 const SID = '01a22fe2-c093-7c83-b547-a6ee91a669df';
@@ -301,4 +307,335 @@ describe('Codex bridge declaration and command construction', () => {
       CODEX_HOME: '/acct', TMPDIR: '/run/scratch', MAC_RUN_ID: 'run-codex', MAC_ARTIFACTS_DIR: '/run/artifacts', MAC_CONFORMANCE_SCENARIO: '"ok_simple"' });
     expect(nativeEnv({ PATH: '/bin', CODEX_HOME: '/elsewhere' }, options, null)).toEqual({ PATH: '/bin' });
   });
+});
+
+// Bridge process tests: the real dist/runners/codex.js, with the native tool replaced by the stub
+// (MAC_CONFORMANCE_NATIVE_CMD). --codex-bin points nowhere, so nothing here can reach the real CLI.
+const BRIDGE = resolve('dist/runners/codex.js');
+const STUB = [process.execPath, resolve('tests/conformance/codex-native-stub.mjs')];
+const sessions: RunnerSession[] = [];
+const dirs: string[] = [];
+afterEach(async () => {
+  for (const s of sessions.splice(0)) { s.killGroup('SIGKILL'); await s.waitForExit().catch(() => {}); }
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+function scratch(): string { const d = mkdtempSync(join(tmpdir(), 'mac-codex-')); dirs.push(d); return d; }
+function bridge(opts: { stub?: string[]; env?: Record<string, string>; args?: string[]; conformance?: boolean } = {}): RunnerSession {
+  const env: Record<string, string> = { MAC_SESSION_KIND: 'run', ...(opts.conformance === false ? { MAC_CONFORMANCE: '0' } : { MAC_CONFORMANCE: '1', MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify([...STUB, ...(opts.stub ?? [])]) }), ...opts.env };
+  const s = createProcessSession(process.execPath, [BRIDGE, '--mac-runner', '--codex-bin', '/nonexistent/codex', ...(opts.args ?? [])], env);
+  sessions.push(s); return s;
+}
+const init = { protocol_versions: ['0.2'], host: { name: 'codex-tests', version: '0', instance_id: 't' }, session_kind: 'run', conformance: true };
+function runStart(scenario: unknown, overrides: Partial<StartParams> = {}): StartParams {
+  const d = scratch();
+  return start({ workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] }, conformance: scenario === undefined ? null : { scenario }, ...overrides });
+}
+async function finished(s: RunnerSession, ms = 5_000): Promise<Finished> {
+  return (await s.waitForEvent(e => e.type === 'run.finished', ms)).data as unknown as Finished;
+}
+function frames(s: RunnerSession): void {
+  const seqs = s.events.map(e => e.seq);
+  expect(seqs).toEqual(seqs.map((_, i) => i + 1));
+  expect(s.events[0]?.type).toBe('session.started');
+  expect(s.events.filter(e => e.type === 'run.finished')).toHaveLength(1);
+  expect(s.events.at(-1)?.type).toBe('run.finished');
+  for (const line of s.rawLines) expect(Buffer.byteLength(line)).toBeLessThan(1_048_576);
+}
+// §16.2 golden rule: identical type sequence, every field equal, "<any>" matches anything, text trimmed.
+function normalize(actual: unknown, expected: unknown): unknown {
+  if (expected === '<any>') return '<any>';
+  if (typeof actual === 'string') return actual.trim();
+  if (Array.isArray(actual) && Array.isArray(expected)) return actual.map((v, i) => normalize(v, expected[i]));
+  if (actual && typeof actual === 'object' && expected && typeof expected === 'object') return Object.fromEntries(Object.entries(actual).map(([k, v]) => [k, normalize(v, (expected as Record<string, unknown>)[k])]));
+  return actual;
+}
+const trimmed = (v: unknown): unknown => (typeof v === 'string' ? v.trim() : Array.isArray(v) ? v.map(trimmed) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trimmed(x)])) : v);
+const RESUME_TOKEN = '01a22fe2-c093-7c83-b547-a6ee91a669df';
+const goldens: [string, Partial<StartParams>][] = [
+  ['ok_simple', {}], ['ok_tools', {}], ['auth_failed', {}], ['model_unavailable', { model: { id: 'gpt-6-luna' } }],
+  ['resume_turn2', { segment: 3, interaction: 'interactive', resume: { token: RESUME_TOKEN, input: { input_id: 'm-3', text: 'Use apply_patch to edit note.txt' }, usage_baseline: turn2Cumulative } }],
+  ['cancel_midtool', {}],
+];
+
+describe('Codex bridge process over the native stub', () => {
+  it.each(goldens)('RC-13 golden replay (native_recording): %s', async (name, overrides) => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    expect((await s.rpc('run.start', runStart(name, overrides))).result?.accepted).toBe(true);
+    if (name === 'cancel_midtool') { await s.waitForEvent(e => e.type === 'tool.call'); await s.rpc('run.cancel', { reason: 'supervisor', grace_s: 2 }); }
+    await finished(s);
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+    frames(s);
+    const expected = readFileSync(join(fixtures, name, 'expected.ndjson'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as RunnerEvent);
+    expect(s.events.map(e => e.type)).toEqual(expected.map(e => e.type));
+    expect(s.events.map((e, i) => normalize(e, expected[i]))).toEqual(trimmed(expected));
+  });
+
+  it('native argv, prompt on stdin, cwd and env allowlist as seen by the native process; the thread id is learned, not invented', async () => {
+    const log = join(scratch(), 'launch.log'), home = scratch();
+    const s = bridge({ stub: ['--stub-launch-log', log], env: { CODEX_HOME: '/elsewhere', OPENAI_API_KEY: 'k', MAC_ACCOUNT_HOME: home } });
+    await s.rpc('initialize', init);
+    const params = runStart('ok_simple', { prompt: { text: 'the task prompt', format: 'markdown' }, reasoning_effort: { effort: 'xhigh', native: 'xhigh' } });
+    const accepted = (await s.rpc('run.start', params)).result!;
+    expect(accepted).toEqual({ accepted: true, native_session_id: null });
+    const fin = await finished(s);
+    const entries = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { argv?: string[]; catalog?: string[]; prompt: string; cwd: string; env: string[] });
+    const launches = entries.filter(e => e.argv);
+    expect(launches).toHaveLength(1);
+    const entry = launches[0]!;
+    expect(entry.argv).toEqual(['exec', '--json', '--ignore-user-config', '--skip-git-repo-check', '-m', 'gpt-6-luna', '-c', 'model_reasoning_effort="xhigh"',
+      '-c', 'sandbox_mode="danger-full-access"', '-c', 'approval_policy="never"', '-']);
+    expect(entry.prompt).toBe('the task prompt');
+    expect(entry.cwd).toBe(params.workspace.cwd);
+    expect(entry.env).toEqual(expect.arrayContaining(['CODEX_HOME', 'MAC_RUN_ID', 'MAC_ARTIFACTS_DIR', 'TMPDIR', 'MAC_CONFORMANCE_SCENARIO', 'PATH']));
+    for (const hidden of ['MAC_CONFORMANCE', 'MAC_CONFORMANCE_NATIVE_CMD', 'MAC_SESSION_KIND', 'MAC_ACCOUNT_HOME', 'OPENAI_API_KEY']) expect(entry.env).not.toContain(hidden);
+    // The catalog behind validation was read with the account's CODEX_HOME.
+    expect(entries.find(e => e.catalog)).toMatchObject({ catalog: ['debug', 'models'], env: expect.arrayContaining(['CODEX_HOME']) });
+    expect(fin.native_session_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(s.events[0]!.data.native_session_id).toBe(fin.native_session_id);
+    expect(fin).toMatchObject({ outcome: 'completed', reasoning_effort: { requested: 'xhigh', requested_native: 'xhigh', effective: null } });
+  });
+
+  it('resume segment: exec resume <thread id>, the input text as prompt, and awaiting_input with the same token', async () => {
+    const log = join(scratch(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log] });
+    await s.rpc('initialize', init);
+    const accepted = await s.rpc('run.start', runStart(undefined, { segment: 3, interaction: 'interactive',
+      resume: { token: RESUME_TOKEN, input: { input_id: 'msg-7', text: 'second turn' }, usage_baseline: turn2Cumulative } }));
+    expect(accepted.result).toEqual({ accepted: true, native_session_id: RESUME_TOKEN });
+    const fin = await finished(s);
+    const entry = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { argv?: string[]; prompt: string }).find(e => e.argv)!;
+    expect(entry.argv!.slice(0, 2)).toEqual(['exec', 'resume']);
+    expect(entry.argv!.slice(-2)).toEqual([RESUME_TOKEN, '-']);
+    expect(entry.prompt).toBe('second turn');
+    expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: RESUME_TOKEN, native_session_id: RESUME_TOKEN,
+      usage: { input_tokens: 55837, completeness: 'exact', basis: { native_scope: 'session' } } });
+  });
+
+  it('RC-28: run.cancel kills a native that ignores SIGTERM inside the grace period, exits 0 on its own, and leaves the group empty', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_ignored'));
+    await s.waitForEvent(e => e.type === 'tool.call');
+    // Input arrives as a new resume segment, never on this process's stdin.
+    expect((await s.rpc('run.input', { input_id: 'x', text: 'y' })).error?.code).toBe(-32004);
+    expect((await s.rpc('run.complete', {})).error?.code).toBe(-32004);
+    const t0 = Date.now();
+    expect((await s.rpc('run.cancel', { reason: 'supervisor', grace_s: 2 })).result).toEqual({ accepted: true });
+    const fin = await finished(s);
+    // §9.5: after run.cancel the endpoint reports and exits 0 by itself; the host does not close stdin.
+    expect((await s.waitForExit()).code).toBe(0);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(fin).toMatchObject({ outcome: 'cancelled', error: null, work_started: true, native_exit: { code: null, signal: 'SIGKILL' }, usage: { completeness: 'unknown' } });
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+  });
+
+  it('RC-27/RC-36: SIGTERM to the bridge is the same cancellation; codex exits 0 on SIGTERM and the run is still cancelled', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_midtool'));
+    await s.waitForEvent(e => e.type === 'tool.call');
+    s.kill('SIGTERM');
+    expect((await s.waitForExit()).code).toBe(0);
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+    expect(s.events.at(-1)!.data).toMatchObject({ outcome: 'cancelled', error: null, native_exit: { code: 0, signal: null } });
+  });
+
+  it('RC-30: stdin EOF mid-run cancels the native and exits within the grace period', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_ignored'));
+    await s.waitForEvent(e => e.type === 'tool.call');
+    s.closeStdin();
+    expect((await s.waitForExit(12_000)).code).toBe(0);
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+    expect(s.events.at(-1)!.data).toMatchObject({ outcome: 'cancelled' });
+  }, 20_000);
+
+  it('RC-29: grandchildren the native leaves behind, in-group or setsid-detached, are gone when the bridge exits', async () => {
+    const log = join(scratch(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log] });
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('orphan_attempt'));
+    expect((await finished(s)).outcome).toBe('completed');
+    s.closeStdin();
+    await s.waitForExit();
+    const orphans = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { orphan?: number; detached?: boolean }).filter(e => e.orphan);
+    expect(orphans.map(o => o.detached)).toEqual([false, true]);
+    await until(() => orphans.every(o => { const p = processInfo(o.orphan!); return !p || p.state === 'Z'; }), 2_000);
+    expect(s.isGroupAlive()).toBe(false);
+  });
+
+  it('RC-41: with MAC_RAW_FD=3 the native bytes go to fd 3 only; stdout carries protocol lines only', async () => {
+    const d = scratch();
+    const child = spawn(process.execPath, [BRIDGE, '--codex-bin', '/nonexistent/codex'], { detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      env: { PATH: process.env.PATH!, MAC_CONFORMANCE: '1', MAC_RAW_FD: '3', MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB) } });
+    const rawBytes: Buffer[] = [], out: string[] = [];
+    let stderr = '';
+    (child.stdio[3] as NodeJS.ReadableStream).on('data', (c: Buffer) => rawBytes.push(c));
+    child.stderr!.on('data', (c: Buffer) => { stderr += c.toString(); });
+    createInterface({ input: child.stdout! }).on('line', l => out.push(l));
+    const exit = new Promise<number | null>(r => child.once('exit', code => r(code)));
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: init })}\n`);
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'run.start', params: runStart('ok_tools', { workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } }) })}\n`);
+    await until(() => out.some(l => l.includes('"run.finished"')));
+    child.stdin!.end();
+    expect(await exit).toBe(0);
+    const fin = (JSON.parse(out.find(l => l.includes('"run.finished"'))!) as { params: { data: Finished } }).params.data;
+    const native = readFileSync(join(fixtures, 'ok_tools', 'native.stdout'), 'utf8').split('<session-id>').join(fin.native_session_id!).split('<cwd>').join(d);
+    expect(Buffer.concat(rawBytes).toString('utf8')).toBe(native);
+    for (const line of out) expect((JSON.parse(line) as { jsonrpc: string }).jsonrpc).toBe('2.0');
+    expect(stderr).toBe('');
+  });
+
+  it('RC-10: probe auth is answered by `codex login status`, never billable; other levels are refused', async () => {
+    const ok = bridge();
+    await ok.rpc('initialize', { ...init, session_kind: 'control' });
+    expect((await ok.rpc('probe', { level: 'auth' })).result).toMatchObject({ level: 'auth', status: 'ok', billable: false, observed: null,
+      components: [{ id: 'auth', status: 'ok', detail: 'Logged in using ChatGPT', error: null }] });
+    expect((await ok.rpc('probe', { level: 'minimal' })).error).toMatchObject({ code: -32005, data: { violations: [{ rule: 'PROBE_LEVEL_UNSUPPORTED' }] } });
+    const out = bridge({ stub: ['--stub-auth', 'logged_out'] });
+    await out.rpc('initialize', { ...init, session_kind: 'control' });
+    expect((await out.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'failed', billable: false,
+      components: [{ id: 'auth', status: 'failed', error: { code: 'auth_failed', category: 'auth', scope: 'account', native: { excerpt: 'Not logged in' }, evidence: { classified_by: 'text_pattern' } } }] });
+    const garbled = bridge({ stub: ['--stub-auth', 'garbled'] });
+    await garbled.rpc('initialize', { ...init, session_kind: 'control' });
+    expect((await garbled.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'failed',
+      components: [{ id: 'auth', status: 'unknown', error: { code: 'runner_internal', native: { code: '139' }, evidence: { classified_by: 'exit_code' } } }] });
+    expect(ok.events).toHaveLength(0);
+  });
+
+  it('capabilities follow the account catalog; with no catalog every model is unknown and nothing launches', async () => {
+    const ctrl = bridge({ stub: ['--stub-catalog', 'bundled'], env: { MAC_SESSION_KIND: 'control' }, args: ['--tier', 'gpt-5.5=mid'] });
+    await ctrl.rpc('initialize', { ...init, session_kind: 'control' });
+    const caps = (await ctrl.rpc('capabilities')).result as Record<string, any>;
+    expect(caps.models.map((m: { id: string }) => m.id)).toContain('gpt-5.5');
+    expect(caps.catalog).toMatchObject({ source: 'native_query', fetched_at: expect.any(String) });
+    const log = join(scratch(), 'launch.log');
+    const none = bridge({ stub: ['--stub-catalog', 'none', '--stub-launch-log', log] });
+    await none.rpc('initialize', init);
+    expect((await none.rpc('capabilities')).result).toMatchObject({ models: [], catalog: { source: 'native_query', fetched_at: null, note: expect.stringContaining('codex debug models') } });
+    expect((await none.rpc('validate', { start: runStart('ok_simple') })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
+    expect((await none.rpc('run.start', runStart('ok_simple'))).error?.code).toBe(-32005);
+    expect(none.events).toHaveLength(0);
+    expect(existsSync(log)).toBe(false);
+  });
+
+  it('bridge flags are strict: an unknown flag or a bad tier exits 64 before serving', async () => {
+    for (const args of [['--bogus'], ['--tier', 'gpt-5.5'], ['--tier', 'gpt-5.5=huge']]) {
+      const s = bridge({ args });
+      expect((await s.waitForExit()).code).toBe(64);
+      expect(s.getStderr()).toContain('not_implemented');
+    }
+  });
+
+  it('RC-03: a control session refuses every run.* method with -32601 and never launches the native', async () => {
+    const log = join(scratch(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log], env: { MAC_SESSION_KIND: 'control' } });
+    await s.rpc('initialize', { ...init, session_kind: 'control' });
+    for (const [method, params] of [['run.start', runStart('ok_simple')], ['run.input', { input_id: 'x', text: 'y' }], ['run.complete', {}],
+      ['run.cancel', { reason: 'supervisor', grace_s: 1 }]] as const) expect((await s.rpc(method, params)).error?.code).toBe(-32601);
+    expect(s.events).toHaveLength(0);
+    expect(existsSync(log) ? readFileSync(log, 'utf8') : '').not.toContain('"argv"');
+  });
+
+  it('without MAC_CONFORMANCE=1 the override is ignored: a missing native binary is a runner_internal failure before work', async () => {
+    const s = bridge({ conformance: false, env: { MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB) } });
+    expect((await s.rpc('initialize', init)).result?.runner).toMatchObject({ id: 'codex', native_version: null });
+    // The missing binary also has no catalog, so validation already refuses the model; nothing is launched.
+    expect((await s.rpc('run.start', runStart(undefined))).error?.code).toBe(-32005);
+    expect(s.events).toHaveLength(0);
+  });
+
+  it('spawn failure stops the process-tree poll before the terminal event (D2C-01)', async () => {
+    // The 'close' that follows a failed spawn comes only after stdio is flushed, so the poll is counted from inside
+    // the bridge at the moment run.finished is written. The catalog comes from the stub; the launch itself fails
+    // because the workspace directory is gone, which spawn reports asynchronously without a pid.
+    const d = scratch(), log = join(d, 'intervals.json'), hook = join(d, 'intervals.cjs');
+    writeFileSync(hook, `const live = new Set(); let created = 0; const { setInterval: set, clearInterval: clear } = globalThis;
+globalThis.setInterval = (...args) => { const t = set(...args); live.add(t); created++; return t; };
+globalThis.clearInterval = t => { live.delete(t); clear(t); };
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => {
+  if (String(chunk).includes('"run.finished"')) require('node:fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify({ created, live: live.size }));
+  return write(chunk, ...rest);
+};\n`);
+    const s = createProcessSession(process.execPath, ['--require', hook, BRIDGE, '--mac-runner', '--codex-bin', '/nonexistent/codex'],
+      { MAC_SESSION_KIND: 'run', MAC_CONFORMANCE: '1', MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB) });
+    sessions.push(s);
+    await s.rpc('initialize', init);
+    const gone = join(d, 'removed-workspace');
+    await s.rpc('run.start', runStart(undefined, { workspace: { cwd: gone, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } }));
+    expect(await finished(s)).toMatchObject({ outcome: 'failed', work_started: false, error: { code: 'runner_internal', native: { excerpt: expect.stringContaining('ENOENT') } } });
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+    expect(JSON.parse(readFileSync(log, 'utf8'))).toEqual({ created: 1, live: 0 });
+  });
+
+  it('crash before any output and oversized native lines', async () => {
+    const crash = bridge({ stub: ['--stub-crash', '42'] });
+    await crash.rpc('initialize', init);
+    await crash.rpc('run.start', runStart('ok_simple'));
+    expect(await finished(crash)).toMatchObject({ outcome: 'failed', error: { code: 'runner_crash' }, native_exit: { code: 42, signal: null }, work_started: false });
+    frames(crash);
+    const large = bridge();
+    await large.rpc('initialize', init);
+    await large.rpc('run.start', runStart('large_output'));
+    expect((await finished(large)).outcome).toBe('completed');
+    frames(large);
+    expect(large.events.find(e => e.type === 'message')!.data.truncated).toBe(true);
+  });
+});
+
+// Real CLI, real account, billable (a small turn on the cheapest tier). Opt in with MAC_CODEX_LIVE=1;
+// MAC_CODEX_BIN, MAC_CODEX_LIVE_HOME (account CODEX_HOME) and MAC_CODEX_LIVE_MODEL are optional. The model is
+// taken from the live catalog's low tier unless given, so the test never depends on the local config.toml.
+const liveBin = process.env.MAC_CODEX_BIN ?? (spawnSync('sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).stdout.trim() || 'codex');
+describe.skipIf(process.env.MAC_CODEX_LIVE !== '1')('Codex bridge live smoke (RC-44/45/46, manual)', () => {
+  it('drives the real codex CLI through one autonomous run and one resumed interactive turn', async () => {
+    const env: Record<string, string> = { MAC_CONFORMANCE: '0', ...(process.env.MAC_CODEX_LIVE_HOME ? { MAC_ACCOUNT_HOME: process.env.MAC_CODEX_LIVE_HOME } : {}) };
+    const ctrl = createProcessSession(process.execPath, [BRIDGE, '--codex-bin', liveBin], { ...env, MAC_SESSION_KIND: 'control' });
+    sessions.push(ctrl);
+    const hello = await ctrl.rpc('initialize', { ...init, session_kind: 'control', conformance: false });
+    expect((hello.result!.runner as { native_version: string | null }).native_version).toMatch(/^\d+\.\d+\.\d+/);
+    expect((await ctrl.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'ok', billable: false });
+    const caps = (await ctrl.rpc('capabilities')).result as { models: { id: string; tier: string; efforts: { effort: string; native: string | null }[] }[] };
+    const model = caps.models.find(m => m.id === process.env.MAC_CODEX_LIVE_MODEL) ?? caps.models.find(m => m.tier === 'low')!;
+    expect(model).toBeDefined();
+    const low = model.efforts.find(e => e.effort === 'low') ?? model.efforts[0]!;
+    const d = scratch();
+    const workspace = { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] };
+    const first = createProcessSession(process.execPath, [BRIDGE, '--codex-bin', liveBin], { ...env, MAC_SESSION_KIND: 'run' });
+    sessions.push(first);
+    await first.rpc('initialize', { ...init, conformance: false });
+    await first.rpc('run.start', start({ model: { id: model.id }, reasoning_effort: low, interaction: 'interactive', workspace,
+      prompt: { text: 'Run the shell command `echo live-ok` and then reply with exactly the word: pong', format: 'markdown' } }));
+    const fin1 = await finished(first, 180_000);
+    first.closeStdin();
+    expect((await first.waitForExit(15_000)).code).toBe(0);
+    frames(first);
+    expect(fin1).toMatchObject({ outcome: 'awaiting_input', work_started: true, model: { requested: model.id, effective: null, effective_source: 'unknown' },
+      reasoning_effort: { requested: low.effort, requested_native: low.native, effective: null, effective_source: 'unknown' }, usage: { completeness: 'exact', basis: { native_scope: 'session' } } });
+    expect(fin1.final_message).toMatch(/pong/i);
+    expect(first.events.some(e => e.type === 'tool.result' && e.data.exit_code === 0)).toBe(true);
+    const second = createProcessSession(process.execPath, [BRIDGE, '--codex-bin', liveBin], { ...env, MAC_SESSION_KIND: 'run' });
+    sessions.push(second);
+    await second.rpc('initialize', { ...init, conformance: false });
+    await second.rpc('run.start', start({ segment: 2, model: { id: model.id }, reasoning_effort: low, interaction: 'interactive', workspace,
+      prompt: { text: 'unused', format: 'markdown' }, resume: { token: fin1.resume_token!, input: { input_id: 'live-2', text: 'Reply with exactly the word: pong2' },
+        usage_baseline: fin1.usage.native_cumulative } }));
+    const fin2 = await finished(second, 180_000);
+    second.closeStdin();
+    expect((await second.waitForExit(15_000)).code).toBe(0);
+    expect(fin2).toMatchObject({ outcome: 'awaiting_input', native_session_id: fin1.resume_token, usage: { completeness: 'exact' } });
+    expect(fin2.final_message).toMatch(/pong2/i);
+    for (const k of ['input_tokens', 'output_tokens'] as const) {
+      expect(fin2.usage[k]).toBeGreaterThan(0);
+      expect(fin2.usage[k]!).toBeLessThan((fin2.usage.native_cumulative as Record<string, number>)[k]!);
+    }
+  }, 400_000);
 });

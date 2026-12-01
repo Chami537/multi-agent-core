@@ -6,8 +6,10 @@ import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { emptyUsage, type Finished, type StartParams, type Usage } from '../core/types.js';
 import { redact } from '../host/logs.js';
+import type { Emit, NativeExit, NativeTranslator } from './bridge.js';
 import { clip, errorObject, RpcError, strict, type ErrorObject, type Evidence, type Violation } from './claude-map.js';
 
+export type { NativeExit } from './bridge.js';
 export { RpcError } from './claude-map.js';
 export const runner = { id: 'codex', name: 'Codex CLI', impl_version: '0.1.0' } as const;
 export const graceS = 10;
@@ -205,9 +207,7 @@ function cumulative(u: Record<string, unknown>): Cumulative {
 
 const knownItems = new Set(['agent_message', 'reasoning', 'command_execution', 'file_change', 'error']);
 export interface TranslatorOptions { start: StartParams; nativeVersion: string | null; now?: () => number }
-export interface NativeExit { code: number | null; signal: string | null; cancelled: boolean; spawnError: string | null; stderr: string }
-type Emit = (type: string, data: Record<string, unknown>) => void;
-export class Translator {
+export class Translator implements NativeTranslator {
   started = false; workStarted = false; turns = 0; sessionId: string | null;
   private calls = new Map<string, number>(); private receipt: Cumulative | null = null;
   private lastTurn: 'completed' | 'failed' | null = null; private failure: string | null = null; private lastText: string | null = null;
