@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"<session-id>"}
+{"type":"turn.started"}
+{"type":"brand.new_event","detail":1}
+not json at all
+{"type":"item.completed","item":{"id":"item_9","type":"mystery_item","payload":1}}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"pong"}}
+{"type":"turn.completed","usage":{"input_tokens":16822,"cached_input_tokens":11520,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}

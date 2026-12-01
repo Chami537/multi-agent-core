@@ -1,0 +1,15 @@
+{
+  "steps": [
+    {
+      "op": "replay"
+    },
+    {
+      "op": "stderr",
+      "text": "boom\n"
+    },
+    {
+      "op": "kill",
+      "signal": "SIGKILL"
+    }
+  ]
+}

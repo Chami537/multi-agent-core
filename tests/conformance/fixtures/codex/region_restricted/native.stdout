@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"<session-id>"}
+{"type":"turn.started"}
+{"type":"error","message":"{\"type\":\"error\",\"status\":403,\"error\":{\"type\":\"request_forbidden\",\"message\":\"Country, region, or territory not supported\",\"code\":\"unsupported_country_region_territory\"}}"}
+{"type":"turn.failed","error":{"message":"{\"type\":\"error\",\"status\":403,\"error\":{\"type\":\"request_forbidden\",\"message\":\"Country, region, or territory not supported\",\"code\":\"unsupported_country_region_territory\"}}"}}

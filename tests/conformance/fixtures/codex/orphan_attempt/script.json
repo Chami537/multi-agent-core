@@ -1,0 +1,18 @@
+{
+  "steps": [
+    {
+      "op": "spawn_orphan"
+    },
+    {
+      "op": "spawn_orphan",
+      "detached": true
+    },
+    {
+      "op": "replay"
+    },
+    {
+      "op": "exit",
+      "code": 0
+    }
+  ]
+}
