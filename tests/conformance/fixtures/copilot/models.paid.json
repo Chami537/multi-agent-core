@@ -1,0 +1,35 @@
+{
+  "models": [
+    { "id": "gpt-6-luna", "name": "GPT-6 Luna", "vendor": "OpenAI", "policy": { "state": "enabled", "terms": "" },
+      "capabilities": { "supports": { "vision": true, "reasoningEffort": true }, "limits": { "max_prompt_tokens": 272000, "max_context_window_tokens": 1000000 } },
+      "billing": { "multiplier": 0.1 }, "supportedReasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"], "defaultReasoningEffort": "medium",
+      "modelPickerCategory": "lightweight", "modelPickerPriceCategory": "low" },
+    { "id": "claude-sonnet-5.5", "name": "Claude Sonnet 5.5", "vendor": "Anthropic", "policy": { "state": "enabled", "terms": "" },
+      "capabilities": { "supports": { "vision": true, "reasoningEffort": true }, "limits": { "max_prompt_tokens": 200000 } },
+      "billing": { "multiplier": 1 }, "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"], "defaultReasoningEffort": "high",
+      "modelPickerCategory": "versatile", "modelPickerPriceCategory": "medium" },
+    { "id": "claude-opus-5.5", "name": "Claude Opus 5.5", "vendor": "Anthropic", "policy": { "state": "enabled", "terms": "" },
+      "capabilities": { "supports": { "vision": true, "reasoningEffort": true }, "limits": { "max_prompt_tokens": 200000 } },
+      "billing": { "multiplier": 2 }, "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+      "modelPickerCategory": "powerful", "modelPickerPriceCategory": "high" },
+    { "id": "gpt-4.1", "name": "GPT-4.1", "vendor": "Azure OpenAI", "policy": { "state": "enabled", "terms": "" },
+      "capabilities": { "supports": { "vision": true }, "limits": { "max_prompt_tokens": 64000 } },
+      "billing": { "multiplier": 0 }, "modelPickerCategory": "versatile", "modelPickerPriceCategory": "medium" },
+    { "id": "claude-fable-5.2", "name": "Claude Fable 5.2", "vendor": "Anthropic", "policy": { "state": "disabled", "terms": "Enable access to Claude Fable 5.2." },
+      "capabilities": { "supports": { "vision": true, "reasoningEffort": true }, "limits": { "max_prompt_tokens": 200000 } },
+      "billing": { "multiplier": 5 }, "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"], "defaultReasoningEffort": "high",
+      "modelPickerCategory": "powerful", "modelPickerPriceCategory": "very_high" },
+    { "id": "mai-code-2-flash", "name": "MAI Code 2 Flash", "vendor": "Microsoft", "policy": { "state": "enabled", "terms": "" },
+      "capabilities": { "supports": { "vision": true, "reasoningEffort": true }, "limits": { "max_prompt_tokens": 922000 } },
+      "billing": { "multiplier": 0.1 }, "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"], "defaultReasoningEffort": "medium" }
+  ],
+  "auto": {
+    "defaultTier": "balance",
+    "tiers": [
+      { "id": "balance", "displayName": "Standard", "type": "auto", "fusionTier": "standard", "status": { "enabled": true, "pickerVisible": true } },
+      { "id": "hydrafusion", "displayName": "High", "type": "fusion", "fusionTier": "high", "status": { "enabled": true, "pickerVisible": true } },
+      { "id": "fast", "displayName": "Fast", "type": "auto", "status": { "enabled": true, "pickerVisible": false } }
+    ],
+    "providerId": "copilot"
+  }
+}

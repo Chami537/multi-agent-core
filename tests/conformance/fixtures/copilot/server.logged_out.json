@@ -1,0 +1,22 @@
+{
+  "connect": {
+    "result": {
+      "ok": true,
+      "protocolVersion": 4,
+      "version": "1.0.117",
+      "taskKinds": [
+        "agent",
+        "shell"
+      ]
+    }
+  },
+  "account.getCurrentAuth": {
+    "result": {}
+  },
+  "models.list": {
+    "error": {
+      "code": -32603,
+      "message": "Request models.list failed with message: Not authenticated. Please authenticate first."
+    }
+  }
+}

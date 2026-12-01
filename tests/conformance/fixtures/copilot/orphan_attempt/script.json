@@ -1,0 +1,1 @@
+{"steps":[{"op":"spawn_orphan","detached":false},{"op":"spawn_orphan","detached":true},{"op":"replay"}],"usage_fixture":"ok_simple"}

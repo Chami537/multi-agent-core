@@ -1,0 +1,1 @@
+{"steps":[{"op":"replay","to":15},{"op":"large_text","chars":400000},{"op":"large_tool_result","chars":200000},{"op":"replay","from":15}],"usage_fixture":"ok_simple"}
