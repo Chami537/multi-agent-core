@@ -287,12 +287,15 @@ export class Translator implements NativeTranslator {
     if (typeof u.conversation_id === 'string' && u.conversation_id && !this.sessionId) this.sessionId = u.conversation_id;
     if (kind === 'user_input') { this.turnBegan = true; return; }
     if (kind === 'agent_response' || kind === 'system_message') {
-      if (typeof u.text_delta === 'string') this.texts.set(index, (this.texts.get(index) ?? '') + u.text_delta);
+      // §13.4: the first assistant text is work, even if the native dies before the step's DONE.
+      if (typeof u.text_delta === 'string') {
+        this.texts.set(index, (this.texts.get(index) ?? '') + u.text_delta);
+        if (kind === 'agent_response' && u.text_delta.trim()) this.workStarted = true;
+      }
       if (!done || this.texts.get(index) === undefined && !(u.usage && typeof u.usage === 'object')) return;
       const body = this.texts.get(index);
       this.texts.delete(index);
       if (body?.trim()) {
-        this.workStarted = this.workStarted || kind === 'agent_response';
         if (kind === 'agent_response') this.lastText = body;
         const { text: clipped, truncated } = clip(body, 262144);
         this.emit('message', { role: kind === 'agent_response' ? 'assistant' : 'system', text: clipped, truncated, final: false });

@@ -271,6 +271,12 @@ describe('Antigravity bridge mapping: stream edge cases', () => {
     const crash = translate(okTools.slice(0, 5), { exit: { code: 2, stderr: 'panic: boom\n' } }).fin;
     expect(crash).toMatchObject({ outcome: 'failed', work_started: true, error: { code: 'runner_crash', native: { code: '2', excerpt: 'panic: boom' }, evidence: { classified_by: 'exit_code' } } });
     expect(crash.usage).toMatchObject({ input_tokens: 10031, completeness: 'partial', basis: segmentBasis });
+    // §13.4: the first assistant text is work, though its step never reached DONE.
+    const afterText = translate(nativeLines('ok_simple').slice(0, 3), { exit: { code: 42 } }).fin;
+    expect(afterText).toMatchObject({ outcome: 'failed', work_started: true, error: { code: 'runner_crash' }, steps: 0 });
+    expect(translate(nativeLines('ok_simple').slice(0, 2), { exit: { code: 42 } }).fin.work_started).toBe(false);
+    const blank = nativeLines('ok_simple')[2]!.replace('"text_delta":"pong"', '"text_delta":"\\n"');
+    expect(translate([...nativeLines('ok_simple').slice(0, 2), blank], { exit: { code: 42 } }).fin.work_started).toBe(false);
     const never = translate([], { exit: { code: null, spawnError: 'spawn agy ENOENT' } }).fin;
     expect(never).toMatchObject({ outcome: 'failed', work_started: false, error: { code: 'runner_internal', message: 'cannot start native tool: spawn agy ENOENT' } });
     expect(never.usage).toMatchObject({ input_tokens: null, completeness: 'unknown' });
@@ -608,6 +614,12 @@ describe('Antigravity bridge process over the native stub', () => {
     await crash.rpc('run.start', runStart('ok_simple'));
     expect(await finished(crash)).toMatchObject({ outcome: 'failed', error: { code: 'runner_crash' }, native_exit: { code: 42, signal: null }, work_started: false });
     frames(crash);
+    // RC-24/25 (review probe ACTIVE_text_then_crash): assistant text, then a crash before its step's DONE.
+    const midText = bridge();
+    await midText.rpc('initialize', init);
+    await midText.rpc('run.start', runStart({ fixture: 'ok_simple', steps: [{ op: 'replay', from: 0, to: 3 }, { op: 'exit', code: 42 }] }));
+    expect(await finished(midText)).toMatchObject({ outcome: 'failed', error: { code: 'runner_crash' }, native_exit: { code: 42, signal: null }, work_started: true });
+    frames(midText);
     const large = bridge();
     await large.rpc('initialize', init);
     await large.rpc('run.start', runStart('large_output'));
