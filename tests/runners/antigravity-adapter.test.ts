@@ -203,7 +203,8 @@ describe('Antigravity bridge mapping: native recordings (agy 1.5.20)', () => {
     const { events, fin } = translate(lines, { start: resumeStart(turn1Cumulative) });
     expect(types(events).slice(0, 3)).toEqual(['session.started', 'usage', 'tool.call']);
     expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: SID, native_session_id: SID, steps: 3, turns: 1 });
-    expect(fin.usage).toEqual({ input_tokens: 6777, output_tokens: 223, cache_read_tokens: 27007, cache_write_tokens: null, extra: { thinking_tokens: 109 }, completeness: 'exact',
+    // §11.1 rule 4 to the letter: cache_write_tokens is null on both sides, so the receipt is unknown though the other three subtract.
+    expect(fin.usage).toEqual({ input_tokens: 6777, output_tokens: 223, cache_read_tokens: 27007, cache_write_tokens: null, extra: { thinking_tokens: 109 }, completeness: 'unknown',
       native_cost_usd: null, steps: 3, turns: 1, basis: sessionBasis,
       native_cumulative: { input_tokens: 25777, output_tokens: 664, cache_read_tokens: 60259, cache_write_tokens: null, extra: { thinking_tokens: 351 } } });
     // The segment's own model calls add up to the same numbers.
@@ -448,7 +449,7 @@ describe('Antigravity bridge process over the native stub', () => {
     const run = launches(log).find(e => e.argv)!;
     expect(run.argv!.slice(-2)).toEqual(['--conversation', SID]);
     expect(run.prompt).toBe('second turn');
-    expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: SID, native_session_id: SID, usage: { input_tokens: 6777, completeness: 'exact', basis: { native_scope: 'session' } } });
+    expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: SID, native_session_id: SID, usage: { input_tokens: 6777, cache_write_tokens: null, completeness: 'unknown', basis: { native_scope: 'session' } } });
   });
 
   it('capabilities query the catalog once and leave a snapshot; validate reads only the snapshot and never queries the native', async () => {
@@ -690,7 +691,7 @@ describe.skipIf(process.env.MAC_AGY_LIVE !== '1')('Antigravity bridge live smoke
     expect(first.fin.usage.input_tokens).toBe(streamed.input_tokens);
     const second = await turn({ ...base, segment: 2, prompt: { text: 'unused', format: 'markdown' },
       resume: { token: first.fin.resume_token!, input: { input_id: 'live-2', text: 'Reply with the single word: resumed' }, usage_baseline: first.fin.usage.native_cumulative } });
-    expect(second.fin).toMatchObject({ outcome: 'awaiting_input', resume_token: first.fin.resume_token, usage: { completeness: 'exact' } });
+    expect(second.fin).toMatchObject({ outcome: 'awaiting_input', resume_token: first.fin.resume_token, usage: { cache_write_tokens: null, completeness: 'unknown' } });
     expect(String(second.fin.final_message).toLowerCase()).toContain('resumed');
     const cum1 = first.fin.usage.native_cumulative as Record<string, number>, cum2 = second.fin.usage.native_cumulative as Record<string, number>;
     expect(second.fin.usage.input_tokens).toBe(cum2.input_tokens! - cum1.input_tokens!);

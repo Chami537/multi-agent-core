@@ -74,7 +74,8 @@ describe(`${SUITE}: bridge-honest variants`, () => {
     expect(first.fin.resume_token).toBe(first.fin.native_session_id);
     expect(first.fin.resume_token).toMatch(/^[0-9a-f-]{36}$/);
     const cases = [
-      { label: 'valid_baseline', baseline: turn1Cumulative, session: null, input: 6777, output: 223, completeness: 'exact', reset: undefined },
+      // The three reported counters subtract; cache_write_tokens is null on both sides, so §11.1 rule 4 makes it unknown.
+      { label: 'valid_baseline', baseline: turn1Cumulative, session: null, input: 6777, output: 223, completeness: 'unknown', reset: undefined },
       { label: 'missing_baseline', baseline: null, session: null, input: null, output: null, completeness: 'unknown', reset: undefined },
       { label: 'counter_reset', baseline: { ...turn1Cumulative, input_tokens: 999_999, output_tokens: 999_999 }, session: null, input: null, output: null, completeness: 'unknown',
         reset: ['input_tokens', 'output_tokens'] },

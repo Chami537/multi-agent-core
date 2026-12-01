@@ -111,6 +111,7 @@ stdin 是一行 `{"event":"user","message":{"role":"user","content":"<prompt 或
   `--conversation` 续接时是整个会话的累计（`resume_turn2`：25777 = 19000 + 本段 6777），`num_turns`、`duration_seconds` 也跨段累计。
   所以 `basis.native_scope` 为 `session`，`native_cumulative` 给出原值；新会话（`resume` 为 `null`）直接取累计值，续接段按 §11.1 规则 4 计算「本段 = 累计 − `usage_baseline`」：
   基线为 `null`、某项缺失、计数回退（列入 `extra.usage_reset`）或会话 ID 与 token 不同，相应项为 `null`、`completeness: unknown`，从不出现负数。
+  `cache_write_tokens` 两侧恒为 `null`，所以续接段回执总是 `unknown`（三项差值照常给出，见已知偏差 4）。
   实测本段的差值与本段流式快照之和完全相等，所以回执不会小于最后一条 `usage` 事件（规则 5）。
 - **取消**：agy 收到 SIGTERM 会写出带累计用量的 `result`，回执照上计算，`completeness: partial`。原生在写出 `result` 之前被 SIGKILL 时没有累计值可用，
   回执就是本段流式快照之和（`segment` 口径、`partial`），而不是 0 或 `null`。
@@ -192,7 +193,9 @@ MAC_AGY_LIVE=1 [MAC_AGY_BIN=<agy>] [MAC_AGY_LIVE_GEMINI=<账号的 .gemini 目�
    `GIT_CONFIG_*` 注入（已在白名单中），账号目录中不要放与 agent 无关的凭证。
 3. **流式快照与回执的口径不同**：流式 `usage` 为 `segment` 口径（逐次调用之和），回执为 `session` 口径（`result.usage` 减基线）。续接段基线缺失时回执四项为 `null`、
    `unknown`，而此前的流式快照有数值——规则 4 要求如此，规则 5「回执不小于最后一条 usage」对 `null` 无从比较。宿主以回执为准。
-4. **`cache_write_tokens` 恒为 `null`** 且不在 `usage.fields` 中；规则 4 的「某项缺失则 `unknown`」只对声明的三项判断，否则每个续接段都会因这一项变成 `unknown`。
+4. **续接段回执恒为 `unknown`**：`cache_write_tokens` 恒为 `null` 且不在 `usage.fields` 中，而 §11.1 规则 4 对四项一律要求「当前值或基线为 `null` 时 `completeness: unknown`」，
+   协议没有按 `usage.fields` 豁免的条款，桥按字面执行（与 Codex 桥相同）。所以续接段即使输入、输出、缓存读取三项都减得干净，回执也是 `unknown`；三项差值照常给出，
+   `cache_write_tokens` 为 `null`。宿主若要据此记账，应读三项原值而不是 `completeness`。若要让「原生不提供、未声明的计数」不影响 `completeness`，须先修订协议（规则 4 增加例外），桥再跟进。
 5. **会话建立前失败的零用量记为 `exact`**：原生 `result` 明确给出零计数且 `conversation_id` 为空，桥把它当作「本段没有模型调用」的精确回执，而不是 `unknown`。
 6. **tier 是判断而非原生证据**：原生目录没有档次信息，`gemini-*-hydrogen → high` 需主管确认；实例配置可覆盖。
 7. **`permission_blocked` 不会出现**：桥授予全部工具权限；print 模式下 agent 调用 `ask_question` 一类交互工具会怎样没有验证。

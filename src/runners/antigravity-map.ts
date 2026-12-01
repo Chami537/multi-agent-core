@@ -235,7 +235,7 @@ export function classify(message: string | null, stderr: string, at: number): Er
 
 type Counter = 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'cache_write_tokens';
 const counters: Counter[] = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'];
-// agy never reports cache writes; that counter is null by declaration, not missing.
+// agy never reports cache writes; the streamed sums cover the other three.
 const reported: Counter[] = ['input_tokens', 'output_tokens', 'cache_read_tokens'];
 interface Counts extends Record<Counter, number | null> { extra: Record<string, number> }
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
@@ -377,7 +377,9 @@ export class Translator implements NativeTranslator {
     if (!base || this.sessionId !== resume.token) { usage.completeness = 'unknown'; return usage; }
     const reset: string[] = [];
     let missing = false;
-    for (const k of reported) {
+    // All four counters, as rule 4 says: cache_write_tokens is always null here, so a resumed receipt is unknown
+    // even when the three reported counters subtract cleanly (docs/antigravity-bridge.md, known deviations).
+    for (const k of counters) {
       const cur = r[k], prev = num(base[k]);
       if (cur === null || prev === null) { missing = true; continue; }
       if (cur < prev) { reset.push(k); continue; }
