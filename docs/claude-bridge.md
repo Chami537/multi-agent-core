@@ -1,6 +1,7 @@
 # Claude Code 桥（D2c）
 
-Runner Protocol 0.2 的 Claude Code 适配器：`dist/runners/claude.js`（源码 `src/runners/claude.ts` 进程与信号，`src/runners/claude-map.ts` 纯翻译）。
+Runner Protocol 0.2 的 Claude Code 适配器：`dist/runners/claude.js`（源码 `src/runners/claude.ts` 驱动，`src/runners/claude-map.ts` 纯翻译；
+进程、信号与会话层在 `src/runners/bridge.ts`，与 Codex 桥共用，Phase 2b 起从 `claude.ts` 迁出，行为不变、Claude 套件全部照旧通过）。
 每个运行会话驱动一个 `claude -p --output-format stream-json --verbose` 进程。下面每一项声明都以原生录制或原生二进制为证据，
 录制样本见 [`tests/conformance/fixtures/claude/`](../tests/conformance/fixtures/claude/INDEX.md)（Claude Code 2.1.310，2026-11-30）。
 本文是附录 B「Claude Code」一列的实现核实结果。

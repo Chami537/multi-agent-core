@@ -1,7 +1,7 @@
-// Process half of a native-CLI bridge (Runner Protocol 0.2, stdio binding), shared by bridges that drive one
-// native process per run segment. It is the D2c Claude bridge's session handling made native-agnostic: one
-// process carries one session (control or run), §9.5 cancellation, the process-tree sweep, raw capture on fd 3,
-// and a terminal event even when the native never starts. The driver supplies everything native-specific.
+// Process half of a native-CLI bridge (Runner Protocol 0.2, stdio binding), shared by the bridges that drive one
+// native process per run segment: claude.ts and codex.ts. It is the D2c Claude bridge's session handling made
+// native-agnostic: one process carries one session (control or run), §9.5 cancellation, the process-tree sweep,
+// raw capture on fd 3, and a terminal event even when the native never starts. The driver supplies everything native-specific.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { readdirSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';

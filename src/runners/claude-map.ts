@@ -87,14 +87,6 @@ export function checkStart(input: Record<string, unknown>, env: NodeJS.ProcessEn
 }
 
 export interface BridgeOptions { claudeBin: string; permissionMode: string; passEnv: string[] }
-// Only the conformance suite may replace the native binary (§16.2); the JSON form carries stub options.
-export function nativeCommand(env: NodeJS.ProcessEnv, options: BridgeOptions): string[] {
-  const override = env.MAC_CONFORMANCE === '1' ? env.MAC_CONFORMANCE_NATIVE_CMD : undefined;
-  if (!override) return [options.claudeBin];
-  const parsed: unknown = override.trimStart().startsWith('[') ? JSON.parse(override) : [override];
-  if (!Array.isArray(parsed) || !parsed.length || parsed.some(a => typeof a !== 'string')) throw new Error('invalid MAC_CONFORMANCE_NATIVE_CMD');
-  return parsed as string[];
-}
 // The prompt travels on stdin: a 900 KiB prompt does not fit one argv string (MAX_ARG_STRLEN).
 export function nativeArgs(s: StartParams, sessionId: string, options: BridgeOptions): string[] {
   return ['-p', '--output-format', 'stream-json', '--verbose', '--model', s.model.id,

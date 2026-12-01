@@ -1,7 +1,7 @@
 # Codex CLI 桥（Phase 2b）
 
 Runner Protocol 0.2 的 Codex CLI 适配器：`dist/runners/codex.js`（源码 `src/runners/codex.ts` 驱动，`src/runners/codex-map.ts` 纯翻译，
-进程与会话层 `src/runners/bridge.ts` 与 D2c Claude 桥同构、但不含原生细节）。每个运行会话驱动一个 `codex exec --json` 进程。
+进程与会话层 `src/runners/bridge.ts` 与 Claude 桥共用、不含原生细节）。每个运行会话驱动一个 `codex exec --json` 进程。
 下面每一项声明都以原生录制或原生二进制为证据，录制样本见 [`tests/conformance/fixtures/codex/`](../tests/conformance/fixtures/codex/INDEX.md)
 （codex-cli 0.162.1，asuka，2026-12-01）。本文是附录 B「Codex」一列的实现核实结果。
 

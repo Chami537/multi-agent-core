@@ -520,6 +520,18 @@ process.stdout.write = (chunk, ...rest) => {
     expect(JSON.parse(readFileSync(log, 'utf8'))).toEqual({ created: 1, live: 0 });
   });
 
+  it('on the shared bridge.ts, a launch that cannot be prepared is refused at run.start, before accepted and before any event', async () => {
+    // A zero-length override passes validation but fails nativeCommand inside the driver's prepare.
+    const s = bridge({ env: { MAC_CONFORMANCE_NATIVE_CMD: '[]' } });
+    await s.rpc('initialize', init);
+    const reply = await s.rpc('run.start', runStart('ok_simple'));
+    expect(reply.error).toMatchObject({ code: -32603, message: expect.stringContaining('MAC_CONFORMANCE_NATIVE_CMD') });
+    expect(reply.result).toBeUndefined();
+    expect(s.events).toHaveLength(0);
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+  });
+
   it('crash before any output and oversized native lines', async () => {
     const crash = bridge({ stub: ['--stub-crash', '42'] });
     await crash.rpc('initialize', init);
