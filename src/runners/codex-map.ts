@@ -45,10 +45,13 @@ export function parseCatalog(stdout: string, options: BridgeOptions, fetchedAt: 
     const levels = Array.isArray(m.supported_reasoning_levels) ? (m.supported_reasoning_levels as { effort?: unknown }[]).map(l => l.effort).filter((e): e is string => typeof e === 'string') : [];
     for (const level of levels) if (!(ladder as readonly string[]).includes(level)) dropped.add(level);
     const supported = ladder.filter(l => levels.includes(l));
-    const upgrade = m.upgrade as { model?: unknown; retirement_at?: unknown } | null | undefined;
+    // Only what the catalog states: many upgrade entries name a target but no retirement date.
+    const upgrade = (m.upgrade && typeof m.upgrade === 'object' ? m.upgrade : {}) as { model?: unknown; retirement_at?: unknown };
+    const note = [typeof upgrade.retirement_at === 'string' && upgrade.retirement_at ? `retires ${upgrade.retirement_at}` : null,
+      typeof upgrade.model === 'string' && upgrade.model ? `native upgrade target ${upgrade.model}` : null].filter(Boolean).join('; ');
     models.push({ id, tier, efforts: [{ effort: 'default', native: null }, ...supported.map(l => ({ effort: l, native: l }))],
       default_effort: typeof m.default_reasoning_level === 'string' && (supported as string[]).includes(m.default_reasoning_level) ? m.default_reasoning_level : 'default',
-      note: upgrade && typeof upgrade === 'object' ? `retires ${String(upgrade.retirement_at)}; native upgrade target ${String(upgrade.model)}` : null });
+      note: note || null });
   }
   const notes = [untiered.length ? `not offered (hidden or no tier): ${untiered.join(', ')}` : null,
     dropped.size ? `native efforts outside the ladder not offered: ${[...dropped].join(', ')}` : null].filter(Boolean);

@@ -266,6 +266,20 @@ describe('Codex bridge catalog: `codex debug models` (codex-cli 0.162.1)', () =>
     expect(tiered.models.find(m => m.id === 'gpt-6-luna')!.tier).toBe('mid');
   });
 
+  it('model notes say only what the upgrade entry states: no retirement date is ever printed as undefined', () => {
+    expect(account.models.find(m => m.id === 'gpt-5.6-terra')!.note).toBe('retires 2026-12-23T20:00:00Z; native upgrade target gpt-6.1-terra');
+    const bundled = parseCatalog(catalogText('bundled'), { ...options, tiers: { 'gpt-5.5': 'mid' } }, NOW);
+    // The bundled catalog's upgrade entries name a target without retirement_at.
+    expect(bundled.models.find(m => m.id === 'gpt-5.6-sol')!.note).toBe('native upgrade target gpt-6-sol');
+    expect(bundled.models.find(m => m.id === 'gpt-5.5')!.note).toBe('native upgrade target gpt-6-sol');
+    for (const m of [...account.models, ...bundled.models]) expect(m.note ?? '').not.toMatch(/undefined|null/);
+    const one = (upgrade: unknown) => parseCatalog(JSON.stringify({ models: [{ slug: 'x-luna', visibility: 'list', supported_reasoning_levels: [], upgrade }] }), options, NOW).models[0]!.note;
+    expect(one({ retirement_at: '2027-01-01T00:00:00Z' })).toBe('retires 2027-01-01T00:00:00Z');
+    expect(one({})).toBeNull();
+    expect(one(null)).toBeNull();
+    expect(one(undefined)).toBeNull();
+  });
+
   it('an unreadable catalog yields no models instead of an invented one', () => {
     for (const text of ['', 'not json', '{"models":"x"}']) {
       expect(parseCatalog(text, options, NOW)).toMatchObject({ ok: false, models: [], fetched_at: null });

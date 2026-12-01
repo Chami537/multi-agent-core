@@ -60,7 +60,7 @@ codex exec [resume] --json --ignore-user-config --skip-git-repo-check -m <model.
 - 目录不写死：每个会话第一次需要时运行 `codex debug models`（本地，约 60 ms），按账号的 `CODEX_HOME` 读取。已登录账号得到原生缓存的远端目录，
   空目录得到二进制内置目录，两者的模型集合不同（fixture 中 `catalog.account.json` 与 `catalog.bundled.json`），所以 `catalog.source` 是 `native_query`。
   查询失败时 `models` 为空、`catalog.note` 说明原因，validate 对任何模型报 `MODEL_UNKNOWN`，不编造目录。
-- 每个模型的 `efforts` 取自 `supported_reasoning_levels`，`default_effort` 取自 `default_reasoning_level`；`upgrade.retirement_at` 写入模型 `note`。
+- 每个模型的 `efforts` 取自 `supported_reasoning_levels`，`default_effort` 取自 `default_reasoning_level`；`upgrade` 中给出的 `retirement_at` 与升级目标写入模型 `note`，缺哪项就不写哪项（内置目录的升级项多数没有 `retirement_at`）。
 - 只提供 `visibility: list` 的模型；隐藏模型（`codex-auto-review`、`gpt-reserve` 等内部模型）只有用 `--tier` 登记后才提供。
 - **tier 是 runner 缺省档位（A1 中的 `tier_source: runner_default`）**，按模型家族给出：`*-astra`、`*-sol` 为 `high`，`*-terra` 为 `mid`，`*-luna` 为 `low`。
   依据是目录自身的描述（Astra「complex coding and professional work」，Sol「near-Astra performance」，Terra「balanced」，Luna「fast and affordable … easier tasks」）。
