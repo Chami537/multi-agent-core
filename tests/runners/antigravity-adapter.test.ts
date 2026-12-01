@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -617,4 +617,54 @@ describe('Antigravity bridge process over the native stub', () => {
     expect(large.events.find(e => e.type === 'tool.call')!.data).toMatchObject({ input: null, input_truncated: true });
     expect(String(large.events.find(e => e.type === 'tool.result')!.data.output_excerpt).length).toBeLessThanOrEqual(16_384);
   });
+});
+
+// Real CLI, real account, billable (two small turns at the lowest effort). Opt in with MAC_AGY_LIVE=1; MAC_AGY_BIN and
+// MAC_AGY_LIVE_GEMINI (the account's .gemini directory, default ~/.gemini) are optional. The account home is a temporary
+// directory whose .gemini links to the real one, so the catalog snapshot never lands in the real home.
+const liveBin = process.env.MAC_AGY_BIN ?? (spawnSync('sh', ['-c', 'command -v agy'], { encoding: 'utf8' }).stdout.trim() || 'agy');
+describe.skipIf(process.env.MAC_AGY_LIVE !== '1')('Antigravity bridge live smoke (RC-44/45/46/48, manual)', () => {
+  it('drives the real agy CLI through an interactive turn with a tool call into MAC_ARTIFACTS_DIR and one resumed turn', async () => {
+    const home = temp(), work = temp(), artifacts = temp();
+    symlinkSync(process.env.MAC_AGY_LIVE_GEMINI ?? join(homedir(), '.gemini'), join(home, '.gemini'));
+    const env = { MAC_CONFORMANCE: '0', MAC_ACCOUNT_HOME: home };
+    const ctrl = createProcessSession(process.execPath, [BRIDGE, '--agy-bin', liveBin], { ...env, MAC_SESSION_KIND: 'control' });
+    sessions.push(ctrl);
+    const hello = await ctrl.rpc('initialize', { ...control, conformance: false });
+    expect((hello.result!.runner as { native_version: string | null }).native_version).toMatch(/^\d+\.\d+\.\d+/);
+    expect((await ctrl.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'ok', billable: false });
+    // The real catalog is two remote queries (about 9 s): inside the 30 s capabilities limit, beyond the helper's 5 s rpc wait.
+    ctrl.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'capabilities', params: {} })}\n`);
+    await until(() => ctrl.rawLines.some(l => l.startsWith('{"jsonrpc":"2.0","id":99')), 30_000);
+    const caps = (JSON.parse(ctrl.rawLines.find(l => l.startsWith('{"jsonrpc":"2.0","id":99'))!) as { result: { models: { id: string; efforts: { effort: string; native: string | null }[] }[] } }).result;
+    const model = caps.models[0]!;
+    const effort = model.efforts.find(e => e.effort === 'low') ?? model.efforts[0]!;
+    const base = start({ model: { id: model.id }, reasoning_effort: effort, interaction: 'interactive',
+      workspace: { cwd: work, read_only: false, artifacts_dir: artifacts, scratch_dir: work, readonly_paths: [] } });
+    const turn = async (s: StartParams) => {
+      const r = createProcessSession(process.execPath, [BRIDGE, '--agy-bin', liveBin], { ...env, MAC_SESSION_KIND: 'run' });
+      sessions.push(r);
+      await r.rpc('initialize', { ...init, conformance: false });
+      expect((await r.rpc('run.start', s)).result?.accepted).toBe(true);
+      const fin = await finished(r, 180_000);
+      r.closeStdin();
+      expect((await r.waitForExit(15_000)).code).toBe(0);
+      frames(r);
+      return { r, fin };
+    };
+    const first = await turn({ ...base, prompt: { text: 'Use your shell tool to run exactly: echo smoke > "$MAC_ARTIFACTS_DIR/smoke.txt" — then reply with the single word: done', format: 'markdown' } });
+    expect(first.fin).toMatchObject({ outcome: 'awaiting_input', error: null, work_started: true, model: { effective: null } });
+    expect(first.r.events.some(e => e.type === 'tool.call' && e.data.kind === 'shell')).toBe(true);
+    expect(readFileSync(join(artifacts, 'smoke.txt'), 'utf8').trim()).toBe('smoke');
+    expect(first.fin.usage).toMatchObject({ completeness: 'exact', basis: { native_scope: 'session', source: 'result.usage' } });
+    const streamed = first.r.events.filter(e => e.type === 'usage').at(-1)!.data as unknown as Usage;
+    expect(first.fin.usage.input_tokens).toBe(streamed.input_tokens);
+    const second = await turn({ ...base, segment: 2, prompt: { text: 'unused', format: 'markdown' },
+      resume: { token: first.fin.resume_token!, input: { input_id: 'live-2', text: 'Reply with the single word: resumed' }, usage_baseline: first.fin.usage.native_cumulative } });
+    expect(second.fin).toMatchObject({ outcome: 'awaiting_input', resume_token: first.fin.resume_token, usage: { completeness: 'exact' } });
+    expect(String(second.fin.final_message).toLowerCase()).toContain('resumed');
+    const cum1 = first.fin.usage.native_cumulative as Record<string, number>, cum2 = second.fin.usage.native_cumulative as Record<string, number>;
+    expect(second.fin.usage.input_tokens).toBe(cum2.input_tokens! - cum1.input_tokens!);
+    expect(second.fin.usage.input_tokens).toBe((second.r.events.filter(e => e.type === 'usage').at(-1)!.data as unknown as Usage).input_tokens);
+  }, 400_000);
 });
