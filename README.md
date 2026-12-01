@@ -17,6 +17,12 @@ discovery, events, usage accounting, and conformance-checked runner integration.
   in offline fixture mode; evidence and limits are in
   [`docs/codex-bridge.md`](docs/codex-bridge.md).
 
+- The **Antigravity adapter (Phase 2b)**, `dist/runners/antigravity.js`, wraps `agy`
+  print mode with stream-json input and output (verified against agy 1.5.20) and
+  passes its Phase 1 conformance subset in offline fixture mode; evidence, known
+  deviations from Runner Protocol 0.2 and limits are in
+  [`docs/antigravity-bridge.md`](docs/antigravity-bridge.md).
+
 - **Phase 1 was conditionally accepted on 2026-11-28** after 279 tests passed.
 - The **Claude adapter (D2c)** is still pending; the Claude adapter must be
   delivered before Phase 2 begins or with the first Phase 2 batch.
@@ -129,7 +135,8 @@ docs/
   supervisor-protocol.md        Upstream supervisor HTTP/SSE protocol
   runner-protocol.md            Downstream runner JSON-RPC/NDJSON protocol
   phase2-entry-criteria.md      Phase 2 conformance entry conditions
-  claude-bridge.md, codex-bridge.md  Native evidence behind each real runner bridge
+  claude-bridge.md, codex-bridge.md, antigravity-bridge.md
+                                Native evidence behind each real runner bridge
 ```
 
 ## Design documents

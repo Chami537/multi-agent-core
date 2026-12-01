@@ -16,6 +16,22 @@ argv 与拉起真实 `agy` 时完全相同。
 | `auth_failed` | native_recording | `auth_failed`；RC-21、RC-24 |
 | `model_unavailable` | native_recording | `model_unavailable`（§13.2）；本地模型选择拒绝 |
 | `cancel_midtool` | native_recording（终止时序由替身复现） | `cancel_graceful`；RC-27 |
+| `quota_exhausted` | synthetic_fault | `quota_local_time_only` 的 AGY 对应（文本中没有可确定的 UTC 时刻）；RC-19 |
+| `rate_limited` | synthetic_fault | `rate_limited`；RC-20 |
+| `upstream_unavailable` | synthetic_fault | `upstream_unavailable`；RC-23 |
+| `region_restricted` | synthetic_fault（`error` 文本取自历史样本） | `region_restricted`；RC-51 |
+| `unknown_event` | synthetic_fault | `unknown_event`；RC-14 |
+| `large_output` | synthetic_fault | `large_output`；RC-32 |
+| `native_crash` | synthetic_fault | `native_crash`；RC-25 |
+| `orphan_attempt` | synthetic_fault | `orphan_attempt`；RC-29 |
+| `cancel_ignored` | synthetic_fault | `cancel_ignored`；RC-28 |
+
+有 golden（`expected.ndjson`，比对规则见 §16.2）的是六个原生录制场景，由 `tests/runners/antigravity-adapter.test.ts` 经真实桥进程回放比对；
+合成场景经真实桥进程回放，并与翻译层的结果逐类型比对。
+
+没有 `model_switched`/`model_unreported` 之分：print 模式的流根本不报告实际模型（`init.model` 只回显 `--model` 参数），每个场景都是「未回报」。
+没有 `max_turns`：print 模式没有步数上限参数。`gateway_unavailable` 只适用于声明了 gateway 组件的 runner。
+限额、限速、上游故障只有合成样本：真实账号上无法安全触发，agy 对它们的确切文本没有录到。
 
 ## 模型目录
 
