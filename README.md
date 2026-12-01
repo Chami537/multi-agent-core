@@ -23,6 +23,13 @@ discovery, events, usage accounting, and conformance-checked runner integration.
   deviations from Runner Protocol 0.2 and limits are in
   [`docs/antigravity-bridge.md`](docs/antigravity-bridge.md).
 
+- The **GitHub Copilot adapter (Phase 2b)**, `dist/runners/copilot.js`, wraps
+  `copilot` prompt mode (`--output-format json`) and SDK server mode
+  (`--headless --stdio`) (verified against copilot 1.0.117) and passes its
+  Phase 1 conformance subset in offline fixture mode; evidence, A1 tier/policy
+  notes, known deviations and limits are in
+  [`docs/copilot-bridge.md`](docs/copilot-bridge.md).
+
 - **Phase 1 was conditionally accepted on 2026-11-28** after 279 tests passed.
 - The **Claude adapter (D2c)** is still pending; the Claude adapter must be
   delivered before Phase 2 begins or with the first Phase 2 batch.
@@ -135,7 +142,7 @@ docs/
   supervisor-protocol.md        Upstream supervisor HTTP/SSE protocol
   runner-protocol.md            Downstream runner JSON-RPC/NDJSON protocol
   phase2-entry-criteria.md      Phase 2 conformance entry conditions
-  claude-bridge.md, codex-bridge.md, antigravity-bridge.md
+  claude-bridge.md, codex-bridge.md, antigravity-bridge.md, copilot-bridge.md
                                 Native evidence behind each real runner bridge
 ```
 
