@@ -102,7 +102,7 @@ stdin 是一行 `{"event":"user","message":{"role":"user","content":"<prompt 或
 
 结局：取消为 `cancelled`（即使 agy 写出了 `interrupted` 的 `result` 并以 1 退出）；`result.status` 为 `SUCCESS` 为 `completed`（交互 run 为 `awaiting_input`），即使退出码不为 0；
 `ERROR` 为 `failed` 并按 `result.error` 分类；没有 `result` 就退出为 `runner_crash`；原生无法启动为 `runner_internal`。
-`work_started` 在第一条助手消息或第一次工具调用之后为 `true`。
+`work_started` 在第一段非空助手正文（即使该步骤还没到 DONE、原生随后崩溃）或第一次工具调用之后为 `true`。
 
 ## 用量口径
 
@@ -170,7 +170,9 @@ AGY 特有场景（同一文件）：SIGTERM 后 agy 写出 `interrupted` 结果
 
 `tests/runners/antigravity-adapter.test.ts` 另外覆盖：目录折叠、缺省强度与 tier 规则，快照的读写与「validate 不查询原生」，六份原生录制经真实桥进程的 golden 比对（RC-13），
 九个合成故障经真实桥进程回放（RC-14、19、20、23、25、28、29、32、51），Google 状态名分类，原生看到的 argv、stdin 消息、cwd、`HOME` 与环境白名单，
-取消的三种触发方式与进程清退（RC-27–30），孙进程清理（RC-29），fd 3 原始输出（RC-41），probe（RC-10），拉起失败，以及默认跳过的真实冒烟测试：
+取消的三种触发方式与进程清退（RC-27–30），孙进程清理（RC-29），fd 3 原始输出（RC-41），probe（RC-10），拉起失败；
+以及 2026-12-01 审查（AGY-F01–F06）的回归用例：快照刷新失败与目录增减下 validate 与 `run.start` 的一致性（RC-08/09）、助手正文之后 DONE 之前崩溃（RC-24/25）、
+慢目录的总时限（RC-34）、首次调用后静默 31.5 秒的 30 秒快照边界（RC-37）、非法重置日期与续接段 `cache_write` 为 `null` 的回执。还有默认跳过的真实冒烟测试：
 
 ```sh
 MAC_AGY_LIVE=1 [MAC_AGY_BIN=<agy>] [MAC_AGY_LIVE_GEMINI=<账号的 .gemini 目录>] \
@@ -188,6 +190,17 @@ MAC_AGY_LIVE=1 [MAC_AGY_BIN=<agy>] [MAC_AGY_LIVE_GEMINI=<账号的 .gemini 目�
 - **RC-33 的第二半**：原生输出里符合已知令牌模式的金丝雀应当被脱敏，共享套件只验证了「环境中的秘密不被端点写出」，记为缺口。
 - **live 档**：RC-47（真实运行中取消与进程清退）与 autonomous 模式的真机验证尚未做；取消的原生行为只有一次手工录制（`cancel_midtool`）。
 - 真实 `capabilities` 约 9 秒（两次远端查询）：在 30 秒时限内，但超过一致性辅助函数 `rpc()` 的 5 秒等待，live smoke 为这一次调用单独等待；对真实原生跑 RC-34 时要注意。
+
+2026-12-01 审查列出、本轮未补的缺口（Phase 3 验收前补齐）：
+
+- **RC-35**：没有 `permission_prompt` 样本；print 模式下 `ask_question`、`ask_permission` 是否阻塞未验证（另见已知偏差 7）。
+- **RC-33**：环境金丝雀与 fd 3 白名单有覆盖；原生输出中已知令牌模式的脱敏未覆盖（同上）。
+- **RC-19/20/23/51**：远端错误只有合成样本；没有独立的本地时钟回放，`retry_after_s` 只有分类单测，达不到 Phase 3 的严格证据要求。
+- **RC-13**：六份原生 golden 有覆盖，但没有对所有事件 `data` 字段的通用严格 schema 校验。
+- **RC-28/29**：有宿主进程组与已追踪后代的清理证据；没有容器或 cgroup 清空的证明，也没有「快速脱离的孙进程」和「TERM 送达整个原生进程组」的断言（共享 `bridge.ts` 只向原生 pid 发 TERM）。
+- **RC-53**：缺运行期加载可执行代码的 artifact/解释器边界检查。
+- **RC-54**：两个账号只换了 `MAC_ACCOUNT_ID`，共用同一 home 和配置，没有证明配置不同的账号之间的不变量。
+- **RC-44–48（live）**：计费的真实冒烟只有作者自测记录，没有独立复验；本轮修改后（续接段回执改为 `unknown`、usage 重发、目录预算）也未重跑；RC-47 真实取消与 autonomous 模式仍未验证。
 
 ## 已知偏差（AGY 与 Runner Protocol 0.2 不完全契合处，未改协议）
 
