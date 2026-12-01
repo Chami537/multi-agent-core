@@ -154,7 +154,7 @@ export function serializeRun(run: Run, meta: RunMetadata, release: ReleaseState 
     policy: meta.policy,
     degraded: meta.degraded,
     waivers: meta.waivers,
-    review_of: null,
+    review_of: meta.review_of ?? null,
     continues: meta.continues,
     continued_by: meta.continued_by,
     lineage: meta.lineage,

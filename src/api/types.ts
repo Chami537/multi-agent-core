@@ -228,7 +228,8 @@ export interface RunMetadata {
   };
   model_record: ThreeStageValue;
   effort_record: EffortThreeStageValue;
-  review_of?: { run_id: string; sha: string };
+  review_of?: { run_id: string; sha: string | null };
+  review_of_sha_pinned?: boolean;
   tier_rationale: string;
   priority: number;
   critical: boolean;

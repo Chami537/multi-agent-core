@@ -83,4 +83,11 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
   policy.classes.forEach((c:any)=>c.effort.floor='medium');expect(api.reloadModelPolicy({...policy,version:3})).toBe(true);await rt.tick();expect((await get(second)).version).toBe(version);expect((await get(second)).continued_by).toEqual([]);
  });
 
+ it('Review dependency resolves SHA and becomes dispatchable after its subject completes',async()=>{
+  const reviewer=structuredClone(caps[0]);reviewer.id='reviewer';caps.push(reviewer);
+  const source=await create(scenario([{op:'complete'}]));const taskId=rt.store.get(source).taskId;
+  const response=await fetch(`${url}/v0/tasks/${taskId}/runs`,{method:'POST',headers:headers(),body:JSON.stringify({runs:[{role:'review',title:'review',instructions:prompt(scenario([{op:'complete'}])),runner:'reviewer',model:'@mid',reasoning_effort:'medium',task_class:'complex',tier_rationale:'review',review_of:{run_id:source},degrade:[{capability:'read_only',mode:'advisory',reason:'fake simulation'}]}]})});expect(response.status).toBe(201);const review=(await response.json() as any).runs[0];expect(review.state).toBe('blocked');
+  rt.start(source);await settled(source);const ready=await get(review.id);expect(ready.state).toBe('queued');expect(ready.review_of.sha).toBe(rt.store.get(source).workspaceHead);rt.start(review.id);expect(rt.store.get(review.id).state).toBe('running');await settled(review.id);
+ });
+
 });

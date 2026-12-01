@@ -164,4 +164,33 @@ describe('A1 API admission, policy snapshots and atomic journals',()=>{
     const invalid=await post('/v0/runs/batch-adjust',{...body,policy_override:null});expect(invalid.status).toBe(400);
   });
 
+  it('S-49(e): review class warnings have both directions, stable IDs and no subject mutation',async()=>{
+    const alternate=structuredClone(cfg.runners[0]);alternate.id='reviewer';cfg.runners.push(alternate);
+    const source=await create(spec({task_class:'standard'})),sourceId=source.body.runs[0].id;
+    const reviewSpec=spec({role:'review',runner:'reviewer',task_class:'mechanical',review_of:{run_id:sourceId},degrade:[{capability:'read_only',mode:'advisory',reason:'fake simulation'}]});
+    const validate=await post('/v0/runs/validate',{project_id:'p',level:'L2',runs:[reviewSpec]});expect(validate.status).toBe(200);expect(validate.body.warnings.find((w:any)=>w.rule==='REVIEW_CLASS_BELOW_SUBJECT')).toMatchObject({review_run_id:null,path:'runs[0].task_class'});
+    const review=await post(`/v0/tasks/${source.body.task.id}/runs`,{runs:[reviewSpec]});expect(review.status).toBe(201);const reviewId=review.body.runs[0].id;
+    expect(review.body.warnings.find((w:any)=>w.rule==='REVIEW_CLASS_BELOW_SUBJECT').review_run_id).toBe(reviewId);expect(review.body.runs[0].model_policy.policy_decision.warnings).toEqual(review.body.warnings.filter((w:any)=>w.rule==='REVIEW_CLASS_BELOW_SUBJECT'));
+    const before=await getRun(reviewId),raised=await patch(sourceId,{task_class:'expert'});expect(raised.status).toBe(200);expect(raised.body.model_policy.policy_decision.warnings[0].review_run_id).toBe(reviewId);expect(await getRun(reviewId)).toEqual(before);
+    const lowered=await patch(reviewId,{task_class:'mechanical'});expect(lowered.status).toBe(200);expect(lowered.body.model_policy.policy_decision.warnings[0].review_run_id).toBe(reviewId);
+  });
+  it('S-49(h): usage groups current task classes including legacy null and reworked dev counts',async()=>{
+    const a=await create(spec({task_class:'mechanical'})),b=await create(spec({task_class:'expert'})),c=await create();
+    rt.store.transaction(()=>{const id=c.body.runs[0].id,m=JSON.parse((rt.store.db.prepare('SELECT payload FROM api_runs WHERE id=?').get(id) as any).payload);delete m.model_policy;rt.store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(m),id);});
+    const r=await fetch(url+'/v0/usage?group_by=task_class',{headers:headers()});expect(r.status).toBe(200);const body=await r.json() as any;expect(body.group_by).toEqual(['task_class']);expect(body.rows.reduce((n:number,r:any)=>n+r.runs,0)).toBe(3);expect(body.rows.map((r:any)=>r.group.task_class)).toEqual(expect.arrayContaining(['mechanical','expert',null]));expect(body.rows.reduce((n:number,r:any)=>n+r.dev_runs,0)).toBe(3);
+    expect(a.status).toBe(201);expect(b.status).toBe(201);
+  });
+
+  it('§19.2: batch references bind warning IDs, and continue rehome checks the new subject class',async()=>{
+    const alternate=structuredClone(cfg.runners[0]);alternate.id='reviewer';cfg.runners.push(alternate);
+    const body={project_id:'p',title:'t',goal:'g',level:'L2',runs:[spec({ref:'source',task_class:'standard'}),spec({role:'review',runner:'reviewer',task_class:'standard',review_of:{run_id:'ref:source'},degrade:[{capability:'read_only',mode:'advisory',reason:'fake'}]})]};
+    const made=await post('/v0/tasks',body);expect(made.status).toBe(201);const source=made.body.runs[0],review=made.body.runs[1];expect(review.review_of.run_id).toBe(source.id);expect(review.state).toBe('blocked');
+    rt.store.transaction(()=>{const r=rt.store.get(source.id);r.state='paused';r.reason='supervisor_pause';rt.store.put(r);});
+    const next=await post(`/v0/runs/${source.id}/continue`,{mode:'resume',overrides:{task_class:'expert'},rehome_dependents:true});expect(next.status).toBe(201);expect(next.body.rehome.rehomed[0].run_id).toBe(review.id);expect(next.body.run.model_policy.policy_decision.warnings[0].review_run_id).toBe(review.id);
+    const after=await getRun(review.id);expect(after.review_of).toEqual({run_id:next.body.run.id,sha:null});expect(after.depends_on).toContain(next.body.run.id);expect(after.version).toBe(review.version+1);
+  });
+  it('§7.5: dependency cycles are rejected before a batch creates resources',async()=>{
+    const r=await post('/v0/tasks',{project_id:'p',title:'t',goal:'g',level:'L2',runs:[spec({ref:'a',depends_on:['ref:b']}),spec({ref:'b',depends_on:['ref:a']})]});expect(r.status).toBe(422);expect(r.body.error.violations.some((v:any)=>v.rule==='DEP_CYCLE')).toBe(true);expect(rt.store.list()).toHaveLength(0);
+  });
+
 });

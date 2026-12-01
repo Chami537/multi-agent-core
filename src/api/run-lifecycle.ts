@@ -144,6 +144,27 @@ export function configureRunLifecycle(params: {
     syncPausedApproval(store,run,meta,now);
     meta.ended_at = new Date(now).toISOString();
     store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta), run.id);
+    // Resolve implicit review dependencies in the same terminal transaction.
+    const dependents=store.db.prepare('SELECT payload FROM api_runs WHERE project_id=?').all(run.projectId) as {payload:string}[];
+    for(const row of dependents) {
+      const dm=JSON.parse(row.payload) as RunMetadata;
+      if(!dm.depends_on.includes(run.id)) continue;
+      const dependent=store.get(dm.id);if(dependent.segment>0||!['queued','blocked','held'].includes(dependent.state))continue;
+      const oldMeta=JSON.stringify(dm),from=dependent.state;
+      if(run.state==='done' && dm.review_of?.run_id===run.id && !dm.review_of_sha_pinned) {
+        dm.review_of.sha=run.workspaceHead;dm.base.sha=run.workspaceHead;
+      }
+      const depStates=dm.depends_on.map(id=>id===run.id?run.state:store.get(id).state);
+      const task=store.db.prepare('SELECT payload FROM api_tasks WHERE id=?').get(dm.task_id) as {payload:string};
+      const available=chooseDispatchTarget(dependent,dm,projectMap.get(dm.project_id)!,JSON.parse(task.payload).level,params.runners);
+      const to=depStates.every(s=>s==='done')?(available?'queued':'held'):'blocked';
+      if(to!==dependent.state) move(dependent,to,to==='blocked'?'dependency_failed':to==='held'?'no_legal_target':null,undefined,now);
+      else if(oldMeta!==JSON.stringify(dm))dependent.version++;
+      if(from!==to||oldMeta!==JSON.stringify(dm)) {
+        store.put(dependent);store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(dm),dm.id);
+        store.emit('run.updated',{version:dependent.version,changes:{review_of:dm.review_of,base:dm.base}},dependent,now);if(from!==to)stateEvent(store,dependent,from,now);
+      }
+    }
     if (run.state === 'interrupted') params.onInterrupted?.(run,meta,now);
     if (run.state !== 'done' || !run.workspaceHead || !meta.lineage || ['review', 'audit'].includes(run.role)) return;
     const rows = store.db.prepare('SELECT id, payload FROM api_runs WHERE task_id=?').all(run.taskId) as { id: string; payload: string }[];

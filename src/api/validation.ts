@@ -87,6 +87,7 @@ export function collectRunSpecUnknownFields(spec: Record<string, unknown>, prefi
   if (spec.context && typeof spec.context === 'object' && !Array.isArray(spec.context)) {
     unknown.push(...findUnknownFields(spec.context, CONTEXT_FIELDS, `${prefix}.context`));
   }
+  if (isPlainObject(spec.review_of)) unknown.push(...findUnknownFields(spec.review_of,['run_id','sha'],prefix?`${prefix}.review_of`:'review_of'));
   if (isPlainObject(spec.policy_override)) unknown.push(...findUnknownFields(spec.policy_override, ['bounds', 'override_reason'], prefix ? `${prefix}.policy_override` : 'policy_override'));
   return unknown;
 }
@@ -103,6 +104,7 @@ export function validateRunSpecTypes(spec: Record<string, unknown>, prefix: stri
   const v: Violation[] = [];
   const p = (f: string) => (prefix ? `${prefix}.${f}` : f);
 
+  if (spec.review_of !== undefined && (!isPlainObject(spec.review_of) || typeof spec.review_of.run_id !== 'string' || !spec.review_of.run_id || (spec.review_of.sha !== undefined && spec.review_of.sha !== null && (typeof spec.review_of.sha !== 'string' || !/^[a-f0-9]{40}$/.test(spec.review_of.sha))))) v.push({rule:'SCHEMA_INVALID',kind:'schema',path:p('review_of'),message:'Invalid review_of'});
   if (spec.task_class !== undefined && spec.task_class !== null && !(TASK_CLASSES as readonly unknown[]).includes(spec.task_class)) {
     v.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: p('task_class'), message: 'Invalid task_class' });
   }
@@ -267,7 +269,6 @@ export function checkRunSpecPhase1(spec: Record<string, unknown>, prefix: string
   const paths: string[] = [];
   let availableIn = 'Phase 2';
 
-  if (Array.isArray(spec.depends_on) && spec.depends_on.length > 0) paths.push(`${prefix}.depends_on`);
   if (spec.base && typeof spec.base === 'object' && (spec.base as Record<string, unknown>).kind === 'run') {
     paths.push(`${prefix}.base.kind`);
   }
@@ -285,12 +286,8 @@ export function checkRunSpecPhase1(spec: Record<string, unknown>, prefix: string
     });
   }
 
-  if (typeof spec.role === 'string' && ['review', 'audit', 'integrate'].includes(spec.role)) {
+  if (spec.role === 'integrate') {
     paths.push(`${prefix}.role`);
-    availableIn = 'Phase 4';
-  }
-  if (spec.review_of !== undefined && spec.review_of !== null) {
-    paths.push(`${prefix}.review_of`);
     availableIn = 'Phase 4';
   }
   if (spec.target_branch !== undefined && spec.target_branch !== null) {
@@ -299,10 +296,6 @@ export function checkRunSpecPhase1(spec: Record<string, unknown>, prefix: string
   }
   if (spec.integrate_sources !== undefined && spec.integrate_sources !== null) {
     paths.push(`${prefix}.integrate_sources`);
-    availableIn = 'Phase 4';
-  }
-  if (Array.isArray(spec.waivers) && spec.waivers.length > 0) {
-    paths.push(`${prefix}.waivers`);
     availableIn = 'Phase 4';
   }
 

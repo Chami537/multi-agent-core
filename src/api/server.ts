@@ -1,3 +1,6 @@
+import { planRehome, commitRehome } from './rehome.js';
+import { usageReport } from './usage.js';
+import type { BatchRun } from './review-policy.js';
 import { batchRequestValid, beginBatch, recoverBatches } from './batch-adjust.js';
 import { chooseDispatchTarget, specFromRun } from './dispatch.js';
 import { policyJournal } from './model-policy.js';
@@ -125,6 +128,16 @@ function queryToObject(url: URL): Record<string, string | string[]> {
   return out;
 }
 
+function batchDescriptors(runs: unknown): BatchRun[] {
+  if(!Array.isArray(runs)) return [];
+  return runs.filter(r=>r&&typeof r==='object'&&!Array.isArray(r)).map((spec,i)=>({id:typeof spec.ref==='string'?`ref:${spec.ref}`:`batch:${i}`,spec:spec as Record<string,unknown>}));
+}
+function resolveBatchRefs(spec: Record<string,unknown>, plan: BatchRun[]): Record<string,unknown> {
+  const ref=(id:string)=>id.startsWith('ref:')?plan.find(r=>r.spec.ref===id.slice(4))!.id:id;
+  const review=spec.review_of as {run_id:string;sha?:string}|undefined;
+  return {...spec,...(spec.depends_on?{depends_on:(spec.depends_on as string[]).map(ref)}:{}),...(review?{review_of:{...review,run_id:ref(review.run_id)}}:{})};
+}
+
 export interface ApiServer {
   readonly server: Server;
   reloadModelPolicy(input: ModelPolicyInput): boolean;
@@ -179,13 +192,14 @@ export function createApiServer(config: ServerConfig): ApiServer {
     continues?: { run_id: string; mode: string; sha: string | null } | null;
     lineage?: RunMetadata['lineage'];
     previous?: ModelPolicyRecord | null | undefined;
+    batchRuns?: BatchRun[];
     operation?: PolicyDecision['operation'] | undefined;
   }): { run: Run; meta: RunMetadata; warnings: WarningItem[] } => {
     const { runId, taskId, taskLevel, project, spec, principal, now } = params;
     const check = validateSelection({
       spec,
       pathPrefix: 'run',
-      policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: params.previous, operation: params.operation,
+      policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: params.previous, operation: params.operation, runId, batchRuns:params.batchRuns,
       taskLevel,
       project,
       runners: config.runners,
@@ -257,7 +271,10 @@ export function createApiServer(config: ServerConfig): ApiServer {
     };
     assertTransition(null, 'queued', 'T1');
 
-    const baseObj = (spec.base as Record<string, unknown> | undefined) ?? { kind: 'branch', ref: project.default_branch };
+    const review=spec.review_of as {run_id:string;sha?:string}|undefined;
+    const subject=review && store.db.prepare('SELECT id FROM runs WHERE id=?').get(review.run_id) ? store.get(review!.run_id) : null;
+    const reviewSha=review?.sha??subject?.workspaceHead??null;
+    const baseObj = (spec.base as Record<string, unknown> | undefined) ?? (review?{kind:'commit',sha:reviewSha}:{ kind: 'branch', ref: project.default_branch });
     const meta: RunMetadata = {
       id: runId,
       model_policy: check.modelPolicy!,
@@ -294,7 +311,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
       tier_rationale: String(spec.tier_rationale),
       priority: typeof spec.priority === 'number' ? spec.priority : 50,
       critical: Boolean(spec.critical ?? false),
-      depends_on: [],
+      depends_on: [...new Set([...((spec.depends_on as string[]|undefined)??[]),...(review?[review.run_id]:[])])],
+      ...(review?{review_of:{run_id:review.run_id,sha:reviewSha},review_of_sha_pinned:typeof review.sha==='string'}:{}),
       interaction: resolved.interaction,
       on_interrupt: (spec.on_interrupt as 'notify' | 'auto_continue' | undefined) ?? 'notify',
       base: {
@@ -313,7 +331,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         forbidden_guarantee: primary.forbidden_guarantee,
       },
       degraded: primary.degraded,
-      waivers: [],
+      waivers: structuredClone((spec.waivers as unknown[]|undefined)??[]),
       continues: params.continues ?? null,
       continued_by: [],
       lineage: params.lineage ?? { branch_id: runId, forked_from: null, candidate: null, version: 1 },
@@ -325,6 +343,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
     };
 
     if (!chooseDispatchTarget(run,meta,project,taskLevel,config.runners)) {run.state='held';run.reason='no_legal_target';}
+    if(meta.depends_on.some(id=>!store.db.prepare('SELECT id FROM runs WHERE id=?').get(id)||store.get(id).state!=='done')) {run.state='blocked';run.reason='dependency_pending';}
     return { run, meta, warnings: check.warnings };
   };
 
@@ -453,9 +472,6 @@ export function createApiServer(config: ServerConfig): ApiServer {
       if (method === 'GET' && /^\/v0\/tasks\/[^/]+\/reviews$/.test(path)) {
         return { op: 'GET /v0/tasks/{task_id}/reviews', availableIn: 'Phase 4', scope: 'read' };
       }
-      if (method === 'GET' && path === '/v0/usage') {
-        return { op: 'GET /v0/usage', availableIn: 'Phase 4', scope: 'read' };
-      }
       if (method === 'GET' && /^\/v0\/runs\/[^/]+\/context-pack$/.test(path)) {
         return { op: 'GET /v0/runs/{run_id}/context-pack', availableIn: 'Phase 4', scope: 'read' };
       }
@@ -527,6 +543,13 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const rows=store.db.prepare('SELECT payload FROM api_approvals ORDER BY rowid').all() as {payload:string}[];
       const items=rows.map(r=>JSON.parse(r.payload) as Record<string,unknown>).filter(a=>tokens.allowsProject(principal,String(a.project_id)) && (!url.searchParams.has('state') || a.state===url.searchParams.get('state')) && (!url.searchParams.has('project_id') || a.project_id===url.searchParams.get('project_id')));
       sendJson(res,200,{items,next_cursor:null},{...respHeaders,'Event-Seq':String(store.meta().high)});return;
+    }
+
+    if(method==='GET' && path==='/v0/usage') {
+      if(!requireScope('read'))return;
+      try {sendJson(res,200,usageReport(store,principal.projects,url.searchParams),{...respHeaders,'Event-Seq':String(store.meta().high)});}
+      catch(error) {if(!(error instanceof Error)||error.message!=='invalid_group_by')throw error;sendError(res,{status:400,code:'invalid_request',message:'Invalid group_by',requestId,headers:respHeaders});}
+      return;
     }
 
     // GET /v0/capabilities
@@ -678,7 +701,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           violations.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: `runs[${i}]`, message: 'RunSpec must be an object' });
           return;
         }
-        const resRun = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'),
+        const resRun = validateSelection({ batchRuns:batchDescriptors(runsInput), policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'),
           spec: r as Record<string, unknown>,
           pathPrefix: `runs[${i}]`,
           taskLevel: level,
@@ -943,7 +966,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
               seenRunRefs.add(spec.client_ref);
             }
             if (violations.every(v => v.path !== 'level')) {
-              const resRun = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'),
+              const resRun = validateSelection({ batchRuns:batchDescriptors(runsInput), policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'),
                 spec,
                 pathPrefix: `runs[${i}]`,
                 taskLevel: bodyObj.level as Level,
@@ -979,11 +1002,13 @@ export function createApiServer(config: ServerConfig): ApiServer {
         const taskId = ulid('task', now);
         const taskLevel = bodyObj.level as Level;
         const createdRuns: { run: Run; meta: RunMetadata }[] = [];
-        for (const r of runsInput as Record<string, unknown>[]) {
-          const runId = ulid('run', now);
-          const built = buildRunFromSpec({ runId, taskId, taskLevel, project, spec: r, principal, now });
+        const planned:BatchRun[]=(runsInput as Record<string,unknown>[]).map(spec=>({id:ulid('run',now),spec}));
+        const resolvedPlan=planned.map(r=>({...r,spec:resolveBatchRefs(r.spec,planned)}));
+        for (const r of resolvedPlan) {
+          const built = buildRunFromSpec({ runId:r.id, taskId, taskLevel, project, spec:r.spec, principal, now, batchRuns:resolvedPlan });
           createdRuns.push({ run: built.run, meta: built.meta });
         }
+        warnings.splice(0,warnings.length,...warnings.filter(w=>w.rule!=='REVIEW_CLASS_BELOW_SUBJECT'),...createdRuns.flatMap(r=>r.meta.model_policy!.policy_decision!.warnings));
 
         const task: TaskRecord = {
           id: taskId,
@@ -1241,7 +1266,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
             violations.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: `runs[${i}]`, message: 'RunSpec must be an object' });
             return;
           }
-          const resRun = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), spec: r as Record<string, unknown>, pathPrefix: `runs[${i}]`, taskLevel: task.level, project, runners: config.runners });
+          const resRun = validateSelection({ batchRuns:batchDescriptors(runsInput), policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), spec: r as Record<string, unknown>, pathPrefix: `runs[${i}]`, taskLevel: task.level, project, runners: config.runners });
           violations.push(...resRun.violations);
           warnings.push(...resRun.warnings);
         });
@@ -1255,11 +1280,13 @@ export function createApiServer(config: ServerConfig): ApiServer {
 
         const now = Date.now();
         const createdRuns: { run: Run; meta: RunMetadata }[] = [];
-        for (const r of runsInput as Record<string, unknown>[]) {
-          const runId = ulid('run', now);
-          const built = buildRunFromSpec({ runId, taskId: task.id, taskLevel: task.level, project, spec: r, principal, now, operation: 'append' });
+        const planned:BatchRun[]=(runsInput as Record<string,unknown>[]).map(spec=>({id:ulid('run',now),spec}));
+        const resolvedPlan=planned.map(r=>({...r,spec:resolveBatchRefs(r.spec,planned)}));
+        for (const r of resolvedPlan) {
+          const built = buildRunFromSpec({ runId:r.id, taskId:task.id, taskLevel:task.level, project, spec:r.spec, principal, now, operation:'append', batchRuns:resolvedPlan });
           createdRuns.push({ run: built.run, meta: built.meta });
         }
+        warnings.splice(0,warnings.length,...warnings.filter(w=>w.rule!=='REVIEW_CLASS_BELOW_SUBJECT'),...createdRuns.flatMap(r=>r.meta.model_policy!.policy_decision!.warnings));
         task.run_ids.push(...createdRuns.map(x => x.run.id));
         task.version++;
         const respRuns = createdRuns.map(x => serializeRun(x.run, x.meta, null));
@@ -1722,6 +1749,9 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const taskLevel: Level = taskRow ? (JSON.parse(taskRow.payload) as TaskRecord).level : 'L2';
       const originalSpec=specFromRun(meta,run);
       const candidateSpec: Record<string, unknown> = {
+        ...(meta.review_of?{review_of:meta.review_of}:{}),
+        depends_on: bodyObj.depends_on ?? meta.depends_on,
+        waivers: bodyObj.waivers ?? meta.waivers,
         task_class: 'task_class' in bodyObj ? bodyObj.task_class : meta.model_policy?.task_class,
         ...('policy_override' in bodyObj ? {policy_override: bodyObj.policy_override} : {}),
         role: meta.role,
@@ -1744,7 +1774,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         fallbacks: bodyObj.fallbacks ?? meta.placement.fallbacks,
       };
       const check = validateSelection({
-        policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, operation: 'patch', classPath: 'task_class', overridePath: 'policy_override',
+        policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, runId, operation: 'patch', classPath: 'task_class', overridePath: 'policy_override',
         spec: candidateSpec,
         pathPrefix: 'run',
         taskLevel,
@@ -1762,6 +1792,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const readOnlyDegraded = primary.degraded.some(d => d.capability === 'read_only');
 
       meta.model_policy = check.modelPolicy!;
+      meta.depends_on=[...new Set([...(candidateSpec.depends_on as string[]),...(meta.review_of?[meta.review_of.run_id]:[])])];
+      meta.waivers=candidateSpec.waivers as unknown[];
       meta.priority = typeof bodyObj.priority === 'number' ? bodyObj.priority : meta.priority;
       meta.placement.fallbacks = structuredClone(candidateSpec.fallbacks as unknown[]);
       meta.title = String(candidateSpec.title);
@@ -1812,6 +1844,11 @@ export function createApiServer(config: ServerConfig): ApiServer {
 
       run.version++;
       const serialized = store.transaction(() => {
+        const from=run.state;
+        const ready=meta.depends_on.every(id=>store.get(id).state==='done');
+        const available=chooseDispatchTarget(run,meta,project,taskLevel,config.runners);
+        const to=ready?(available?'queued':'held'):'blocked';
+        if(to!==run.state) {move(run,to,to==='blocked'?'dependency_pending':to==='held'?'no_legal_target':null);stateEvent(store,run,from,Date.now());}
         store.put(run);
         store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta), run.id);
         decisionJournal(store, meta);
@@ -2111,7 +2148,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         if (ovTypeErrs.length > 0) {
           return { status: 400, body: { error: { code: 'invalid_request', message: ovTypeErrs[0]!.message, retryable: false, retry_after_s: null, request_id: requestId, details: { violations: ovTypeErrs } } } };
         }
-        if (bodyObj.verdicts !== undefined || bodyObj.ruling_id !== undefined || bodyObj.rehome_dependents === true) {
+        if (bodyObj.verdicts !== undefined || bodyObj.ruling_id !== undefined) {
           const paths: string[] = [];
           if (bodyObj.verdicts !== undefined) paths.push('verdicts');
           if (bodyObj.ruling_id !== undefined) paths.push('ruling_id');
@@ -2162,6 +2199,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         const appendSuffix = typeof overrides.instructions_append === 'string' && overrides.instructions_append.length > 0 ? `\n\n${overrides.instructions_append}` : '';
         const originalSpec=specFromRun(meta,source);
         const newSpec: Record<string, unknown> = {
+          ...(meta.review_of?{review_of:meta.review_of}:{}),
           task_class: 'task_class' in overrides ? overrides.task_class : meta.model_policy?.task_class,
           ...('policy_override' in overrides ? {policy_override: overrides.policy_override} : {}),
           role: meta.role,
@@ -2213,6 +2251,10 @@ export function createApiServer(config: ServerConfig): ApiServer {
           lineage, previous: meta.model_policy, operation: 'continue',
         });
 
+        const rehome=bodyObj.rehome_dependents===false?{forbidden:false,invalid:false,changes:[],skipped:[],warnings:[]}:planRehome(store,source,built.run,built.meta,principal.scopes.includes('control'));
+        if(rehome.forbidden) return {status:403,body:{error:{code:'forbidden_scope',message:'Rehoming dependents requires control scope',retryable:false,retry_after_s:null,request_id:requestId,details:{required:'control'}}},projectId:meta.project_id};
+        if(rehome.invalid) return {status:422,body:{error:{code:'validation_failed',message:'Dependent rehome validation failed',retryable:false,retry_after_s:null,request_id:requestId,violations:[{rule:'REHOME_INVALID',kind:'dependency',path:'rehome_dependents',message:'Dependent rehome invalid'}]}},projectId:meta.project_id};
+        built.meta.model_policy!.policy_decision!.warnings.push(...rehome.warnings);built.warnings.push(...rehome.warnings);
         meta.continued_by.push(newRunId);
         task.run_ids.push(newRunId);
         task.version++;
@@ -2221,8 +2263,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
         const respPayload = {
           run: serializedNew,
           source: { id: source.id, state: mode === 'resume' ? 'interrupted' : source.state, version: mode === 'resume' ? source.version + 1 : source.version },
-          rehome: { rehomed: [], skipped: [] },
-          warnings: check.warnings,
+          rehome: { rehomed: rehome.changes.map(c=>({run_id:c.run.id,fields:c.fields,version:c.run.version})), skipped: rehome.skipped },
+          warnings: built.warnings,
         };
         const respStr = JSON.stringify(respPayload);
 
@@ -2253,6 +2295,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           store.db
             .prepare('INSERT INTO api_runs(id, task_id, project_id, client_ref, spec_fingerprint, payload, created_at) VALUES (?,?,?,?,?,?,?)')
             .run(built.run.id, task.id, project.id, null, sha256Hex(canonicalJson(newSpec)), JSON.stringify(built.meta), now);
+          commitRehome(store,rehome,now);
           decisionJournal(store, built.meta, now);
           store.emit('run.created', { run: serializedNew, version: built.run.version }, built.run, now);
           stateEvent(store, built.run, null, now);

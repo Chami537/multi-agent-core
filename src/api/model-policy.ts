@@ -1,3 +1,4 @@
+import { reviewAndDependencies, type BatchRun } from './review-policy.js';
 import { fallbackSpec } from './dispatch.js';
 import type { Store } from '../store/database.js';
 import { ulid } from './protocol.js';
@@ -16,6 +17,7 @@ export function originDecision(store: Store, previous?: ModelPolicyRecord | null
 
 export function validateSelection(params: Parameters<typeof validateRunSpec>[0] & {
   policy: ModelPolicy; store: Store; by: string; decide: boolean; previous?: ModelPolicyRecord | null | undefined;
+  runId?: string | undefined; batchRuns?: BatchRun[] | undefined;
   operation?: PolicyDecision['operation'] | undefined; overrideInput?: unknown; classPath?: string; overridePath?: string;
 }) {
   const check = validateRunSpec(params);
@@ -33,10 +35,12 @@ export function validateSelection(params: Parameters<typeof validateRunSpec>[0] 
       }) ?? []});
   });
   if(check.violations.some(v=>v.rule==='SCHEMA_INVALID')) return {...check, modelPolicy:null};
+  const review=reviewAndDependencies({store:params.store,spec:params.spec,projectId:params.project.id,path:params.pathPrefix,runId:params.runId,batchRuns:params.batchRuns,decide:params.decide,operation:params.operation});
+  check.violations.push(...review.violations);check.warnings.push(...review.warnings);
   const evaluation = evaluateModelPolicy({policy:params.policy,taskClass:params.spec.task_class,placements,
     override:params.overrideInput !== undefined ? params.overrideInput : params.spec.policy_override,
     previous:params.previous ?? null,origin:originDecision(params.store,params.previous),decide:params.decide,by:params.by,
-    operation:params.operation??'create',now:Date.now(),...(params.classPath ? {classPath:params.classPath} : {}),...(params.overridePath ? {overridePath:params.overridePath} : {})});
+    operation:params.operation??'create',now:Date.now(),warnings:review.warnings,...(params.classPath ? {classPath:params.classPath} : {}),...(params.overridePath ? {overridePath:params.overridePath} : {})});
   check.violations.push(...evaluation.violations);
   return {...check,modelPolicy:evaluation.record};
 }

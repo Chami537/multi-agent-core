@@ -7,7 +7,7 @@ export function specFromRun(meta: RunMetadata, run: Run): Record<string, unknown
   return {role:meta.role,title:meta.title,instructions:meta.instructions,runner:primary?.runner??meta.placement.runner,account:primary?primary.account:meta.placement.account_requested,
     model:primary?.model??meta.model_record.requested,reasoning_effort:primary?.reasoning_effort??meta.effort_record.requested,tier_rationale:meta.tier_rationale,
     task_class:meta.model_policy?.task_class,interaction:meta.interaction,workspace:meta.workspace_mode,read_only:meta.policy.read_only,toolchain_write:meta.policy.toolchain_write,
-    degrade:meta.placement.degrade,fallbacks:meta.placement.fallbacks,priority:meta.priority,critical:meta.critical,depends_on:meta.depends_on,timeouts:run.timeouts,on_interrupt:meta.on_interrupt,waivers:meta.waivers};
+    degrade:meta.placement.degrade,...(meta.review_of?{review_of:meta.review_of}:{}),fallbacks:meta.placement.fallbacks,priority:meta.priority,critical:meta.critical,depends_on:meta.depends_on,timeouts:run.timeouts,on_interrupt:meta.on_interrupt,waivers:meta.waivers};
 }
 export function fallbackSpec(spec: Record<string,unknown>, f: Record<string,unknown>): Record<string,unknown> {
   return {...spec,runner:f.runner,account:f.account??null,model:f.model,reasoning_effort:f.reasoning_effort,degrade:f.degrade??[],fallbacks:[],policy_override:undefined};
