@@ -285,7 +285,7 @@ describe('Antigravity bridge mapping: stream edge cases', () => {
     expect(events[0]!.type).toBe('session.started');
     // No model call has ended: no count is invented, the snapshot says so.
     const empty = events.filter(e => e.type === 'usage').map(e => e.data);
-    for (const u of empty) expect(u).toMatchObject({ input_tokens: null, output_tokens: null, cache_read_tokens: null, steps: 0, completeness: 'unknown', basis: { source: null } });
+    for (const u of empty) expect(u).toMatchObject({ input_tokens: null, output_tokens: null, cache_read_tokens: null, steps: null, turns: null, completeness: 'unknown', basis: { source: null } });
     const before = events.length;
     t.line(lines[3]!);
     await until(() => events.slice(before).filter(e => e.type === 'usage').length >= 3, 2_000);

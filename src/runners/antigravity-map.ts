@@ -370,7 +370,7 @@ export class Translator implements NativeTranslator {
   // that died before its result line.
   private streamed(): Usage {
     const all = [...this.steps.values()];
-    const usage: Usage = { ...emptyUsage(), extra: {}, steps: this.steps.size, turns: this.turns, completeness: all.length ? 'partial' : 'unknown',
+    const usage: Usage = { ...emptyUsage(), extra: {}, steps: all.length ? this.steps.size : null, turns: all.length ? this.turns : null, completeness: all.length ? 'partial' : 'unknown',
       basis: { native_scope: 'segment', aggregation: 'cumulative', cache_in_input: false, source: all.length ? 'step_update.usage' : null } };
     if (!all.length) return usage;
     for (const k of reported) usage[k] = all.reduce<number | null>((a, c) => add(a, c[k]), 0);
