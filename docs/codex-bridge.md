@@ -148,7 +148,7 @@ codex 以独立会话（setsid）运行 shell 命令，另外拉起 `codex-code-
 
 | 用例 | 结果 |
 |---|---|
-| RC-01–RC-07/08/09、`-32006`、RC-10、RC-12、RC-24、RC-25、RC-26、RC-54，以及 RC-04 | 共享用例直接通过 |
+| RC-01–RC-07/08/09、`-32006`、RC-10、RC-12、RC-24、RC-25、RC-26、RC-31、RC-33、RC-34、RC-54，以及 RC-04 | 共享用例直接通过。RC-07/08 的拒绝矩阵含 `MAX_STEPS_UNSUPPORTED`（声明 `limits.max_steps: false` 的 runner 都要过）；RC-31 缺省静默 3 秒，`MAC_RC31_SILENCE_S=60` 按规格跑满 60 秒；RC-33 查 stdout、stderr，fd 3 由下面的 RC-41 用例查 |
 | RC-38、RC-40 | 不适用（`input` 不是 stdin；未声明 `max_steps`），跳过 |
 | RC-15 & RC-37 | 共享用例写死了 fake 的数值；以 Codex 版本替代（不伪造流式用量，回执精确、口径如实） |
 | RC-16/17/18 | 共享用例要求场景产生 `model.changed`；exec 不报告模型，以 Codex 版本替代（不发 `model.changed`，生效值恒为 `null`） |
@@ -156,8 +156,10 @@ codex 以独立会话（setsid）运行 shell 命令，另外拉起 `codex-code-
 | RC-39 | 共享用例要求续接段以 `completed` 结束、缓存计数为 `null`；以 Codex 版本替代（`awaiting_input`，会话级基线的四种情形） |
 
 另外 `tests/runners/codex-adapter.test.ts` 覆盖：目录解析与 tier 规则，六份原生录制经真实桥进程的 golden 比对（RC-13），各合成故障的映射
-（RC-14、19、20、23、25、32、51），取消的三种触发方式与进程清退（RC-27–30），孙进程清理（RC-29），fd 3 原始输出（RC-41），probe（RC-10），
-目录查询失败，拉起失败时的计时器清理，以及默认跳过的真实冒烟测试：
+（RC-14、19、20、23、25、32、51；`quota_local_time_only`、`rate_limited`、`upstream_unavailable`、`region_restricted`、`unknown_event`、`reasoning_summary`
+既在翻译层、也经真实桥进程回放），结构化错误码分类，取消的三种触发方式与进程清退（RC-27–30），孙进程清理（RC-29），
+fd 3 原始输出（RC-41：原生 stderr 非空时同样逐字写入 fd 3、不在桥的 stderr 重复，环境中的金丝雀不出现在 fd 3、stdout、stderr），probe（RC-10），
+目录查询失败，拉起失败时的计时器清理，默认跳过的本地配置隔离用例（见「登记与启动」），以及默认跳过的真实冒烟测试：
 
 ```sh
 MAC_CODEX_LIVE=1 [MAC_CODEX_BIN=<codex>] [MAC_CODEX_LIVE_HOME=<账号 CODEX_HOME>] [MAC_CODEX_LIVE_MODEL=<模型>] \
@@ -165,8 +167,18 @@ MAC_CODEX_LIVE=1 [MAC_CODEX_BIN=<codex>] [MAC_CODEX_LIVE_HOME=<账号 CODEX_HOME
 ```
 
 它从实时目录中选 `low` 档模型（或指定的模型），做一次带工具调用的交互轮次和一次 resume 轮次，都是极小的计费调用（RC-44/45/46），
-并检查 resume 段的用量是累计值减去基线。2026-12-01 在 asuka 上通过（gpt-6-luna，low，12.6 秒）。错误类用例中只有 `auth_failed`、`model_unavailable` 是原生录制，
-其余基于 `synthetic_fault`，Phase 3 验收前需要换成原生录制（§16.8）。
+并检查 resume 段的用量是累计值减去基线。2026-12-01 在 asuka 上通过（gpt-6-luna，low，12.6 秒）。
+
+### 已知覆盖缺口与 Phase 3 验收前待补项
+
+- **原生录制（§16.8，Phase 3 验收前必须补齐）**：错误类样本中只有 `auth_failed`、`model_unavailable` 是原生录制。
+  `quota_local_time_only`、`rate_limited`、`upstream_unavailable`、`region_restricted` 是 `synthetic_fault`（报告中标 `evidence: synthetic`），
+  `quota_exhausted`（带可解析的 UTC 或相对 `resets_at`）、`context_overflow`、`invalid_request` 连合成样本都没有，目前只有 `classify()` 的单元断言。
+  这些都要换成原生录制或真实故障注入后重跑；本轮不做真机录制。
+- **RC-33 的第二半**：原生输出里符合已知令牌模式的金丝雀应当被脱敏（规格只要求警告级）。共享套件只验证了「环境中的秘密不被端点写出」，
+  没有让原生替身吐出金丝雀来检查脱敏，记为缺口。
+- **RC-31 的完整时长**：缺省 3 秒窗口只证明静默期没有任何事件；规格的 60 秒需要显式 `MAC_RC31_SILENCE_S=60`，CI 不跑。
+- **live 档**：真实冒烟覆盖 RC-44/45/46；RC-47（真实运行中取消与进程清退）、RC-48（真实 agent 写入 `MAC_ARTIFACTS_DIR`）和 autonomous 模式的真机验证尚未做。
 
 ## 已知限制
 

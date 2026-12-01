@@ -413,6 +413,32 @@ describe('Codex bridge process over the native stub', () => {
     expect(s.events.map((e, i) => normalize(e, expected[i]))).toEqual(trimmed(expected));
   });
 
+  // Synthetic faults (evidence: synthetic) through the real bridge process, not only the Translator: the replayed
+  // native lines must reach the same terminal error, framed like any other run.
+  const synthetic: [string, Record<string, unknown>][] = [
+    ['quota_local_time_only', { outcome: 'failed', error: { code: 'quota_exhausted', resets_at: null } }],
+    ['rate_limited', { outcome: 'failed', error: { code: 'rate_limited', retry_after_s: null } }],
+    ['upstream_unavailable', { outcome: 'failed', error: { code: 'upstream_unavailable' } }],
+    ['region_restricted', { outcome: 'failed', error: { code: 'region_restricted', category: 'access' } }],
+    ['unknown_event', { outcome: 'completed', error: null }],
+    ['reasoning_summary', { outcome: 'completed', error: null }],
+  ];
+  it.each(synthetic)('RC-14/19/20/23/51 replay through the bridge process (synthetic_fault): %s', async (name, expected) => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    expect((await s.rpc('run.start', runStart(name))).result?.accepted).toBe(true);
+    const fin = await finished(s);
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+    frames(s);
+    expect(fin).toMatchObject({ ...expected, work_started: name === 'unknown_event' || name === 'reasoning_summary' });
+    const lines = nativeLines(name, { '<session-id>': fin.native_session_id! });
+    const t = translate(lines, { exit: { code: expected.outcome === 'failed' ? 1 : 0 } });
+    expect(s.events.map(e => e.type)).toEqual(t.events.map(e => e.type));
+    if (name === 'unknown_event') expect(s.events.some(e => e.type === 'native.unknown')).toBe(true);
+    if (name === 'reasoning_summary') expect(s.events.some(e => e.type === 'reasoning')).toBe(true);
+  });
+
   it('native argv, prompt on stdin, cwd and env allowlist as seen by the native process; the thread id is learned, not invented', async () => {
     const log = join(scratch(), 'launch.log'), home = scratch();
     const s = bridge({ stub: ['--stub-launch-log', log], env: { CODEX_HOME: '/elsewhere', OPENAI_API_KEY: 'k', MAC_ACCOUNT_HOME: home } });
@@ -512,26 +538,36 @@ describe('Codex bridge process over the native stub', () => {
     expect(s.isGroupAlive()).toBe(false);
   });
 
-  it('RC-41: with MAC_RAW_FD=3 the native bytes go to fd 3 only; stdout carries protocol lines only', async () => {
+  it('RC-41: with MAC_RAW_FD=3 the native stdout and stderr bytes go to fd 3 only; stdout carries protocol lines only', async () => {
     const d = scratch();
+    // Native stderr is non-empty here: it must reach fd 3 as written (writeSync) and not be echoed on the bridge's stderr.
+    const diagnostic = '2026-12-01T05:00:00.000000Z ERROR codex_core::exec: rc41 native diagnostic\n';
+    const canary = 'sk-proj-RC41CANARY0123456789abcdefghijklmnopqrstuv';
     const child = spawn(process.execPath, [BRIDGE, '--codex-bin', '/nonexistent/codex'], { detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
-      env: { PATH: process.env.PATH!, MAC_CONFORMANCE: '1', MAC_RAW_FD: '3', MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB) } });
+      env: { PATH: process.env.PATH!, MAC_CONFORMANCE: '1', MAC_RAW_FD: '3', MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB), OPENAI_API_KEY: canary } });
     const rawBytes: Buffer[] = [], out: string[] = [];
     let stderr = '';
     (child.stdio[3] as NodeJS.ReadableStream).on('data', (c: Buffer) => rawBytes.push(c));
     child.stderr!.on('data', (c: Buffer) => { stderr += c.toString(); });
     createInterface({ input: child.stdout! }).on('line', l => out.push(l));
     const exit = new Promise<number | null>(r => child.once('exit', code => r(code)));
+    const scenario = { fixture: 'ok_tools', steps: [{ op: 'stderr', text: diagnostic }, { op: 'replay' }] };
     child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: init })}\n`);
-    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'run.start', params: runStart('ok_tools', { workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } }) })}\n`);
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'run.start', params: runStart(scenario, { workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } }) })}\n`);
     await until(() => out.some(l => l.includes('"run.finished"')));
     child.stdin!.end();
     expect(await exit).toBe(0);
     const fin = (JSON.parse(out.find(l => l.includes('"run.finished"'))!) as { params: { data: Finished } }).params.data;
     const native = readFileSync(join(fixtures, 'ok_tools', 'native.stdout'), 'utf8').split('<session-id>').join(fin.native_session_id!).split('<cwd>').join(d);
-    expect(Buffer.concat(rawBytes).toString('utf8')).toBe(native);
+    const raw = Buffer.concat(rawBytes).toString('utf8');
+    // The two pipes interleave freely, but each write lands whole: removing the stderr write leaves the stdout bytes exactly.
+    expect(raw).toContain(diagnostic);
+    expect(raw.replace(diagnostic, '')).toBe(native);
+    expect(raw.length).toBe(native.length + diagnostic.length);
     for (const line of out) expect((JSON.parse(line) as { jsonrpc: string }).jsonrpc).toBe('2.0');
+    expect(out.join('\n')).not.toContain('rc41 native diagnostic');
     expect(stderr).toBe('');
+    for (const text of [raw, out.join('\n'), stderr]) expect(text).not.toContain(canary);
   });
 
   it('RC-10: probe auth is answered by `codex login status`, never billable; other levels are refused', async () => {
