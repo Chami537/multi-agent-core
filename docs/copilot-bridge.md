@@ -69,8 +69,8 @@ prompt 通过 stdin 交付（非 TTY 的 stdin 即 prompt 模式，以 `/` 开�
 
 ## 一致性覆盖与真机 Smoke
 
-- **单元测试与原生回放**（`tests/runners/copilot-adapter.test.ts`，离线 55 通过 + 真机 1 默认跳过）：目录解析与多代际快照、能力声明与参数校验、argv/环境白名单、6 份原生录制 golden（RC-13）、7 份合成故障（RC-14/19/20/23/25/51）、RC-08/09、RC-10、RC-27–30/36、RC-34 超时预算与子进程清退、RC-41 fd 3、A1 策略表 tier 与 `checkEffective` 衔接。
-- **Phase 1 一致性子集**（`tests/conformance/copilot-phase1.test.ts`，25 通过 / 56 跳过含 fake-runner 与 6 项排除）：通过 `CopilotRunnerAdapter` 原样运行共享 Phase 1 套件，并对 `RC-15 & RC-37`、`RC-16/17/18`、`RC-27/28/30/36`、`RC-39` 提供如实反映 Copilot 行为的变体，以及 `effort_rejected` / `resume_unknown` / `RC-08/09` / `cancel_midtool` 场景。
+- **单元测试与原生回放**（`tests/runners/copilot-adapter.test.ts`，离线 60 通过 + 真机 1 默认跳过）：目录解析与多代际快照、能力声明与参数校验、argv/环境白名单、6 份原生录制 golden（RC-13）、7 份合成故障（RC-14/19/20/23/25/51）、RC-08/09、RC-10、RC-27–30/36、RC-34 超时预算与后代进程树清退、RC-41 fd 3、A1 策略表 tier 与 `checkEffective` 衔接；以及 2026-12-01 审查（COP-01–COP-04）的回归用例：SDK 控制查询超时（12 s `probe` / 25 s `capabilities`）对同组与 `setsid` 孙进程的进程树清退（RC-29/34）、`error`/`cancelled`/`rejected` 模型调用计步与子代理隔离（RC-15）、多模型 `session.usage_checkpoint` 按 `effective` 模型取值（与 JSON 键序无关，RC-18）、以及 `resume` 段 credits（`nano_aiu`）重置与缺失基线纳入 `usage_reset`/`unknown`（RC-39）。
+- **Phase 1 一致性子集**（`tests/conformance/copilot-phase1.test.ts`，25 通过 / 56 跳过含 fake-runner 与 6 项排除）：通过 `CopilotRunnerAdapter` 原样运行共享 Phase 1 套件，并对 `RC-15 & RC-37`、`RC-16/17/18`、`RC-27/28/30/36`、`RC-39`（含 `credit_reset` 与 `missing_credit_baseline`）提供如实反映 Copilot 行为的变体，以及 `effort_rejected` / `resume_unknown` / `RC-08/09` / `cancel_midtool` 场景。
 - **真机 Smoke（默认跳过，手动启用）**：
 
   ```sh
@@ -79,6 +79,14 @@ prompt 通过 stdin 交付（非 TTY 的 stdin 即 prompt 模式，以 `/` 开�
   ```
 
   使用临时 `MAC_ACCOUNT_HOME`（软链真实账号的 `.copilot` / `.config/gh` / `.cache/copilot`，不污染真实 HOME），先以不计费的 `probe auth` 和 `capabilities` 检查，再以最便宜的 `auto` 跑一轮写入 `$MAC_ARTIFACTS_DIR/smoke.txt` 的工具交互与一轮最小 `--resume` 续接并校验用量相减。
+
+2026-12-01 审查列出、本轮未补的已知缺口（Phase 3 前补齐）：
+
+- **RC-35**：没有 `permission_prompt` fixture/用例，`permission.requested` 类事件目前被跳过；`--allow-all --no-ask-user` 的非交互说明不能替代 core 必测项的证据。
+- **RC-53**：缺 Copilot 可执行产物边界及运行期间打开代码文件的验证，也缺绑定 artifact/features 的完整准入报告（离线 Phase 1 subset 通过不能代表 §16.6 准入）。
+- **RC-44–48（live）**：live smoke 默认跳过，未执行独立计费/认证复验；其中 `RC-47` 真实桥运行中取消与进程清退尚未纳入 live smoke（`cancel_midtool` 原生录制不等于当前端点 live 验证）。
+- **RC-33**：已覆盖环境变量秘密与 fd 3 金丝雀检查，缺原生输出中包含已知令牌时的脱敏负向检查（协议将该额外检查记为警告）。
+- **RC-54 与其他测试边界**：两个账号仅改 `MAC_ACCOUNT_ID` 并复用同一 `HOME`，缺不同 `HOME`/付费与免费目录之间的账号不变量交叉验证；限额、限速、上游、地区故障与 `models.paid.json`（含假设的 `defaultReasoningEffort`）仍为 synthetic；A1 仅覆盖策略函数衔接，未覆盖真实 API 调度后 `auto` 触发 `pause` 的完整流程；`RC-28/29` 仅核对进程组与已追踪后代，未验证 cgroup 边界。
 
 ## 已知偏差（Copilot 与 Runner Protocol 0.2 / A1 不完全契合处，未改协议）
 
