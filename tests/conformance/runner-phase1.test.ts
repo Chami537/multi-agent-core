@@ -296,6 +296,12 @@ export function definePhase1ConformanceSuite(
           rule: 'FORBIDDEN_UNSUPPORTED',
         });
       }
+      if (caps.features.limits?.max_steps === false) {
+        rejections.push({
+          start: adapter.makeStart({ limits: { ...adapter.makeStart().limits, max_steps: 5 } }),
+          rule: 'MAX_STEPS_UNSUPPORTED',
+        });
+      }
       if (caps.features.interaction.input !== 'resume') {
         rejections.push({
           start: adapter.makeStart({
@@ -373,6 +379,79 @@ export function definePhase1ConformanceSuite(
       ];
       expect(() => assertTerminalEvents(duplicated, 'completed')).toThrow();
     });
+
+    // §10.4 / RD-09 asks for 60 s of native silence; the default window is shortened to keep the suite fast.
+    // MAC_RC31_SILENCE_S=60 runs the case as specified.
+    it('RC-31: while the native is silent the endpoint emits no event at all, so no activity is fabricated', async () => {
+      const silenceS = Number(process.env.MAC_RC31_SILENCE_S ?? 3);
+      const adapter = createAdapter();
+      const s = track(adapter.spawn({ sessionKind: 'run' }));
+      await s.rpc('initialize', adapter.makeInit('run'));
+      await s.rpc('run.start', adapter.makeScenarioStart(adapter.scenarios.okSlow(silenceS)));
+      await s.waitForEvent(e => e.type === 'run.finished', silenceS * 1000 + 10_000);
+      s.closeStdin();
+      await s.waitForExit();
+      assertTerminalEvents(s.events, 'completed');
+      // The native's quiet stretch shows up as one gap between consecutive events; a heartbeat would split it.
+      const gaps = s.eventTimes.slice(1).map((t, i) => t - s.eventTimes[i]!);
+      expect(Math.max(...gaps)).toBeGreaterThanOrEqual(silenceS * 1000 - 250);
+    }, 90_000);
+
+    it('RC-33: a canary secret in the endpoint environment never reaches its stdout or stderr', async () => {
+      const canary = 'sk-ant-api03-RC33CANARY0123456789abcdefghijklmnopqrstuvwxyz';
+      const adapter = createAdapter();
+      const env = { MAC_RC33_CANARY: canary, ANTHROPIC_API_KEY: canary, OPENAI_API_KEY: canary };
+      const ctrl = track(adapter.spawn({ sessionKind: 'control', env }));
+      await ctrl.rpc('initialize', adapter.makeInit('control'));
+      await ctrl.rpc('capabilities');
+      await ctrl.rpc('probe', { level: 'auth' });
+      const runs = [adapter.scenarios.ok(), adapter.scenarios.preWorkFail({ code: 'auth_failed' })];
+      const all = [ctrl];
+      for (const scenario of runs) {
+        const s = track(adapter.spawn({ sessionKind: 'run', env }));
+        all.push(s);
+        await s.rpc('initialize', adapter.makeInit('run'));
+        await s.rpc('run.start', adapter.makeScenarioStart(scenario));
+        await s.waitForEvent(e => e.type === 'run.finished');
+        s.closeStdin();
+        await s.waitForExit();
+      }
+      ctrl.closeStdin();
+      await ctrl.waitForExit();
+      for (const s of all) {
+        for (const line of s.rawLines) expect(line).not.toContain(canary);
+        expect(s.getStderr()).not.toContain(canary);
+      }
+    });
+
+    it('RC-34: every method answers inside its §4.2 response limit', async () => {
+      const limits: Record<string, number> = { initialize: 10_000, capabilities: 30_000, validate: 5_000, probe: 15_000, 'run.start': 30_000,
+        'run.input': 10_000, 'run.complete': 10_000, 'run.cancel': 5_000, shutdown: 5_000 };
+      const adapter = createAdapter();
+      const timed = async (s: RunnerSession, method: string, params?: unknown) => {
+        const t0 = Date.now();
+        const reply = await s.rpc(method, params);
+        expect(reply.result !== undefined || reply.error !== undefined, method).toBe(true);
+        expect(Date.now() - t0, method).toBeLessThanOrEqual(limits[method]!);
+      };
+      const ctrl = track(adapter.spawn({ sessionKind: 'control' }));
+      await timed(ctrl, 'initialize', adapter.makeInit('control'));
+      await timed(ctrl, 'capabilities');
+      await timed(ctrl, 'validate', { start: adapter.makeStart() });
+      await timed(ctrl, 'probe', { level: 'auth' });
+      await timed(ctrl, 'shutdown');
+      ctrl.closeStdin();
+      await ctrl.waitForExit();
+      const s = track(adapter.spawn({ sessionKind: 'run' }));
+      await timed(s, 'initialize', adapter.makeInit('run'));
+      await timed(s, 'run.start', adapter.makeScenarioStart(adapter.scenarios.okSlow(10)));
+      await s.waitForEvent(e => e.type === 'session.started');
+      // Not waiting for input: an immediate error is the answer the limit asks for.
+      await timed(s, 'run.input', { input_id: 'rc34', text: 'hi' });
+      await timed(s, 'run.complete');
+      await timed(s, 'run.cancel', { reason: 'rc34' });
+      await s.waitForExit(15_000);
+    }, 60_000);
 
     it('RC-15 & RC-37: usage events are cumulative, streamed before completion, non-null only for reported fields, with exact basis', async () => {
       const adapter = createAdapter();

@@ -110,7 +110,7 @@ Claude 的 Bash 工具以 setsid 运行命令（录制时观察到 `bash` 自成
 
 | 用例 | 结果 |
 |---|---|
-| RC-01–RC-07/08/09、`-32006`、RC-10、RC-12、RC-24、RC-25、RC-26、RC-27/28/30/36、RC-54 | 共享用例直接通过 |
+| RC-01–RC-07/08/09、`-32006`、RC-10、RC-12、RC-24、RC-25、RC-26、RC-27/28/30/36、RC-31、RC-33、RC-34、RC-54 | 共享用例直接通过（RC-07/08 的拒绝矩阵含 `MAX_STEPS_UNSUPPORTED`；RC-31 缺省静默 3 秒，`MAC_RC31_SILENCE_S=60` 按规格跑满） |
 | RC-38、RC-40 | 不适用（`input` 不是 stdin；未声明 `max_steps`），跳过 |
 | RC-15 & RC-37 | 共享用例写死了 fake 的数值（`source: null`、`cache_in_input: null`、25/9 个令牌）；以 Claude 版本的用例替代 |
 | RC-16/17/18 | 共享用例要求场景指定的证据名 `native_header_model`；以 Claude 版本替代（证据名 `system.model_fallback`、`assistant_message`） |
