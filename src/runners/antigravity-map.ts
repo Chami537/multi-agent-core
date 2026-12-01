@@ -191,6 +191,13 @@ function relative(text: string): number | null {
   const unit = m[2]!.toLowerCase();
   return Number(m[1]) * (unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1);
 }
+// A reset time that is not a real instant (2026-99-99…, or 2026-02-30, which Date would roll into March) stays in
+// the message only: no reset time is better than a guessed one, and toISOString would throw on it.
+function calendarDate(iso: string): boolean {
+  const [y, m, d] = iso.slice(0, 10).split('-').map(Number) as [number, number, number];
+  const day = new Date(Date.UTC(y, m - 1, d));
+  return !Number.isNaN(Date.parse(iso)) && day.getUTCMonth() === m - 1 && day.getUTCDate() === d;
+}
 // Canonical Google API status names with an unambiguous class; the others fall through to the HTTP code.
 const structuredCodes: Record<string, string> = { UNAUTHENTICATED: 'auth_failed', UNAVAILABLE: 'upstream_unavailable', INVALID_ARGUMENT: 'invalid_request' };
 // result.error is the only failure report. Remote errors keep the Google API form `STATUS (code NNN): message`
@@ -205,7 +212,7 @@ export function classify(message: string | null, stderr: string, at: number): Er
     errorObject(c, text || raw || c, native, { classified_by, resets_at_from: resets }, timing);
   const quota = (classified_by: Evidence['classified_by']) => {
     const iso = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/.exec(text)?.[0];
-    if (iso) return by('quota_exhausted', classified_by, { resets_at: new Date(iso).toISOString() }, 'text');
+    if (iso) return calendarDate(iso) ? by('quota_exhausted', classified_by, { resets_at: new Date(iso).toISOString() }, 'text') : by('quota_exhausted', classified_by);
     const rel = relative(text);
     return rel === null ? by('quota_exhausted', classified_by) : by('quota_exhausted', classified_by, { resets_at: new Date(at + rel * 1000).toISOString() }, 'relative');
   };

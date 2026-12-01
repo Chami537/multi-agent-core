@@ -298,6 +298,11 @@ describe('Antigravity bridge mapping: error classification (synthetic texts; agy
       native: { code: 'RESOURCE_EXHAUSTED', status: 429 }, evidence: { classified_by: 'text_pattern', resets_at_from: null } });
     expect(c('RESOURCE_EXHAUSTED (code 429): Quota exceeded; resets at 2026-12-08T05:59:17Z')).toMatchObject({ code: 'quota_exhausted', resets_at: '2026-12-08T05:59:17.000Z',
       evidence: { resets_at_from: 'text' } });
+    for (const bad of ['2026-99-99T05:59:17Z', '2026-02-30T05:59:17Z', '2026-12-08T25:59:17Z']) {
+      expect(c(`RESOURCE_EXHAUSTED (code 429): Quota exceeded; resets at ${bad}`)).toMatchObject({ code: 'quota_exhausted', resets_at: null,
+        message: `Quota exceeded; resets at ${bad}`, evidence: { resets_at_from: null } });
+    }
+    expect(c('RESOURCE_EXHAUSTED (code 429): Quota exceeded; resets at 2028-02-29T05:59:17+08:00')).toMatchObject({ resets_at: '2028-02-28T21:59:17.000Z' });
     expect(c('RESOURCE_EXHAUSTED (code 429): You have exhausted your quota on this model. Quota resets in 3h.')).toMatchObject({ resets_at: '2026-12-01T09:00:00.000Z',
       evidence: { resets_at_from: 'relative' } });
     expect(c('RESOURCE_EXHAUSTED (code 429): Too many requests, retry after 30s')).toMatchObject({ code: 'rate_limited', retry_after_s: 30, evidence: { classified_by: 'structured' } });
@@ -396,6 +401,18 @@ describe('Antigravity bridge process over the native stub', () => {
     const t = translate(nativeLines(name, { '<session-id>': fin.native_session_id ?? SID }), { exit: { code: (fin.native_exit as { code: number }).code } });
     expect(s.events.map(e => e.type)).toEqual(t.events.map(e => e.type));
     if (name === 'unknown_event') expect(s.events.filter(e => e.type === 'native.unknown').map(e => e.data.native_type)).toEqual(['heartbeat', 'step/planner_response', 'non_json']);
+  });
+
+  it('a quota error whose reset date is not a real date still ends the run, keeping the text and no reset time (review probe invalid_reset_timestamp)', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    const error = 'RESOURCE_EXHAUSTED (code 429): Quota exceeded; resets at 2026-99-99T05:59:17Z';
+    await s.rpc('run.start', runStart({ fixture: 'quota_exhausted', steps: [{ op: 'emit', line: { event: 'result', result: { status: 'ERROR', conversation_id: '', error } } }, { op: 'exit', code: 1 }] }));
+    expect(await finished(s)).toMatchObject({ outcome: 'failed', error: { code: 'quota_exhausted', resets_at: null, native: { excerpt: error } } });
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+    frames(s);
+    expect(s.getStderr()).not.toContain('RangeError');
   });
 
   it('native argv, stream-json prompt on stdin, cwd and env as seen by the native; the conversation id is learned, not invented', async () => {
