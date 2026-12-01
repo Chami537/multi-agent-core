@@ -47,7 +47,7 @@ function item(ctx:BatchContext,plan:Plan,target:Plan['targets'][number],commit:b
   const from={model:String(spec.model),reasoning_effort:String(spec.reasoning_effort)};
   // Unclassified targets must report the policy error even if adjustment cannot be computed.
   if(!meta.model_policy?.task_class) {
-    const validation=validateSelection({spec,pathPrefix:'',policy:ctx.policy(),store,by:plan.by,decide:false,previous:meta.model_policy,operation:'batch_adjust',taskLevel:task.level,project,runners:ctx.runners});
+    const validation=validateSelection({spec,pathPrefix:'',policy:ctx.policy(),store,by:plan.by,decide:false,previous:meta.model_policy,operation:'batch_adjust',waiversExplicit:false,taskLevel:task.level,project,runners:ctx.runners});
     return skip('validation_failed',{violations:validation.violations});
   }
   if(spec.reasoning_effort==='default') return skip('not_adjustable');
@@ -74,7 +74,7 @@ function item(ctx:BatchContext,plan:Plan,target:Plan['targets'][number],commit:b
     if(!next) return skip(body.adjust.effort_delta<0?'at_floor':'at_ceiling');effort=next;
   }
   Object.assign(spec,{model,reasoning_effort:effort,tier_rationale:body.tier_rationale});
-  const check=validateSelection({spec,pathPrefix:'',policy:ctx.policy(),store,by:plan.by,decide:false,previous:meta.model_policy,operation:'batch_adjust',taskLevel:task.level,project,runners:ctx.runners});
+  const check=validateSelection({spec,pathPrefix:'',policy:ctx.policy(),store,by:plan.by,decide:false,previous:meta.model_policy,operation:'batch_adjust',waiversExplicit:false,taskLevel:task.level,project,runners:ctx.runners});
   for(const v of check.violations) if(v.path==='model'||v.path==='reasoning_effort') v.path=`${v.path}.requested`;
   if(check.violations.length) return skip('validation_failed',{violations:check.violations});
   if(commit) {

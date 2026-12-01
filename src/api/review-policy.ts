@@ -4,7 +4,7 @@ import { isTerminal } from '../core/state-machine.js';
 import type { RunMetadata, Violation, WarningItem } from './types.js';
 export interface BatchRun {id:string;spec:Record<string,unknown>}
 interface Subject {id:string;role:unknown;runner:unknown;taskClass:unknown;project:string;sha:string|null;depends:string[];spec?:Record<string,unknown>}
-export function reviewAndDependencies(params:{store:Store;spec:Record<string,unknown>;projectId:string;path:string;runId?:string|undefined;batchRuns?:BatchRun[]|undefined;decide:boolean;operation?:string|undefined}) {
+export function reviewAndDependencies(params:{store:Store;spec:Record<string,unknown>;projectId:string;path:string;runId?:string|undefined;batchRuns?:BatchRun[]|undefined;decide:boolean;waiversExplicit?:boolean;operation?:string|undefined}) {
   const {store,spec}=params,violations:Violation[]=[],warnings:WarningItem[]=[];
   const field=(f:string)=>params.path?`${params.path}.${f}`:f;
   const add=(rule:string,path:string,kind:Violation['kind']='review')=>violations.push({rule,kind,path,message:rule});
@@ -24,7 +24,7 @@ export function reviewAndDependencies(params:{store:Store;spec:Record<string,unk
   const waiverNames=new Set<string>();
   for(const waiver of (spec.waivers as unknown[]|undefined)??[]) {
     const w=waiver as Record<string,unknown>;
-    if(!w||typeof w!=='object'||w.rule!=='REVIEW_SAME_RUNNER'||typeof w.reason!=='string'||!w.reason.trim()||w.reason.length>200||Object.keys(w).some(k=>!['rule','reason'].includes(k))||!params.decide) add('WAIVER_INVALID',field('waivers'),'policy');
+    if(!w||typeof w!=='object'||w.rule!=='REVIEW_SAME_RUNNER'||typeof w.reason!=='string'||!w.reason.trim()||w.reason.length>200||Object.keys(w).some(k=>!['rule','reason'].includes(k))||(params.waiversExplicit!==false&&!params.decide)) add('WAIVER_INVALID',field('waivers'),'policy');
     else waiverNames.add(w.rule as string);
   }
   for(const [i,id] of [...new Set(dependencies)].entries()) {

@@ -100,4 +100,15 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
   const r=await settled(id),version=r.version;expect(r.continued_by).toEqual([]);const alert=alerts(id).find(e=>e.data.kind==='model_policy_auto_continue_blocked');expect((alert?.data.detail as any).violations.some((v:any)=>v.rule==='MODEL_POLICY_UNCLASSIFIED')).toBe(true);await rt.tick();expect((await get(id)).version).toBe(version);
  });
 
+ it('S-47(c),S-48(h): effective journal failure rolls back reports, guard, candidate, cursor and alerts',async()=>{
+  const id=await create(scenario([{op:'complete'}]));const launch=vi.spyOn(rt.host,'launch').mockImplementation(()=>{});rt.start(id);launch.mockRestore();
+  const {ingest,cursor}=await import('../../dist/store/ingest.js');const {emptyUsage}=await import('../../dist/core/types.js');
+  const before=await get(id),seq=rt.store.meta().high,path=join(root,'rollback.ndjson'),usage={...emptyUsage(),steps:1,turns:0,completeness:'exact'};
+  const frames=[{type:'session.started',data:{native_session_id:null,native_version:null,model:{effective:null,effective_source:'unknown'},reasoning_effort:{effective:'medium',effective_source:'native_reported'}}},{type:'run.finished',data:{outcome:'completed',error:null,work_started:true,final_message:'done',usage,model:{effective:'fake-low',effective_source:'native_reported'},reasoning_effort:{effective:'medium',effective_source:'native_reported'},steps:1,turns:0,resume_token:null,native_session_id:null,native_exit:null}}];
+  writeFileSync(path,frames.map((e,i)=>JSON.stringify({jsonrpc:'2.0',method:'event',params:{...e,seq:i+1,ts:new Date().toISOString()}})).join('\n')+'\n');
+  rt.store.db.exec("CREATE TRIGGER fail_effective BEFORE INSERT ON api_journal WHEN json_extract(NEW.payload,'$.data.stage')='effective' BEGIN SELECT RAISE(ABORT,'effective_fault'); END");
+  expect(()=>ingest(rt.store,id,path)).toThrow('effective_fault');expect(await get(id)).toEqual(before);expect(rt.store.get(id).stop).toBeNull();expect(rt.store.get(id).candidate).toBeNull();expect(cursor(rt.store,id,1).offset).toBe(0);expect(rt.store.meta().high).toBe(seq);
+  rt.store.db.exec('DROP TRIGGER fail_effective');expect(ingest(rt.store,id,path)).toBe(2);expect(rt.store.get(id).stop?.reason).toBe('model_policy_breach');expect(rt.store.get(id).candidate?.stopPrecedes).toBe(true);const after=await get(id),afterSeq=rt.store.meta().high;expect(ingest(rt.store,id,path)).toBe(0);expect(await get(id)).toEqual(after);expect(rt.store.meta().high).toBe(afterSeq);
+ });
+
 });

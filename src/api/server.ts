@@ -149,18 +149,18 @@ export function createApiServer(config: ServerConfig): ApiServer {
   const { runtime } = config;
   const store = runtime.store;
   let modelPolicy = loadModelPolicy(config.modelPolicy, config.runners.map(r => r.id));
+  const tokens = new TokenRegistry(config.tokens);
   ensureApiSchema(store.db);
 
   const persistedPolicy = store.db.prepare('SELECT payload FROM api_model_policy WHERE id=1').get() as {payload:string}|undefined;
   if (persistedPolicy) {
     const old = JSON.parse(persistedPolicy.payload) as typeof modelPolicy;
-    if (modelPolicy.version < old.version || (modelPolicy.version === old.version && (modelPolicy.id !== old.id || modelPolicy.sha256 !== old.sha256))) throw new Error('MODEL_POLICY_VERSION_INVALID');
+    if (modelPolicy.version < old.version || modelPolicy.version > old.version+1 || (modelPolicy.version === old.version && canonicalJson(modelPolicy)!==canonicalJson(old))) throw new Error('MODEL_POLICY_VERSION_INVALID');
   }
   store.transaction(() => store.db.prepare('INSERT INTO api_model_policy(id,payload) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(JSON.stringify(modelPolicy)));
   const instanceId = config.instanceId ?? 'mac-instance';
   const implVersion = config.implVersion ?? '0.1.0';
   const runBranchPrefix = config.runBranchPrefix ?? 'mac';
-  const tokens = new TokenRegistry(config.tokens);
   const projectMap = new Map<string, ProjectConfig>(config.projects.map(p => [p.id, p]));
   const bootId = store.meta().boot ?? `epoch-${runtime.epoch}`;
   const idempotency = new IdempotencyManager(
@@ -193,13 +193,14 @@ export function createApiServer(config: ServerConfig): ApiServer {
     lineage?: RunMetadata['lineage'];
     previous?: ModelPolicyRecord | null | undefined;
     batchRuns?: BatchRun[];
+    waiversExplicit?: boolean;
     operation?: PolicyDecision['operation'] | undefined;
   }): { run: Run; meta: RunMetadata; warnings: WarningItem[] } => {
     const { runId, taskId, taskLevel, project, spec, principal, now } = params;
     const check = validateSelection({
       spec,
       pathPrefix: 'run',
-      policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: params.previous, operation: params.operation, runId, batchRuns:params.batchRuns,
+      policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: params.previous, operation: params.operation, runId, batchRuns:params.batchRuns, waiversExplicit:params.waiversExplicit,
       taskLevel,
       project,
       runners: config.runners,
@@ -360,7 +361,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
     const spec=specFromRun(meta,run);
     const sha=run.preservation.sha??run.workspaceHead??meta.base.sha;
     spec.base=sha?{kind:'commit',sha}:{kind:meta.base.kind,...(meta.base.ref?{ref:meta.base.ref}:{})};
-    const check=validateSelection({spec,pathPrefix:'overrides',policy:modelPolicy,store,by:'framework',decide:false,previous:meta.model_policy,operation:'auto_continue',classPath:'overrides.task_class',taskLevel:task.level,project,runners:config.runners});
+    const check=validateSelection({spec,pathPrefix:'overrides',policy:modelPolicy,store,by:'framework',decide:false,previous:meta.model_policy,operation:'auto_continue',waiversExplicit:false,classPath:'overrides.task_class',taskLevel:task.level,project,runners:config.runners});
     if(check.violations.length) {
       store.emit('alert',{kind:'model_policy_auto_continue_blocked',subject:{run_id:run.id},detail:{source_run_id:run.id,task_class:meta.model_policy?.task_class??null,policy:{id:modelPolicy.id,version:modelPolicy.version},violations:check.violations}},run,now);
       policyJournal(store,meta,'auto_continue_blocked',{task_class:meta.model_policy?.task_class??null,policy:{id:modelPolicy.id,version:modelPolicy.version,sha256:modelPolicy.sha256},violations:check.violations},now);return;
@@ -1774,7 +1775,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         fallbacks: bodyObj.fallbacks ?? meta.placement.fallbacks,
       };
       const check = validateSelection({
-        policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, runId, operation: 'patch', classPath: 'task_class', overridePath: 'policy_override',
+        policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, runId, inputFields:bodyObj,waiversExplicit:'waivers' in bodyObj, operation: 'patch', classPath: 'task_class', overridePath: 'policy_override',
         spec: candidateSpec,
         pathPrefix: 'run',
         taskLevel,
@@ -2214,7 +2215,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           workspace: meta.workspace_mode,
           read_only: meta.policy.read_only,
           toolchain_write: meta.policy.toolchain_write,
-          base: baseSha ? { kind: 'commit', sha: baseSha } : { kind: meta.base.kind, ...(meta.base.ref ? { ref: meta.base.ref } : {}) },
+          ...(baseSha ? {base:{kind:'commit',sha:baseSha}} : meta.review_of && meta.base.kind==='commit' ? {} : {base:{kind:meta.base.kind,...(meta.base.ref?{ref:meta.base.ref}:{})}}),
           timeouts: overrides.timeouts
             ? { ...source.timeouts, ...(overrides.timeouts as Record<string, unknown>) }
             : source.timeouts,
@@ -2226,7 +2227,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           waivers: overrides.waivers ?? meta.waivers,
           budget: overrides.budget ?? null,
         };
-        const check = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, operation: 'continue', classPath: 'overrides.task_class', overridePath: 'overrides.policy_override', spec: newSpec, pathPrefix: 'overrides', taskLevel: task.level, project, runners: config.runners });
+        const check = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, inputFields:overrides,waiversExplicit:'waivers' in overrides, operation: 'continue', classPath: 'overrides.task_class', overridePath: 'overrides.policy_override', spec: newSpec, pathPrefix: 'overrides', taskLevel: task.level, project, runners: config.runners });
         if (check.violations.length > 0) {
           const schema=check.violations.some(v=>v.rule==='SCHEMA_INVALID');
           return { status: schema?400:422, body: { error: { code: schema?'invalid_request':'validation_failed', message: 'Validation failed on continue', retryable: false, retry_after_s: null, request_id: requestId, ...(schema?{details:{violations:check.violations.filter(v=>!v.rule.startsWith('MODEL_POLICY_'))}}:{violations:check.violations}) } }, projectId: meta.project_id };
@@ -2248,7 +2249,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           principal,
           now,
           continues: { run_id: source.id, mode: String(mode), sha: baseSha },
-          lineage, previous: meta.model_policy, operation: 'continue',
+          lineage, previous: meta.model_policy, waiversExplicit:'waivers' in overrides, operation: 'continue',
         });
 
         const rehome=bodyObj.rehome_dependents===false?{forbidden:false,invalid:false,changes:[],skipped:[],warnings:[]}:planRehome(store,source,built.run,built.meta,principal.scopes.includes('control'));

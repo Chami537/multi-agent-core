@@ -17,6 +17,7 @@ export function originDecision(store: Store, previous?: ModelPolicyRecord | null
 
 export function validateSelection(params: Parameters<typeof validateRunSpec>[0] & {
   policy: ModelPolicy; store: Store; by: string; decide: boolean; previous?: ModelPolicyRecord | null | undefined;
+  inputFields?: Record<string,unknown> | undefined; waiversExplicit?: boolean | undefined;
   runId?: string | undefined; batchRuns?: BatchRun[] | undefined;
   operation?: PolicyDecision['operation'] | undefined; overrideInput?: unknown; classPath?: string; overridePath?: string;
 }) {
@@ -35,13 +36,21 @@ export function validateSelection(params: Parameters<typeof validateRunSpec>[0] 
       }) ?? []});
   });
   if(check.violations.some(v=>v.rule==='SCHEMA_INVALID')) return {...check, modelPolicy:null};
-  const review=reviewAndDependencies({store:params.store,spec:params.spec,projectId:params.project.id,path:params.pathPrefix,runId:params.runId,batchRuns:params.batchRuns,decide:params.decide,operation:params.operation});
+  const review=reviewAndDependencies({store:params.store,spec:params.spec,projectId:params.project.id,path:params.operation==='patch'?'':params.pathPrefix,runId:params.runId,batchRuns:params.batchRuns,decide:params.decide,waiversExplicit:params.waiversExplicit??!params.previous,operation:params.operation});
   check.violations.push(...review.violations);check.warnings.push(...review.warnings);
   const evaluation = evaluateModelPolicy({policy:params.policy,taskClass:params.spec.task_class,placements,
     override:params.overrideInput !== undefined ? params.overrideInput : params.spec.policy_override,
     previous:params.previous ?? null,origin:originDecision(params.store,params.previous),decide:params.decide,by:params.by,
     operation:params.operation??'create',now:Date.now(),warnings:review.warnings,...(params.classPath ? {classPath:params.classPath} : {}),...(params.overridePath ? {overridePath:params.overridePath} : {})});
   check.violations.push(...evaluation.violations);
+  if(params.operation==='patch'||params.operation==='continue') for(const v of check.violations) {
+    if(!v.rule.startsWith('MODEL_POLICY_'))continue;
+    const base=params.pathPrefix?`${params.pathPrefix}.`:'';
+    const field=v.path.startsWith(base)?v.path.slice(base.length):v.path;
+    if(field==='model'||field==='reasoning_effort') v.path=params.inputFields&&field in params.inputFields?(params.operation==='continue'?`overrides.${field}`:field):`${field}.requested`;
+    else if(/^fallbacks\[\d+\]\.(model|reasoning_effort)$/.test(field))v.path=params.inputFields&&'fallbacks' in params.inputFields?(params.operation==='continue'?`overrides.${field}`:field):`placement.${field}`;
+  }
+
   return {...check,modelPolicy:evaluation.record};
 }
 
