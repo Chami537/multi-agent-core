@@ -1,3 +1,4 @@
+import { nativeEffort } from '../core/launch.js';
 import { chooseDispatchTarget } from './dispatch.js';
 import { move } from '../core/lifecycle.js';
 import { stateEvent } from '../store/ingest.js';
@@ -70,7 +71,7 @@ export function configureRunLifecycle(params: {
     const model = account.models.find(m => m.id === run.model)!;
     const features = effectiveFeatures(runner, account);
     run.modelPolicyContext = { decisionId:decision.decision_id,placement,model:run.model,tier:model.tier,effort:run.reasoningEffort,
-      controlled:model.efforts.some(e=>e!=='default'),rule:structuredClone(pd.rule),catalog:structuredClone(account.models),modelReporting:features.model_reporting,effortReporting:features.effort_reporting };
+      controlled:model.efforts.some(e=>e!=='default'),effortMapping:Object.fromEntries(model.efforts.filter(e=>nativeEffort(e)!==null).map(e=>[nativeEffort(e)!,e])),rule:structuredClone(pd.rule),catalog:structuredClone(account.models),modelReporting:features.model_reporting,effortReporting:features.effort_reporting };
   });
   runtime.setPrepareStart((run, now) => {
     const meta = getRunMeta(run.id);

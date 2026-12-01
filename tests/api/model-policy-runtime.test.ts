@@ -28,6 +28,7 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
  it('S-48(h): final-only breach pauses before completed candidate, saves WIP, opens approval',async()=>{
   const id=await create(scenario([{op:'write_file',path:'work.txt',content:'saved'},{op:'complete',model_effective:'fake-low'}],{model_effective:null}));rt.start(id);const r=await settled(id);
   expect(r.state).toBe('paused');expect(r.state_reason).toMatchObject({code:'model_policy_breach',category:'guard'});expect(r.result.wip_sha).toMatch(/^[a-f0-9]{40}$/);expect(r.model_policy.effective).toMatchObject({model:{check:'out_of_policy'},action:'paused'});expect(rt.store.get(id).candidate?.stopPrecedes).toBe(true);
+  const journals=await (await fetch(`${url}/v0/tasks/${r.task_id}/journal`,{headers:headers()})).json() as any;expect(journals.items.some((j:any)=>j.kind==='anomaly'&&j.data.stage==='outcome_candidate'&&j.data.outcome==='completed')).toBe(true);
   const breach=alerts(id).filter(e=>e.data.kind==='model_policy_breach');expect(breach).toHaveLength(1);expect(breach[0].data.detail).toMatchObject({segment:1,dimension:'model',admitted:'fake-mid',effective:'fake-low',action:'paused'});
   const approvals=await (await fetch(url+'/v0/approvals',{headers:headers()})).json() as any;expect(approvals.items.some((a:any)=>a.kind==='paused_run'&&a.subject.run_id===id&&a.reason.code==='model_policy_breach')).toBe(true);
  });
@@ -88,6 +89,15 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
   const source=await create(scenario([{op:'complete'}]));const taskId=rt.store.get(source).taskId;
   const response=await fetch(`${url}/v0/tasks/${taskId}/runs`,{method:'POST',headers:headers(),body:JSON.stringify({runs:[{role:'review',title:'review',instructions:prompt(scenario([{op:'complete'}])),runner:'reviewer',model:'@mid',reasoning_effort:'medium',task_class:'complex',tier_rationale:'review',review_of:{run_id:source},degrade:[{capability:'read_only',mode:'advisory',reason:'fake simulation'}]}]})});expect(response.status).toBe(201);const review=(await response.json() as any).runs[0];expect(review.state).toBe('blocked');
   rt.start(source);await settled(source);const ready=await get(review.id);expect(ready.state).toBe('queued');expect(ready.review_of.sha).toBe(rt.store.get(source).workspaceHead);rt.start(review.id);expect(rt.store.get(review.id).state).toBe('running');await settled(review.id);
+ });
+
+ it('Native-only mapped effort remains backed by reported evidence',async()=>{
+  const id=await create(scenario([{op:'complete'}],{effort_effective:null,effort_effective_native:'m'}));rt.start(id);const r=await settled(id);expect(r.state).toBe('done');expect(r.model_policy.effective.reasoning_effort).toMatchObject({effective:'medium',effective_native:'m',source:'runner_reported',check:'consistent'});expect(r.reasoning_effort.effective).toBe('medium');
+ });
+ it('S-43(e): an unclassified legacy source is blocked once on automatic continuation',async()=>{
+  const id=await create(scenario([{op:'sleep',ms:100},{op:'fail',error:{code:'quota_exhausted'},work_started:true}]),{on_interrupt:'auto_continue'});rt.start(id);
+  rt.store.transaction(()=>{const row=rt.store.db.prepare('SELECT payload FROM api_runs WHERE id=?').get(id) as {payload:string};const m=JSON.parse(row.payload);delete m.model_policy;rt.store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(m),id);});
+  const r=await settled(id),version=r.version;expect(r.continued_by).toEqual([]);const alert=alerts(id).find(e=>e.data.kind==='model_policy_auto_continue_blocked');expect((alert?.data.detail as any).violations.some((v:any)=>v.rule==='MODEL_POLICY_UNCLASSIFIED')).toBe(true);await rt.tick();expect((await get(id)).version).toBe(version);
  });
 
 });

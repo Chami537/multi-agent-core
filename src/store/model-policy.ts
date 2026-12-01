@@ -1,3 +1,4 @@
+import { ulid } from '../api/protocol.js';
 import type { Store } from './database.js';
 import type { RunMetadata } from '../api/types.js';
 import { checkEffective, type PolicyExecutionContext } from '../core/model-policy-effective.js';
@@ -25,7 +26,7 @@ export function reconcileStoredPolicy(store: Store, run: Run, now: number, ended
     const current = workspaceState(run.workspace);
     retryWithoutReports = noWorkProduced(finished,{toolOrFileEvent:run.hadWorkEvents,headUnchanged:run.workspaceHead===null||current.head===null?null:run.workspaceHead===current.head,clean:current.clean});
   }
-  const effective = checkEffective({context,previous:retryWithoutReports ? run.modelPolicySegmentBaseline ?? null : previous,segment:run.segment,reported:{model:run.reportedModel,reasoning_effort:run.reportedEffort},ended,retryWithoutReports,now});
+  const effective = checkEffective({context,baseline:run.modelPolicySegmentBaseline??null,previous:retryWithoutReports ? run.modelPolicySegmentBaseline ?? null : previous,segment:run.segment,reported:{model:run.reportedModel,reasoning_effort:run.reportedEffort},ended,retryWithoutReports,now});
   if (effective === previous) return;
   const alerts = run.modelPolicyAlerts ??= [];
   for (const dimension of ['model','reasoning_effort'] as const) {
@@ -51,9 +52,17 @@ export function reconcileStoredPolicy(store: Store, run: Run, now: number, ended
   const signature = (e: typeof effective | null) => e ? JSON.stringify([e.model.check,e.reasoning_effort.check,e.model.worst,e.reasoning_effort.worst,e.check,e.action]) : null;
   const journalChanged=signature(previous)!==signature(effective);
   mp.effective=effective;
+  if(run.reportedEffort && effective.reasoning_effort.effective!==null && effective.reasoning_effort.source==='runner_reported') run.reportedEffort.effective=effective.reasoning_effort.effective;
   const records=buildModelAndEffortRecords(run,meta);Object.assign(meta,records);
   run.version++;
   store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta),run.id);
   if(journalChanged) policyJournal(store,meta,'effective',{decision_id:context.decisionId,effective},now);
   store.emit('run.model_effective',{model:records.model_record,reasoning_effort:records.effort_record,model_policy:effective,mismatch:records.model_record.mismatch||records.effort_record.mismatch,version:run.version},run,now);
+}
+
+export function journalPolicyCandidate(store: Store, run: Run, outcome: string, now: number): void {
+  if(!run.modelPolicyContext||!run.stop)return;
+  const entry={id:ulid('jnl',now),task_id:run.taskId,kind:'anomaly',data:{stage:'outcome_candidate',run_id:run.id,segment:run.segment,outcome,stop_request:{kind:run.stop.kind,reason:run.stop.reason}},by:'framework',at:new Date(now).toISOString()};
+  store.db.prepare('INSERT INTO api_journal(id,task_id,project_id,payload,created_at) VALUES (?,?,?,?,?)').run(entry.id,run.taskId,run.projectId,JSON.stringify(entry),now);
+  store.emit('journal.appended',{entry},{projectId:run.projectId,taskId:run.taskId},now);
 }

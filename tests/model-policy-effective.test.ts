@@ -33,4 +33,13 @@ describe('§19.7 per-segment checks',()=>{
   it('S-48(i): excluded T8 with no reports preserves earlier counted segment',()=>{
     const previous=check();expect(check({previous,segment:2,reported:report(null,null),ended:true,retryWithoutReports:true})).toEqual(previous);
   });
+  it('Native evidence that maps uniquely to the catalog is normalized before comparison',()=>{
+    const c:any=context();c.effortMapping={m:'medium',h:'high'};
+    const r=check({context:c,reported:{...report(),reasoning_effort:{effective:null,effective_native:'m',effective_source:'native_reported'}}});expect(r.reasoning_effort).toMatchObject({effective:'medium',effective_native:'m',check:'consistent'});
+  });
+  it('A provisional second-segment pending check preserves the earliest consistent tie',()=>{
+    const baseline=check(),pending=check({previous:baseline,baseline,segment:2,reported:report(null,null)});
+    const recovered=check({previous:pending,baseline,segment:2});expect(recovered.model.worst).toMatchObject({check:'consistent',segment:1});expect(recovered.reasoning_effort.worst).toMatchObject({check:'consistent',segment:1});
+  });
+
 });

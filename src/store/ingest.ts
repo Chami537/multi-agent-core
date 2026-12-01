@@ -1,4 +1,4 @@
-import { reconcileStoredPolicy } from './model-policy.js';
+import { reconcileStoredPolicy, journalPolicyCandidate } from './model-policy.js';
 import { recordCandidate } from '../core/lifecycle.js';
 import type { Finished } from '../core/types.js';
 import { createHash } from 'node:crypto';
@@ -55,7 +55,7 @@ export function ingest(store: Store, runId: string, path: string, now = Date.now
             try { applyEvent(run, e, now, true); } catch (error) { run.protocolViolation = String(error); valid = false; }
             if (valid) {
               if (['session.started', 'model.changed', 'run.finished'].includes(e.type)) reconcileStoredPolicy(store, run, now, e.type === 'run.finished', e.type === 'run.finished' ? e.data as unknown as Finished : undefined);
-              if (e.type === 'run.finished') recordCandidate(run, e.data as unknown as Finished, now);
+              if (e.type === 'run.finished') {recordCandidate(run, e.data as unknown as Finished, now);journalPolicyCandidate(store,run,String(e.data.outcome),now);}
             }
           } else reduce(run, e, now);
           if (run.stop !== stopBefore) {
