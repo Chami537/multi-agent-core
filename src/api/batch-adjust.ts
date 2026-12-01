@@ -80,12 +80,12 @@ function item(ctx:BatchContext,plan:Plan,target:Plan['targets'][number],commit:b
   if(commit) {
     meta.model_policy=check.modelPolicy!;meta.model_record.requested=model;meta.effort_record.requested=effort;meta.tier_rationale=body.tier_rationale;
     const fromState=run.state;
-    const available=chooseDispatchTarget(run,meta,project,task.level,ctx.runners);
+    const available=chooseDispatchTarget(run,meta,project,task.level,ctx.runners,store);
     if(run.state!=='paused') {
       const to=meta.depends_on.some(id=>store.get(id).state!=='done')?'blocked':available?'queued':'held';
       if(to!==run.state) move(run,to,to==='blocked'?'dependency_pending':to==='held'?'no_legal_target':null,undefined);
     }
-    run.version++;store.put(run);store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta),run.id);decisionJournal(store,meta);
+    run.version++;store.put(run);store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta),run.id);decisionJournal(store,meta,Date.now(),check.warnings);
     store.emit('run.updated',{version:run.version,changes:{model,reasoning_effort:effort,model_policy:meta.model_policy}},run);
     if(fromState!==run.state) stateEvent(store,run,fromState,Date.now());
   }

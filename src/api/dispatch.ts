@@ -1,4 +1,6 @@
 import type { Run } from '../core/types.js';
+import type { Store } from '../store/database.js';
+import { reviewAndDependencies } from './review-policy.js';
 import { validateRunSpec, type ResolvedRunTarget } from './validation.js';
 import type { Level, ProjectConfig, RunMetadata, RunnerCapability } from './types.js';
 
@@ -13,12 +15,15 @@ export function fallbackSpec(spec: Record<string,unknown>, f: Record<string,unkn
   return {...spec,runner:f.runner,account:f.account??null,model:f.model,reasoning_effort:f.reasoning_effort,degrade:f.degrade??[],fallbacks:[],policy_override:undefined};
 }
 /** Select only preauthorized placements. A new deployment policy never retroactively re-admits a queued run. */
-export function chooseDispatchTarget(run: Run, meta: RunMetadata, project: ProjectConfig, taskLevel: Level, runners: RunnerCapability[]): boolean {
+export function chooseDispatchTarget(run: Run, meta: RunMetadata, project: ProjectConfig, taskLevel: Level, runners: RunnerCapability[], store:Store): boolean {
   const spec=specFromRun(meta,run);
   const placements=[spec,...meta.placement.fallbacks.map(f=>fallbackSpec(spec,f as Record<string,unknown>))];
   for(let i=0;i<placements.length;i++) {
     const selected=placements[i]!;
     const check=validateRunSpec({spec:selected,pathPrefix:'run',taskLevel,project,runners});
+    // Frozen review constraints follow the actual placement; A1 admission stays immutable.
+    const review=reviewAndDependencies({store,spec:{...selected,fallbacks:[]},projectId:project.id,path:'run',runId:run.id,decide:false,waiversExplicit:false});
+    if(check.violations.length||review.violations.length) continue;
     const resolved=check.resolved;
     if(!resolved || resolved.runner.health.status==='down' || resolved.runner.admission.status!=='admitted') continue;
     const candidate=resolved.candidates.find(c=>{

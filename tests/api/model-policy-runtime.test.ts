@@ -94,6 +94,23 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
  it('Native-only mapped effort remains backed by reported evidence',async()=>{
   const id=await create(scenario([{op:'complete'}],{effort_effective:null,effort_effective_native:'m'}));rt.start(id);const r=await settled(id);expect(r.state).toBe('done');expect(r.model_policy.effective.reasoning_effort).toMatchObject({effective:'medium',effective_native:'m',source:'runner_reported',check:'consistent'});expect(r.reasoning_effort.effective).toBe('medium');
  });
+ it('N3: deferred pinned review SHA is rechecked on completion and before real dispatch',async()=>{
+  const reviewer=structuredClone(caps[0]);reviewer.id='reviewer';caps.push(reviewer);
+  const oldSha=execFileSync('git',['-C',join(root,'repo'),'rev-parse','HEAD'],{encoding:'utf8',timeout:5000}).trim();
+  const source=await create(scenario([{op:'write_file',path:'new.txt',content:'new'},{op:'complete'}]));
+  const response=await fetch(`${url}/v0/tasks/${rt.store.get(source).taskId}/runs`,{method:'POST',headers:headers(),body:JSON.stringify({runs:[{role:'review',title:'review',instructions:prompt(scenario([{op:'complete'}])),runner:'reviewer',model:'@mid',reasoning_effort:'medium',task_class:'complex',tier_rationale:'review',review_of:{run_id:source,sha:oldSha},read_only:false}]})});expect(response.status).toBe(201);const review=(await response.json() as any).runs[0];
+  rt.start(source);await settled(source);expect(rt.store.get(source).workspaceHead).not.toBe(oldSha);expect((await get(review.id)).state).toBe('held');
+  // A stale queued row after restart must still fail closed at the launch gate.
+  rt.store.transaction(()=>{const r=rt.store.get(review.id);r.state='queued';r.reason=null;rt.store.put(r);});
+  expect(()=>rt.start(review.id)).toThrow('capacity_or_state_unavailable');expect(rt.store.get(review.id).segment).toBe(0);expect(rt.store.get(review.id).state).toBe('held');
+ });
+ it('N1: dispatch compares the actual subject fallback runner without replacing its A1 decision',async()=>{
+  const alternate=structuredClone(caps[0]);alternate.id='alternate';caps.push(alternate);
+  const source=await create(scenario([{op:'complete'}]),{fallbacks:[{runner:'alternate',model:'@mid',reasoning_effort:'medium'}]});
+  const response=await fetch(`${url}/v0/tasks/${rt.store.get(source).taskId}/runs`,{method:'POST',headers:headers(),body:JSON.stringify({runs:[{role:'review',title:'review',instructions:prompt(scenario([{op:'complete'}])),runner:'alternate',model:'@mid',reasoning_effort:'medium',task_class:'complex',tier_rationale:'review',review_of:{run_id:source},read_only:false}]})});expect(response.status).toBe(201);const review=(await response.json() as any).runs[0],decision=review.model_policy.policy_decision;
+  caps[0].health.status='down';rt.start(source);await settled(source);expect((await get(source)).placement.runner).toBe('alternate');
+  expect((await get(review.id)).state).toBe('held');expect(()=>rt.start(review.id)).toThrow('capacity_or_state_unavailable');expect(rt.store.get(review.id).segment).toBe(0);expect((await get(review.id)).model_policy.policy_decision).toEqual(decision);
+ });
  it('S-43(e): an unclassified legacy source is blocked once on automatic continuation',async()=>{
   const id=await create(scenario([{op:'sleep',ms:100},{op:'fail',error:{code:'quota_exhausted'},work_started:true}]),{on_interrupt:'auto_continue'});rt.start(id);
   rt.store.transaction(()=>{const row=rt.store.db.prepare('SELECT payload FROM api_runs WHERE id=?').get(id) as {payload:string};const m=JSON.parse(row.payload);delete m.model_policy;rt.store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(m),id);});

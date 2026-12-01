@@ -5,7 +5,7 @@ import { ulid } from './protocol.js';
 import type { ModelPolicy } from '../core/model-policy.js';
 import { evaluateModelPolicy, type AdmissionPlacement, type ModelPolicyRecord, type PolicyDecision } from '../core/model-policy-admission.js';
 import { validateRunSpec } from './validation.js';
-import type { JournalRecord, RunMetadata } from './types.js';
+import type { JournalRecord, RunMetadata, WarningItem } from './types.js';
 
 export function originDecision(store: Store, previous?: ModelPolicyRecord | null): PolicyDecision | null {
   const decision = previous?.policy_decision;
@@ -36,12 +36,12 @@ export function validateSelection(params: Parameters<typeof validateRunSpec>[0] 
       }) ?? []});
   });
   if(check.violations.some(v=>v.rule==='SCHEMA_INVALID')) return {...check, modelPolicy:null};
-  const review=reviewAndDependencies({store:params.store,spec:params.spec,projectId:params.project.id,path:params.operation==='patch'?'':params.pathPrefix,runId:params.runId,batchRuns:params.batchRuns,decide:params.decide,waiversExplicit:params.waiversExplicit??!params.previous,operation:params.operation});
+  const review=reviewAndDependencies({store:params.store,spec:params.spec,projectId:params.project.id,path:params.operation==='patch'?'':params.pathPrefix,runId:params.runId,batchRuns:params.batchRuns,decide:params.decide,waiversExplicit:params.waiversExplicit??!params.previous,operation:params.operation,resolveTiers:spec=>validateRunSpec({...params,spec}).resolved?.candidates.map(c=>c.tier)??[]});
   check.violations.push(...review.violations);check.warnings.push(...review.warnings);
   const evaluation = evaluateModelPolicy({policy:params.policy,taskClass:params.spec.task_class,placements,
     override:params.overrideInput !== undefined ? params.overrideInput : params.spec.policy_override,
     previous:params.previous ?? null,origin:originDecision(params.store,params.previous),decide:params.decide,by:params.by,
-    operation:params.operation??'create',now:Date.now(),warnings:review.warnings,...(params.classPath ? {classPath:params.classPath} : {}),...(params.overridePath ? {overridePath:params.overridePath} : {})});
+    operation:params.operation??'create',now:Date.now(),warnings:review.warnings.filter(w=>w.rule==='REVIEW_CLASS_BELOW_SUBJECT'),...(params.classPath ? {classPath:params.classPath} : {}),...(params.overridePath ? {overridePath:params.overridePath} : {})});
   check.violations.push(...evaluation.violations);
   if(params.operation==='patch'||params.operation==='continue') for(const v of check.violations) {
     if(!v.rule.startsWith('MODEL_POLICY_'))continue;
@@ -59,7 +59,13 @@ export function policyJournal(store: Store, meta: RunMetadata, stage: 'decision'
   store.db.prepare('INSERT INTO api_journal(id,task_id,project_id,payload,created_at) VALUES (?,?,?,?,?)').run(entry.id,meta.task_id,meta.project_id,JSON.stringify(entry),now);
   store.emit('journal.appended',{entry},{projectId:meta.project_id,taskId:meta.task_id},now);
 }
-export function decisionJournal(store: Store, meta: RunMetadata, now=Date.now()): void {
+export function decisionJournal(store: Store, meta: RunMetadata, now=Date.now(), warnings:WarningItem[]=[]): void {
   const mp = meta.model_policy!;
   policyJournal(store,meta,'decision',{task_class:mp.task_class,requested:mp.requested,policy_decision:mp.policy_decision},now);
+  const frozenWarnings=warnings.filter(w=>w.rule!=='REVIEW_CLASS_BELOW_SUBJECT');
+  if(frozenWarnings.length) {
+    const entry:JournalRecord={id:ulid('jnl',now),task_id:meta.task_id,kind:'decision',data:{stage:'validation_warnings',run_id:meta.id,warnings:frozenWarnings},by:mp.policy_decision!.decided_by,at:new Date(now).toISOString()};
+    store.db.prepare('INSERT INTO api_journal(id,task_id,project_id,payload,created_at) VALUES (?,?,?,?,?)').run(entry.id,meta.task_id,meta.project_id,JSON.stringify(entry),now);
+    store.emit('journal.appended',{entry},{projectId:meta.project_id,taskId:meta.task_id},now);
+  }
 }

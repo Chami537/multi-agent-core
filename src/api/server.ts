@@ -343,7 +343,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       client_ref: typeof spec.client_ref === 'string' ? spec.client_ref : null,
     };
 
-    if (!chooseDispatchTarget(run,meta,project,taskLevel,config.runners)) {run.state='held';run.reason='no_legal_target';}
+    if (!chooseDispatchTarget(run,meta,project,taskLevel,config.runners,store)) {run.state='held';run.reason='no_legal_target';}
     if(meta.depends_on.some(id=>!store.db.prepare('SELECT id FROM runs WHERE id=?').get(id)||store.get(id).state!=='done')) {run.state='blocked';run.reason='dependency_pending';}
     return { run, meta, warnings: check.warnings };
   };
@@ -373,7 +373,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
     store.db.prepare('UPDATE api_tasks SET payload=? WHERE id=?').run(JSON.stringify(task),task.id);
     store.put(built.run);
     store.db.prepare('INSERT INTO api_runs(id,task_id,project_id,client_ref,spec_fingerprint,payload,created_at) VALUES (?,?,?,?,?,?,?)').run(built.run.id,task.id,project.id,null,sha256Hex(canonicalJson(spec)),JSON.stringify(built.meta),now);
-    decisionJournal(store,built.meta,now);store.emit('run.created',{run:serializeRun(built.run,built.meta,null),version:built.run.version},built.run,now);stateEvent(store,built.run,null,now);
+    decisionJournal(store,built.meta,now,built.warnings);store.emit('run.created',{run:serializeRun(built.run,built.meta,null),version:built.run.version},built.run,now);stateEvent(store,built.run,null,now);
   }});
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1002,12 +1002,12 @@ export function createApiServer(config: ServerConfig): ApiServer {
         const now = Date.now();
         const taskId = ulid('task', now);
         const taskLevel = bodyObj.level as Level;
-        const createdRuns: { run: Run; meta: RunMetadata }[] = [];
+        const createdRuns: { run: Run; meta: RunMetadata; warnings: WarningItem[] }[] = [];
         const planned:BatchRun[]=(runsInput as Record<string,unknown>[]).map(spec=>({id:ulid('run',now),spec}));
         const resolvedPlan=planned.map(r=>({...r,spec:resolveBatchRefs(r.spec,planned)}));
         for (const r of resolvedPlan) {
           const built = buildRunFromSpec({ runId:r.id, taskId, taskLevel, project, spec:r.spec, principal, now, batchRuns:resolvedPlan });
-          createdRuns.push({ run: built.run, meta: built.meta });
+          createdRuns.push(built);
         }
         warnings.splice(0,warnings.length,...warnings.filter(w=>w.rule!=='REVIEW_CLASS_BELOW_SUBJECT'),...createdRuns.flatMap(r=>r.meta.model_policy!.policy_decision!.warnings));
 
@@ -1049,7 +1049,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
             store.db
               .prepare('INSERT INTO api_runs(id, task_id, project_id, client_ref, spec_fingerprint, payload, created_at) VALUES (?,?,?,?,?,?,?)')
               .run(run.id, task.id, project.id, meta.client_ref, specFp, JSON.stringify(meta), now);
-            decisionJournal(store, meta, now);
+            decisionJournal(store, meta, now, createdRuns[i]!.warnings);
             store.emit('run.created', { run: respPayload.runs[i], version: run.version }, run, now);
             stateEvent(store, run, null, now);
           }
@@ -1280,12 +1280,12 @@ export function createApiServer(config: ServerConfig): ApiServer {
         }
 
         const now = Date.now();
-        const createdRuns: { run: Run; meta: RunMetadata }[] = [];
+        const createdRuns: { run: Run; meta: RunMetadata; warnings: WarningItem[] }[] = [];
         const planned:BatchRun[]=(runsInput as Record<string,unknown>[]).map(spec=>({id:ulid('run',now),spec}));
         const resolvedPlan=planned.map(r=>({...r,spec:resolveBatchRefs(r.spec,planned)}));
         for (const r of resolvedPlan) {
           const built = buildRunFromSpec({ runId:r.id, taskId:task.id, taskLevel:task.level, project, spec:r.spec, principal, now, operation:'append', batchRuns:resolvedPlan });
-          createdRuns.push({ run: built.run, meta: built.meta });
+          createdRuns.push(built);
         }
         warnings.splice(0,warnings.length,...warnings.filter(w=>w.rule!=='REVIEW_CLASS_BELOW_SUBJECT'),...createdRuns.flatMap(r=>r.meta.model_policy!.policy_decision!.warnings));
         task.run_ids.push(...createdRuns.map(x => x.run.id));
@@ -1302,7 +1302,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
             store.db
               .prepare('INSERT INTO api_runs(id, task_id, project_id, client_ref, spec_fingerprint, payload, created_at) VALUES (?,?,?,?,?,?,?)')
               .run(run.id, task.id, project.id, meta.client_ref, specFp, JSON.stringify(meta), now);
-            decisionJournal(store, meta, now);
+            decisionJournal(store, meta, now, createdRuns[i]!.warnings);
             store.emit('run.created', { run: respRuns[i], version: run.version }, run, now);
             stateEvent(store, run, null, now);
           }
@@ -1847,12 +1847,12 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const serialized = store.transaction(() => {
         const from=run.state;
         const ready=meta.depends_on.every(id=>store.get(id).state==='done');
-        const available=chooseDispatchTarget(run,meta,project,taskLevel,config.runners);
+        const available=chooseDispatchTarget(run,meta,project,taskLevel,config.runners,store);
         const to=ready?(available?'queued':'held'):'blocked';
         if(to!==run.state) {move(run,to,to==='blocked'?'dependency_pending':to==='held'?'no_legal_target':null);stateEvent(store,run,from,Date.now());}
         store.put(run);
         store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta), run.id);
-        decisionJournal(store, meta);
+        decisionJournal(store, meta,Date.now(),check.warnings);
         store.emit('run.updated', { version: run.version, changes: bodyObj }, run);
         return serializeRun(run, meta, getReleaseState(store, run.id));
       });
@@ -2297,7 +2297,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
             .prepare('INSERT INTO api_runs(id, task_id, project_id, client_ref, spec_fingerprint, payload, created_at) VALUES (?,?,?,?,?,?,?)')
             .run(built.run.id, task.id, project.id, null, sha256Hex(canonicalJson(newSpec)), JSON.stringify(built.meta), now);
           commitRehome(store,rehome,now);
-          decisionJournal(store, built.meta, now);
+          decisionJournal(store, built.meta, now, built.warnings);
           store.emit('run.created', { run: serializedNew, version: built.run.version }, built.run, now);
           stateEvent(store, built.run, null, now);
           idempotency.completeInTransaction(scope, 201, respStr, now, project.id);

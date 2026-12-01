@@ -86,4 +86,27 @@ describe('A1 S-43–S-49 and C-12 supplemental HTTP conformance',()=>{
   expect(JSON.parse((rt.store.db.prepare('SELECT payload FROM api_model_policy WHERE id=1').get() as any).payload).version).toBe(1);
  });
 
+ it('N1: every executable review fallback needs independence or an authorized waiver',async()=>{
+  const reviewer=structuredClone(cfg.runners[0]);reviewer.id='reviewer';cfg.runners.push(reviewer);
+  const source=await create(),review={role:'review',runner:'reviewer',read_only:false,review_of:{run_id:source.body.runs[0].id},fallbacks:[{runner:'fake',model:'@mid',reasoning_effort:'medium'}]};
+  const denied=await create(review);expect(denied.status).toBe(422);expect(denied.body.error.violations).toEqual(expect.arrayContaining([expect.objectContaining({rule:'REVIEW_SAME_RUNNER',path:'runs[0].fallbacks[0].runner'})]));
+  expect((await create({...review,waivers:[{rule:'REVIEW_SAME_RUNNER',reason:'independent process required'}]})).status).toBe(201);
+ });
+ it('N2: mixed explicit and implicit local review edges cannot form a cycle',async()=>{
+  const reviewer=structuredClone(cfg.runners[0]);reviewer.id='reviewer';cfg.runners.push(reviewer);
+  const r=await post('/v0/tasks',{project_id:'p',title:'cycle',goal:'g',level:'L2',runs:[
+   spec({ref:'a',depends_on:['ref:b']}),spec({ref:'b',role:'review',runner:'reviewer',read_only:false,review_of:{run_id:'ref:c'}}),
+   spec({ref:'c',depends_on:['ref:d']}),spec({ref:'d',role:'review',runner:'reviewer',read_only:false,review_of:{run_id:'ref:a'}}),
+  ]});expect(r.status).toBe(422);expect(r.body.error.violations.some((v:any)=>v.rule==='DEP_CYCLE')).toBe(true);expect(rt.store.list()).toHaveLength(0);
+ });
+ it('N4: tier and class warnings are parallel, while decision warnings remain class-only',async()=>{
+  const reviewer=structuredClone(cfg.runners[0]);reviewer.id='reviewer';cfg.runners.push(reviewer);
+  const p=structuredClone(cfg.modelPolicy);p.version=2;p.classes.forEach((c:any)=>c.tier.ceiling='high');expect(api.reloadModelPolicy(p)).toBe(true);
+  const source=await create({model:'@high',task_class:'expert'}),r=await create({role:'review',runner:'reviewer',read_only:false,review_of:{run_id:source.body.runs[0].id},task_class:'complex'});
+  expect(r.status).toBe(201);expect(r.body.warnings.map((w:any)=>w.rule)).toEqual(expect.arrayContaining(['REVIEW_TIER_BELOW_SUBJECT','REVIEW_CLASS_BELOW_SUBJECT']));
+  expect(r.body.runs[0].model_policy.policy_decision.warnings.map((w:any)=>w.rule)).toEqual(['REVIEW_CLASS_BELOW_SUBJECT']);
+  const journal=await (await fetch(`${url}/v0/tasks/${r.body.task.id}/journal`,{headers:headers()})).json() as any;
+  expect(journal.items.some((j:any)=>j.kind==='decision'&&j.data.warnings?.some((w:any)=>w.rule==='REVIEW_TIER_BELOW_SUBJECT'))).toBe(true);
+ });
+
 });

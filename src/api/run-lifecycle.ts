@@ -45,7 +45,7 @@ export function configureRunLifecycle(params: {
     const meta=getRunMeta(run.id);if(!meta) return true;
     const task=store.db.prepare('SELECT payload FROM api_tasks WHERE id=?').get(run.taskId) as {payload:string};
     const before=JSON.stringify([run.account,run.model,run.reasoningEffort,meta.placement]);
-    const available=chooseDispatchTarget(run,meta,projectMap.get(run.projectId)!,JSON.parse(task.payload).level,params.runners);
+    const available=chooseDispatchTarget(run,meta,projectMap.get(run.projectId)!,JSON.parse(task.payload).level,params.runners,store);
     if (before===JSON.stringify([run.account,run.model,run.reasoningEffort,meta.placement]) && ((available && run.state!=='held') || (!available && run.state==='held'))) return available;
     store.transaction(()=> {
       const from=run.state;
@@ -145,6 +145,8 @@ export function configureRunLifecycle(params: {
     syncPausedApproval(store,run,meta,now);
     meta.ended_at = new Date(now).toISOString();
     store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta), run.id);
+    // Dependent validation reads the terminal SHA from this same transaction.
+    store.put(run);
     // Resolve implicit review dependencies in the same terminal transaction.
     const dependents=store.db.prepare('SELECT payload FROM api_runs WHERE project_id=?').all(run.projectId) as {payload:string}[];
     for(const row of dependents) {
@@ -157,7 +159,7 @@ export function configureRunLifecycle(params: {
       }
       const depStates=dm.depends_on.map(id=>id===run.id?run.state:store.get(id).state);
       const task=store.db.prepare('SELECT payload FROM api_tasks WHERE id=?').get(dm.task_id) as {payload:string};
-      const available=chooseDispatchTarget(dependent,dm,projectMap.get(dm.project_id)!,JSON.parse(task.payload).level,params.runners);
+      const available=chooseDispatchTarget(dependent,dm,projectMap.get(dm.project_id)!,JSON.parse(task.payload).level,params.runners,store);
       const to=depStates.every(s=>s==='done')?(available?'queued':'held'):'blocked';
       if(to!==dependent.state) move(dependent,to,to==='blocked'?'dependency_failed':to==='held'?'no_legal_target':null,undefined,now);
       else if(oldMeta!==JSON.stringify(dm))dependent.version++;
