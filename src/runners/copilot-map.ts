@@ -5,8 +5,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { StartParams } from '../core/types.js';
-import { RpcError, strict, type Violation } from './claude-map.js';
+import { emptyUsage, type Finished, type StartParams, type Usage } from '../core/types.js';
+import { redact } from '../host/logs.js';
+import type { Emit, NativeExit, NativeTranslator } from './bridge.js';
+import { clip, errorObject, RpcError, strict, type ErrorObject, type Evidence, type Violation } from './claude-map.js';
 
 export type { NativeExit } from './bridge.js';
 export { RpcError } from './claude-map.js';
@@ -193,4 +195,307 @@ export function nativeEnv(env: NodeJS.ProcessEnv, options: BridgeOptions, start:
     if (start.conformance) out.MAC_CONFORMANCE_SCENARIO = JSON.stringify(start.conformance.scenario);
   }
   return out;
+}
+
+// Tool names copilot 1.0.117 advertises to the model (promptCacheBreakState tool lists in the recordings).
+const toolKinds: [RegExp, string][] = [[/^(bash|read_bash|write_bash|stop_bash|list_bash|powershell|read_powershell|write_powershell|stop_powershell|list_powershell)$/, 'shell'],
+  [/^(view|read_file)$/, 'read'], [/^(create|write_file)$/, 'write'], [/^(apply_patch|edit|str_replace|str_replace_editor)$/, 'edit'], [/^(rg|grep|glob|semantic_code_search)$/, 'search'],
+  [/^(web_fetch|web_search|fetch_copilot_cli_documentation)$/, 'fetch'], [/^(task|read_agent|list_agents|write_agent|search_code_subagent|run_dynamic_workflow|dynamic_workflows_manage)$/, 'task']];
+function toolSummary(tool: string, args: Record<string, unknown>): string {
+  const first = ['command', 'path', 'file_path', 'pattern', 'url', 'query', 'prompt', 'description'].map(k => args[k]).find(v => typeof v === 'string' && v)
+    ?? Object.values(args).find(v => typeof v === 'string' && v);
+  return clip(typeof first === 'string' ? first : tool, 2048).text;
+}
+
+// session.error carries a category (errorType: authentication, authorization, policy, quota, rate_limit,
+// context_limit, query…), an optional finer code, the HTTP status and the message. A failure before any session
+// (signed out, an effort or a resume id the CLI refuses) shows only on stderr.
+export interface SessionError { errorType: string | null; errorCode: string | null; statusCode: number | null; message: string | null }
+const regionText = /not available in your (?:country|region)|(?:country|region|territory) (?:is )?not supported|location is not supported|unsupported[_ ]country/i;
+const overflowText = /context (?:window|length|limit) (?:exceeded|reached)|prompt is too long|max_prompt_tokens_exceeded|context_length_exceeded/i;
+const quotaText = /used all of your (?:ai )?credits|out of (?:ai )?credits|quota (?:exceeded|exhausted)|exhausted your|insufficient[_ ]quota|plan: 100% used/i;
+const authText = /not authenticated|authentication info|please (?:authenticate|sign in)|copilot login|not logged in|bad credentials/i;
+const modelText = /model "[^"]+" is not available|model \S+ is not (?:available|supported)/i;
+const refusedText = /does not support reasoning effort|no session, task, or name matched/i;
+function relative(text: string): number | null {
+  const m = /(?:retry after|try again in|resets? in)\s+(\d+)\s*(s|sec|seconds?|m|min|minutes?|h|hours?)\b/i.exec(text);
+  if (!m) return null;
+  const unit = m[2]!.toLowerCase();
+  return Number(m[1]) * (unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1);
+}
+// A reset time that is not a real instant (2027-02-30, which Date would roll into March) stays in the message only.
+function calendarDate(iso: string): boolean {
+  const [y, m, d] = iso.slice(0, 10).split('-').map(Number) as [number, number, number];
+  const day = new Date(Date.UTC(y, m - 1, d));
+  return !Number.isNaN(Date.parse(iso)) && day.getUTCMonth() === m - 1 && day.getUTCDate() === d;
+}
+export function classify(error: SessionError | null, stderr: string, at: number): ErrorObject {
+  const e = error ?? { errorType: null, errorCode: null, statusCode: null, message: null };
+  const tail = stderr.trim().split('\n').slice(-20).join('\n');
+  const text = (e.message ?? tail).trim(), status = e.statusCode;
+  const native = { code: e.errorCode ?? e.errorType, status, excerpt: text || null };
+  const by = (c: string, classified_by: Evidence['classified_by'], timing: Parameters<typeof errorObject>[4] = {}, resets: Evidence['resets_at_from'] = null) =>
+    errorObject(c, text || c, native, { classified_by, resets_at_from: resets }, timing);
+  const quota = (classified_by: Evidence['classified_by']) => {
+    const iso = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/.exec(text)?.[0];
+    if (iso) return calendarDate(iso) ? by('quota_exhausted', classified_by, { resets_at: new Date(iso).toISOString() }, 'text') : by('quota_exhausted', classified_by);
+    const rel = relative(text);
+    return rel === null ? by('quota_exhausted', classified_by) : by('quota_exhausted', classified_by, { resets_at: new Date(at + rel * 1000).toISOString() }, 'relative');
+  };
+  if (regionText.test(text)) return by('region_restricted', 'text_pattern');
+  if (e.errorType === 'context_limit') return by('context_overflow', 'structured');
+  if (overflowText.test(text)) return by('context_overflow', 'text_pattern');
+  if (e.errorType === 'quota' || e.errorCode === 'quota_exceeded') return quota('structured');
+  if (e.errorType === 'rate_limit') return by('rate_limited', 'structured', { retry_after_s: relative(text) });
+  if (e.errorType === 'authentication') return by('auth_failed', 'structured');
+  if (e.errorCode === 'model_overloaded') return by('upstream_unavailable', 'structured');
+  if (status === 401 || status === 403) return by('auth_failed', 'http_status');
+  if (status === 402) return quota('http_status');
+  if (status === 429) return quotaText.test(text) ? quota('text_pattern') : by('rate_limited', 'http_status', { retry_after_s: relative(text) });
+  // copilot talks to the Copilot API directly, with no local gateway: a 5xx is the vendor's.
+  if (status !== null && status >= 500 && status <= 504) return by('upstream_unavailable', 'http_status');
+  if (status === 404 && /model/i.test(text)) return by('model_unavailable', 'http_status');
+  if (status === 400 || status === 413) return by('invalid_request', 'http_status');
+  if (modelText.test(text)) return by('model_unavailable', 'text_pattern');
+  if (refusedText.test(text)) return by('invalid_request', 'text_pattern');
+  if (quotaText.test(text)) return quota('text_pattern');
+  if (authText.test(text)) return by('auth_failed', 'text_pattern');
+  return by('runner_internal', status !== null ? 'http_status' : 'exit_code');
+}
+
+// The event types of copilot 1.0.117's schemas/session-events.schema.json, plus the prompt-mode `result` line. A type
+// outside this list is format drift (native.unknown); one inside it that the bridge has no use for is skipped.
+const nativeTypes = new Set((
+  'session.sandbox_state_changed ide.connection_changed ide.selection_changed ide.add_file_reference ide.elicitation_complete session.journal_link ' +
+  'session.start session.resume session.remote_steerable_changed session.error session.idle session.autopilot_stopped session.title_changed ' +
+  'session.schedule_created session.schedule_cancelled session.schedule_rearmed session.autopilot_objective_changed session.info session.indexed_search ' +
+  'session.warning session.model_change session.model_deselected session.auto_tier_recommendation session.auto_tier_switch_failed session.mode_changed ' +
+  'session.mode_notice_delivered session.session_limits_changed session.permissions_changed session.plan_changed session.todos_changed ' +
+  'session.memory_changed session.workspace_file_changed session.handoff session.truncation session.snapshot_rewind session.shutdown ' +
+  'session.usage_checkpoint session.quota_observation session.sensitivity_label_observation session.usage_record session.fusion_change_checkpoint ' +
+  'session.request_body_compression_disabled session.context_changed session.usage_info session.context_cleared session.compaction_start ' +
+  'session.compaction_summarized session.compaction_complete session.task_complete session.completion_receipt session.fusion_route_started ' +
+  'session.fusion_route_failed session.fusion_resolved session.fusion_handoff session.fusion_commit_started session.tool_outcomes_recorded ' +
+  'session.fusion_completed session.permission_recovery user.message pending_messages.modified assistant.turn_start assistant.turn_retry ' +
+  'agent.interrupted assistant.intent assistant.fusion_phase_started assistant.fusion_phase_activity assistant.fusion_phase_completed ' +
+  'assistant.fusion_phase_failed assistant.server_tool_progress assistant.reasoning assistant.reasoning_delta assistant.tool_call_delta ' +
+  'assistant.streaming_delta assistant.message assistant.message_start assistant.message_delta assistant.turn_end assistant.idle assistant.usage ' +
+  'prompt_cache_break prompt_cache_prefix_change prompt_cache_tool_update session.tool_baseline session.tool_update model.call_failure ' +
+  'model.call_final_result model.call_finished model.call_start abort tool.user_requested tool.execution_start program.tool_execution_start ' +
+  'program.execution program.tool_execution_complete program.permission_requested tool.shell_output tool.execution_progress tool.execution_complete ' +
+  'tool_search.activated skill.invoked skill.invoked_ref skill.context_delivered skill.context_delivered_ref sandbox.decision subagent.started ' +
+  'subagent.configured subagent.completed subagent.failed subagent.selected subagent.deselected hook.start hook.end hook.progress session.binary_asset ' +
+  'system.message instruction.update instruction.update_delivery system.notification permission.requested permission.completed ' +
+  'session.permission_grants_recorded permission.carriedForward permission.messageAuthorization permission.messageAuthorizationRead ' +
+  'permission.messageAuthorizationDegraded permission.assentDetected permission.contextualAuthorization user_input.requested user_input.completed ' +
+  'elicitation.requested elicitation.completed sampling.requested sampling.completed mcp.oauth_required mcp.oauth_completed mcp.oauth_recovery_completed ' +
+  'mcp.headers_refresh_required mcp.headers_refresh_completed session.custom_notification ui.ephemeral_query external_tool.requested ' +
+  'external_tool.completed command.queued command.execute command.completed auto_mode_switch.requested auto_mode_switch.completed ' +
+  'auto_mode_recovery_consent.requested auto_mode_recovery_consent.completed auto_mode_recovery.outcome session_limits_exhausted.requested ' +
+  'session_limits_exhausted.completed session.auto_mode_resolved session.managed_plugin_progress session.managed_settings_resolved ' +
+  'session.managed_settings_enforced commands.changed capabilities.changed exit_plan_mode.requested exit_plan_mode.completed human_response.recorded ' +
+  'session.tools_updated session.background_tasks_changed workflow.run_updated workflow.run_started workflow.run_settled session.skills_loaded ' +
+  'session.custom_agents_updated session.mcp_servers_loaded session.mcp_server_status_changed session.mcp_server_tools_loaded session.mcp_server_removed ' +
+  'session.mcp_server_needs_reconnect mcp.tools.list_changed mcp.resources.list_changed mcp.prompts.list_changed session.extensions_loaded ' +
+  'session.canvas.opened session.canvas.registry_changed session.canvas.closed session.canvas.unavailable session.canvas.recorded session.canvas.removed ' +
+  'session.extensions.attachments_pushed mcp_app.tool_call_complete ' +
+  'result').split(' '));
+
+type Counter = 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'cache_write_tokens';
+const counters: Counter[] = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'];
+interface Counts extends Record<Counter, number | null> { extra: Record<string, unknown> }
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+const sum = (values: (number | null)[]): number | null => values.reduce<number | null>((a, v) => (a === null || v === null ? null : a + v), 0);
+// The --usage-output-file summary: per-model token totals for the whole session (resumed segments included), in
+// which inputTokens already contains the cache reads and writes; credits in nano-AIU (10^9 = 1 AI credit) and
+// premium requests in their native units. Every model the session used is summed, subagents and background work too.
+export function usageCounts(text: string): { counts: Counts; models: string[] } | null {
+  let u: Record<string, unknown> | null;
+  try { u = obj(JSON.parse(text)); } catch { return null; }
+  const metrics = obj(u?.modelMetrics);
+  if (!u || !metrics) return null;
+  const per = Object.values(metrics).map(m => obj(obj(m)?.usage) ?? {});
+  const extra: Record<string, unknown> = {};
+  const reasoning = sum(per.map(p => num(p.reasoningTokens)));
+  if (reasoning !== null) extra.reasoning_tokens = reasoning;
+  if (num(u.totalNanoAiu) !== null) extra.nano_aiu = u.totalNanoAiu;
+  if (num(u.totalPremiumRequestCost) !== null) extra.premium_requests = u.totalPremiumRequestCost;
+  if (typeof u.aiCreditsStatus === 'string') extra.ai_credits_status = u.aiCreditsStatus;
+  return { models: Object.keys(metrics), counts: { input_tokens: sum(per.map(p => num(p.inputTokens))), output_tokens: sum(per.map(p => num(p.outputTokens))),
+    cache_read_tokens: sum(per.map(p => num(p.cacheReadTokens))), cache_write_tokens: sum(per.map(p => num(p.cacheWriteTokens))), extra } };
+}
+
+export interface TranslatorOptions { start: StartParams; sessionId: string; nativeVersion: string | null; model: CatalogModel | null; readUsage: () => string | null; now?: () => number }
+export class Translator implements NativeTranslator {
+  started = false; workStarted = false; steps = 0; turns = 0; sessionId: string | null = null;
+  private tools = new Map<string, number>(); private unknownSeen = new Set<string>(); private error: SessionError | null = null;
+  private result: { exitCode: number | null; sessionId: string | null } | null = null; private lastText: string | null = null;
+  private effective: string | null = null; private evidence: string | null = null; private effortNative: string | null = null;
+  private readonly now: () => number;
+  constructor(private readonly o: TranslatorOptions, private readonly emit: Emit) { this.now = o.now ?? Date.now; }
+
+  private model(auxiliary: string[] = []): Record<string, unknown> {
+    return { requested: this.o.start.model.id, effective: this.effective, effective_source: this.effective ? 'native_reported' : 'unknown', auxiliary, evidence: this.evidence };
+  }
+  // effective is the catalog's reading of the native value; `auto` maps no native effort back.
+  private effort(): Record<string, unknown> {
+    const back = this.effortNative === null ? null : this.o.model?.efforts.find(e => e.native === this.effortNative)?.effort ?? null;
+    return { requested: this.o.start.reasoning_effort.effort, requested_native: this.o.start.reasoning_effort.native, effective_native: this.effortNative, effective: back,
+      effective_source: this.effortNative === null ? 'unknown' : 'native_reported' };
+  }
+  // The session id is the native's once it confirms it: session.start names it, session.resume runs under the id it
+  // was resumed by, and result repeats it. Before that (no stdout at all) there is none.
+  private ensureStarted(sessionId?: string | null): void {
+    if (this.started) return;
+    this.started = true;
+    if (sessionId) this.sessionId = sessionId;
+    this.emit('session.started', { native_session_id: this.sessionId, model: this.model(), reasoning_effort: this.effort(), native_version: this.o.nativeVersion });
+  }
+  // Model evidence, in the order copilot gives it: the auto router's choice, then the model of each call and message.
+  private reported(model: unknown, evidence: string, reason: string | null = null): void {
+    if (typeof model !== 'string' || !model || model === this.effective) return;
+    this.effective = model; this.evidence = evidence;
+    this.emit('model.changed', { model: this.model(), reasoning_effort: null, reason });
+  }
+  private unknown(type: string, text: string): void {
+    if (type !== 'non_json') { if (this.unknownSeen.has(type)) return; this.unknownSeen.add(type); }
+    this.emit('native.unknown', { native_type: type, excerpt: clip(redact(text), 4096).text });
+  }
+
+  line(text: string): void {
+    let o: Record<string, unknown> | null = null;
+    try { o = obj(JSON.parse(text)); } catch { /* reported below */ }
+    if (!o || typeof o.type !== 'string') { this.ensureStarted(); this.unknown('non_json', text); return; }
+    const type = o.type, d = obj(o.data) ?? {};
+    // Events of a subagent carry agentId: its tool calls are work like any other, its turns and messages are not the run's.
+    const main = o.agentId === undefined;
+    if (type === 'session.start') { this.ensureStarted(str(d.sessionId)); return; }
+    if (type === 'session.resume') { this.ensureStarted(this.o.start.resume?.token ?? null); return; }
+    this.ensureStarted();
+    if (!nativeTypes.has(type)) { this.unknown(type, text); return; }
+    switch (type) {
+      case 'session.auto_mode_resolved': this.reported(d.chosenModel, type, str(d.selectionReason) && clip(String(d.selectionReason), 1024).text); return;
+      case 'model.call_start': if (main) this.reported(d.model, type); return;
+      case 'model.call_finished': if (main && d.outcome === 'success') this.steps++; return;
+      case 'user.message': if (main) this.turns++; return;
+      // §13.4: the first assistant text is work, even if its message never completes.
+      case 'assistant.message_delta': if (main && typeof d.deltaContent === 'string' && d.deltaContent.trim()) this.workStarted = true; return;
+      case 'assistant.message': {
+        if (!main) return;
+        this.reported(d.model, type);
+        const body = typeof d.content === 'string' ? d.content : '';
+        if (!body.trim()) return;
+        this.workStarted = true; this.lastText = body;
+        const { text: clipped, truncated } = clip(body, 262144);
+        this.emit('message', { role: 'assistant', text: clipped, truncated, final: false });
+        return;
+      }
+      case 'tool.execution_start': {
+        const id = str(d.toolCallId), tool = str(d.toolName) ?? 'unknown';
+        if (!id || this.tools.has(id)) return;
+        this.tools.set(id, this.now()); this.workStarted = true;
+        const args = obj(d.arguments) ?? {}, big = Buffer.byteLength(JSON.stringify(args)) > 65536;
+        this.emit('tool.call', { call_id: id, tool, kind: d.mcpServerName ? 'mcp' : toolKinds.find(([re]) => re.test(tool))?.[1] ?? 'other', summary: toolSummary(tool, args),
+          input: big ? null : args, ...(big ? { input_truncated: true } : {}) });
+        return;
+      }
+      case 'tool.execution_complete': {
+        const id = str(d.toolCallId), began = id ? this.tools.get(id) : undefined;
+        if (!id || began === undefined || began < 0) return;
+        const result = obj(d.result), failure = obj(d.error);
+        // The exit code of a shell call: shellExecution, or the shell_exit block of the result (a failing command is still success: true).
+        const shellExit = Array.isArray(result?.contents) ? result.contents.map(obj).find(c => c?.type === 'shell_exit')?.exitCode : undefined;
+        const code = obj(d.shellExecution)?.exitCode ?? shellExit, exit = typeof code === 'number' && Number.isInteger(code) ? code : null;
+        const output = str(result?.content) ?? str(failure?.message);
+        this.emit('tool.result', { call_id: id, status: d.success === true && (exit === null || exit === 0) ? 'ok' : 'error', summary: null,
+          output_excerpt: output === null ? null : clip(output, 16384).text, exit_code: exit, duration_ms: this.now() - began });
+        this.tools.set(id, -1);
+        return;
+      }
+      // The effort each call of the main conversation was sent with; copilot reports it nowhere else in prompt mode.
+      case 'session.usage_checkpoint': {
+        const main = (Array.isArray(d.promptCacheBreakState) ? d.promptCacheBreakState.map(obj) : []).find(c => c?.conversation === 'main');
+        const efforts = Object.values(obj(main?.models) ?? {}).map(m => str(obj(m)?.reasoning_effort)).filter((e): e is string => e !== null);
+        const latest = efforts.at(-1) ?? null;
+        if (latest !== null && latest !== this.effortNative) { this.effortNative = latest; this.emit('model.changed', { model: null, reasoning_effort: this.effort(), reason: null }); }
+        return;
+      }
+      case 'session.error':
+        this.error = { errorType: str(d.errorType), errorCode: str(d.errorCode) ?? str(d.providerErrorCode), statusCode: typeof d.statusCode === 'number' ? d.statusCode : null,
+          message: typeof d.message === 'string' ? d.message : null };
+        return;
+      case 'session.warning': {
+        const message = clip(redact(String(d.message ?? '')), 2048).text;
+        if (/quota|rate|limit|usage/i.test(`${String(d.warningType)} ${message}`)) this.emit('limit.notice', { kind: /rate/i.test(message) ? 'rate' : 'quota', level: 'warning', resets_at: null, message });
+        else this.emit('log', { level: 'warn', message });
+        return;
+      }
+      case 'result':
+        this.result = { exitCode: typeof o.exitCode === 'number' ? o.exitCode : null, sessionId: str(o.sessionId) };
+        if (this.result.sessionId) this.sessionId = this.result.sessionId;
+        if (this.turns) this.emit('turn.completed', { turn: this.turns, stop_reason: this.result.exitCode === 0 ? 'end_turn' : 'other' });
+        return;
+      default: return;
+    }
+  }
+
+  // §11.1: the usage file holds the session's cumulative counts. A new session's cumulative is the segment; a resumed
+  // one's segment is cumulative − baseline, null (never 0, never negative) wherever either side is missing, the
+  // counter went backwards or the session is not the one resumed. No usage file (signed out, killed): unknown.
+  usage(cancelled: boolean): { usage: Usage; models: string[] } {
+    const read = (() => { try { const text = this.o.readUsage(); return text === null ? null : usageCounts(text); } catch { return null; } })();
+    if (!read) {
+      return { models: [], usage: { ...emptyUsage(), steps: this.steps, turns: this.turns, basis: { native_scope: 'unknown', aggregation: 'cumulative', cache_in_input: true, source: null } } };
+    }
+    const r = read.counts;
+    const usage: Usage = { ...emptyUsage(), extra: {}, steps: this.steps, turns: this.turns, completeness: cancelled ? 'partial' : 'exact',
+      basis: { native_scope: 'session', aggregation: 'cumulative', cache_in_input: true, source: 'usage-output-file' },
+      native_cumulative: { ...Object.fromEntries(counters.map(k => [k, r[k]])), extra: { ...r.extra } } };
+    const resume = this.o.start.resume;
+    if (!resume) {
+      for (const k of counters) usage[k] = r[k];
+      usage.extra = { ...r.extra };
+      return { usage, models: read.models };
+    }
+    const base = resume.usage_baseline;
+    if (!base || this.sessionId !== resume.token) { usage.completeness = 'unknown'; return { usage, models: read.models }; }
+    const reset: string[] = [];
+    let missing = false;
+    for (const k of counters) {
+      const cur = r[k], prev = num(base[k]);
+      if (cur === null || prev === null) { missing = true; continue; }
+      if (cur < prev) { reset.push(k); continue; }
+      usage[k] = cur - prev;
+    }
+    const baseExtra = obj(base.extra) ?? {};
+    for (const [k, v] of Object.entries(r.extra)) {
+      if (typeof v === 'string') usage.extra[k] = v;
+      else if (num(v) !== null && num(baseExtra[k]) !== null && (v as number) >= num(baseExtra[k])!) usage.extra[k] = (v as number) - num(baseExtra[k])!;
+    }
+    if (reset.length) usage.extra.usage_reset = reset;
+    if (missing || reset.length) usage.completeness = 'unknown';
+    return { usage, models: read.models };
+  }
+
+  finish(exit: NativeExit, interactive: boolean): Finished {
+    this.ensureStarted();
+    let outcome: Finished['outcome'], error: Finished['error'] = null;
+    const tail = exit.stderr.trim().split('\n').slice(-20).join('\n') || null;
+    const succeeded = this.result?.exitCode === 0 && this.error === null;
+    if (exit.cancelled) outcome = 'cancelled';
+    else if (succeeded) outcome = interactive ? 'awaiting_input' : 'completed';
+    else {
+      outcome = 'failed';
+      if (exit.spawnError) error = errorObject('runner_internal', `cannot start native tool: ${exit.spawnError}`, { code: null, status: null, excerpt: exit.spawnError }, { classified_by: 'structured', resets_at_from: null });
+      else if (this.error || this.result || (tail && classify(null, exit.stderr, 0).code !== 'runner_internal')) error = classify(this.error, exit.stderr, this.now());
+      else error = errorObject('runner_crash', `native process exited without a result (code ${exit.code}, signal ${exit.signal})`,
+        { code: exit.code === null ? exit.signal : String(exit.code), status: null, excerpt: tail }, { classified_by: 'exit_code', resets_at_from: null });
+    }
+    const { usage, models } = this.usage(exit.cancelled);
+    const final = this.lastText === null ? null : clip(this.lastText, 32768);
+    const sessionId = this.started && (this.result || this.sessionId) ? this.sessionId : null;
+    return { outcome, error, work_started: this.workStarted, final_message: final?.text ?? null, ...(final?.truncated ? { final_message_truncated: true } : {}),
+      usage, model: this.model(models.filter(m => m !== this.effective)), reasoning_effort: this.effort(), steps: this.steps, turns: this.turns,
+      resume_token: outcome === 'awaiting_input' ? sessionId : null, native_session_id: sessionId, native_exit: { code: exit.code, signal: exit.signal } };
+  }
 }
