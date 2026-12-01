@@ -12,6 +12,11 @@ discovery, events, usage accounting, and conformance-checked runner integration.
   operation. Configuration, client obligations and test coverage are documented
   in [`docs/model-policy-implementation.md`](docs/model-policy-implementation.md).
 
+- The **Codex adapter (Phase 2b)**, `dist/runners/codex.js`, wraps `codex exec --json`
+  (verified against codex-cli 0.162.1) and passes its Phase 1 conformance subset
+  in offline fixture mode; evidence and limits are in
+  [`docs/codex-bridge.md`](docs/codex-bridge.md).
+
 - **Phase 1 was conditionally accepted on 2026-11-28** after 279 tests passed.
 - The **Claude adapter (D2c)** is still pending; the Claude adapter must be
   delivered before Phase 2 begins or with the first Phase 2 batch.
@@ -124,6 +129,7 @@ docs/
   supervisor-protocol.md        Upstream supervisor HTTP/SSE protocol
   runner-protocol.md            Downstream runner JSON-RPC/NDJSON protocol
   phase2-entry-criteria.md      Phase 2 conformance entry conditions
+  claude-bridge.md, codex-bridge.md  Native evidence behind each real runner bridge
 ```
 
 ## Design documents
