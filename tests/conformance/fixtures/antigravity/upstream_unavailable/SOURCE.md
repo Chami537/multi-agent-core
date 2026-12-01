@@ -1,0 +1,4 @@
+# upstream_unavailable — synthetic_fault
+
+由 `ok_simple` 的 `init` 与 `user_input` 两行加一行手写的失败 `result` 组成（形态同 `auth_failed`/`model_unavailable` 录制：`status: ERROR`、`error` 文本、`finished_reason: "error"`），退出码 1。
+503 + `UNAVAILABLE`：桥不经本机网关，归为 `upstream_unavailable`（RC-23）。

@@ -1,0 +1,1 @@
+{"steps": [{"op": "replay", "from": 0, "to": 2}, {"op": "large_text", "chars": 300000}, {"op": "large_tool_result", "chars": 20000}, {"op": "replay", "from": 2}, {"op": "exit", "code": 0}]}
