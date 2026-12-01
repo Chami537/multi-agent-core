@@ -69,7 +69,7 @@ prompt 通过 stdin 交付（非 TTY 的 stdin 即 prompt 模式，以 `/` 开�
 
 ## 一致性覆盖与真机 Smoke
 
-- **单元测试与原生回放**（`tests/runners/copilot-adapter.test.ts`，离线 60 通过 + 真机 1 默认跳过）：目录解析与多代际快照、能力声明与参数校验、argv/环境白名单、6 份原生录制 golden（RC-13）、7 份合成故障（RC-14/19/20/23/25/51）、RC-08/09、RC-10、RC-27–30/36、RC-34 超时预算与后代进程树清退、RC-41 fd 3、A1 策略表 tier 与 `checkEffective` 衔接；以及 2026-12-01 审查（COP-01–COP-04）的回归用例：SDK 控制查询超时（12 s `probe` / 25 s `capabilities`）对同组与 `setsid` 孙进程的进程树清退（RC-29/34）、`error`/`cancelled`/`rejected` 模型调用计步与子代理隔离（RC-15）、多模型 `session.usage_checkpoint` 按 `effective` 模型取值（与 JSON 键序无关，RC-18）、以及 `resume` 段 credits（`nano_aiu`）重置与缺失基线纳入 `usage_reset`/`unknown`（RC-39）。
+- **单元测试与原生回放**（`tests/runners/copilot-adapter.test.ts`，离线 61 通过 + 真机 1 默认跳过）：目录解析与多代际快照、能力声明与参数校验、argv/环境白名单、6 份原生录制 golden（RC-13）、7 份合成故障（RC-14/19/20/23/25/51）、RC-08/09、RC-10、RC-27–30/36、RC-34 超时预算与后代进程树清退、RC-41 fd 3、A1 策略表 tier 与 `checkEffective` 衔接；以及 2026-12-01 审查（COP-01–COP-04）的回归用例：SDK 控制查询正常快速退出（`probe`/`capabilities` 各 5 轮）与超时（12 s `probe` / 25 s `capabilities`）对同组与 `setsid` 孙进程的进程树清退（RC-29/34）、`error`/`cancelled`/`rejected` 模型调用计步与子代理隔离（RC-15）、多模型 `session.usage_checkpoint` 按 `effective` 模型取值（与 JSON 键序无关，RC-18）、以及 `resume` 段 credits（`nano_aiu`）重置与缺失基线纳入 `usage_reset`/`unknown`（RC-39）。
 - **Phase 1 一致性子集**（`tests/conformance/copilot-phase1.test.ts`，25 通过 / 56 跳过含 fake-runner 与 6 项排除）：通过 `CopilotRunnerAdapter` 原样运行共享 Phase 1 套件，并对 `RC-15 & RC-37`、`RC-16/17/18`、`RC-27/28/30/36`、`RC-39`（含 `credit_reset` 与 `missing_credit_baseline`）提供如实反映 Copilot 行为的变体，以及 `effort_rejected` / `resume_unknown` / `RC-08/09` / `cancel_midtool` 场景。
 - **真机 Smoke（默认跳过，手动启用）**：
 
