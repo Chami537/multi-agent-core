@@ -52,6 +52,11 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
   writeFileSync(path,frames.map((e,i)=>JSON.stringify({jsonrpc:'2.0',method:'event',params:{...e,seq:i+1,ts:new Date().toISOString()}})).join('\n')+'\n');ingest(rt.store,id,path);
   const actual=rt.store.get(id);expect(actual.stop?.kind).toBe('budget');expect(actual.candidate?.stopPrecedes).toBe(true);expect((await get(id)).model_policy.effective.action).toBe('alerted');expect(alerts(id).some(e=>e.data.kind==='model_policy_breach')).toBe(true);
  });
+ it('S-48(h): alert policy permits completion when the final receipt first reveals a breach',async()=>{
+  policy.classes.forEach((c:any)=>c.on_effective_breach='alert');expect(api.reloadModelPolicy({...policy,version:2})).toBe(true);
+  const id=await create(scenario([{op:'complete',model_effective:'fake-low'}],{model_effective:null}));rt.start(id);const r=await settled(id);
+  expect(r.state).toBe('done');expect(r.model_policy.effective).toMatchObject({check:'out_of_policy',action:'alerted'});expect(alerts(id).filter(e=>e.data.kind==='model_policy_breach')).toHaveLength(1);
+ });
  it('S-48(c,d,g): uncatalogued and unmapped evidence breach; admitted override stays consistent',async()=>{
   for(const extra of [{model_effective:'foreign'},{effort_effective:null,effort_effective_native:'mystery'},{effort_effective:'xhigh'}]) {const id=await create(scenario([{op:'complete'}],extra));rt.start(id);const r=await settled(id);expect(r.state).toBe('paused');expect(r.model_policy.effective.check).toBe('out_of_policy');}
   const id=await create(scenario([{op:'complete'}]),{model:'@low',policy_override:{bounds:['tier_floor'],override_reason:'needed'}});rt.start(id);const r=await settled(id);expect(r.state).toBe('done');expect(r.model_policy.effective).toMatchObject({model:{check:'consistent'},admitted_range:{tier:{min:'low',max:'mid'}}});expect(alerts(id)).toHaveLength(0);
@@ -82,6 +87,7 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
   policy.classes.forEach((c:any)=>c.effort.floor='high');expect(api.reloadModelPolicy({...policy,version:2})).toBe(true);const blocked=await settled(second),version=blocked.version;expect(blocked.state).toBe('interrupted');expect(blocked.continued_by).toEqual([]);
   expect(alerts(second).filter(e=>e.data.kind==='model_policy_auto_continue_blocked')).toHaveLength(1);
   policy.classes.forEach((c:any)=>c.effort.floor='medium');expect(api.reloadModelPolicy({...policy,version:3})).toBe(true);await rt.tick();expect((await get(second)).version).toBe(version);expect((await get(second)).continued_by).toEqual([]);
+  const manual=await fetch(`${url}/v0/runs/${second}/continue`,{method:'POST',headers:headers(),body:JSON.stringify({mode:'takeover',overrides:{reasoning_effort:'high'}})});expect(manual.status).toBe(201);expect((await manual.json() as any).run.model_policy.policy_decision.operation).toBe('continue');
  });
 
  it('Review dependency resolves SHA and becomes dispatchable after its subject completes',async()=>{
@@ -115,6 +121,19 @@ describe('S-48 real fake-runner policy reconciliation',()=>{
   const id=await create(scenario([{op:'sleep',ms:100},{op:'fail',error:{code:'quota_exhausted'},work_started:true}]),{on_interrupt:'auto_continue'});rt.start(id);
   rt.store.transaction(()=>{const row=rt.store.db.prepare('SELECT payload FROM api_runs WHERE id=?').get(id) as {payload:string};const m=JSON.parse(row.payload);delete m.model_policy;rt.store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(m),id);});
   const r=await settled(id),version=r.version;expect(r.continued_by).toEqual([]);const alert=alerts(id).find(e=>e.data.kind==='model_policy_auto_continue_blocked');expect((alert?.data.detail as any).violations.some((v:any)=>v.rule==='MODEL_POLICY_UNCLASSIFIED')).toBe(true);await rt.tick();expect((await get(id)).version).toBe(version);
+ });
+ it('S-45(b): uncontrolled effort with explicit permission is not applicable in a real segment',async()=>{
+  caps[0].accounts[0].models.find((m:any)=>m.id==='fake-mid').efforts=['default'];
+  for(const allow of [false,true]) {
+   if(allow) {policy.classes.forEach((c:any)=>c.uncontrolled_effort='allow');expect(api.reloadModelPolicy({...policy,version:2})).toBe(true);}
+   const id=await create(scenario([{op:'complete'}]),{reasoning_effort:'default',...(allow?{}:{policy_override:{bounds:['uncontrolled_effort'],override_reason:'no controlled option'}})});rt.start(id);const r=await settled(id);
+   expect(r.state).toBe('done');expect(r.model_policy.policy_decision.placements[0].result.effort).toBe('uncontrolled');expect(r.model_policy.effective.reasoning_effort.check).toBe('not_applicable');expect(r.model_policy.effective.admitted_range.effort).toBeNull();
+  }
+ });
+ it('S-49(c): tightened policy does not re-admit an already queued run on start',async()=>{
+  const id=await create(scenario([{op:'complete'}])),before=(await get(id)).model_policy.policy_decision;
+  policy.classes.forEach((c:any)=>c.effort.floor='high');expect(api.reloadModelPolicy({...policy,version:2})).toBe(true);
+  rt.start(id);const r=await settled(id);expect(r.state).toBe('done');expect(r.model_policy.policy_decision).toEqual(before);expect(r.model_policy.effective.check).toBe('consistent');
  });
 
  it('S-47(c),S-48(h): effective journal failure rolls back reports, guard, candidate, cursor and alerts',async()=>{

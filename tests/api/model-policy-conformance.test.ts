@@ -71,7 +71,8 @@ describe('A1 S-43–S-49 and C-12 supplemental HTTP conformance',()=>{
  it('S-46(g,h),S-47(h): explicit overrides require decide, and continue can replace/remove them',async()=>{
   const plain=await create(),plainId=plain.body.runs[0].id,override={bounds:['tier_floor'],override_reason:'specific exception'};
   const badPatch=await patch(plainId,{model:'@low',policy_override:override},headers('0.3','controller'));expect(badPatch.status).toBe(422);expect(badPatch.body.error.violations.some((v:any)=>v.reason==='scope')).toBe(true);pause(plainId);
-  const badContinue=await post(`/v0/runs/${plainId}/continue`,{mode:'resume',overrides:{model:'@low',policy_override:override}},headers('0.3','controller'));expect(badContinue.status).toBe(422);expect(badContinue.body.error.violations.some((v:any)=>v.reason==='scope')).toBe(true);
+  const badContinue=await post(`/v0/runs/${plainId}/continue`,{mode:'resume',overrides:{model:'@low',policy_override:override}},headers('0.3','submitter'));expect(badContinue.status).toBe(422);expect(badContinue.body.error.violations.some((v:any)=>v.reason==='scope')).toBe(true);
+  const noOverride=await post(`/v0/runs/${plainId}/continue`,{mode:'resume',overrides:{model:'@low'}},headers('0.3','submitter'));expect(noOverride.status).toBe(422);expect(noOverride.body.error.violations).toEqual([expect.objectContaining({rule:'MODEL_POLICY_TIER_BELOW_FLOOR'})]);expect(noOverride.body.error.violations[0]).not.toHaveProperty('override_not_carried');
   for(const remove of [false,true]) {const source=await create({model:'@low',policy_override:override}),id=source.body.runs[0].id;pause(id);const overrides=remove?{model:'@mid',policy_override:null}:{policy_override:{...override,override_reason:'replacement'}};const r=await post(`/v0/runs/${id}/continue`,{mode:'resume',overrides},headers('0.3',remove?'controller':'owner'));expect(r.status).toBe(201);const mp=r.body.run.model_policy;expect(mp.requested.policy_override_source).toBe(remove?'removed':'request');if(remove)expect(mp.policy_decision.override).toBeNull();else expect(mp.policy_decision.override).toMatchObject({override_reason:'replacement',by:'owner',carried_from:null});}
  });
  it('Inherited review waivers retain authorization; an explicit waiver still requires decide',async()=>{
@@ -89,7 +90,7 @@ describe('A1 S-43–S-49 and C-12 supplemental HTTP conformance',()=>{
  it.each(['mechanical','standard','complex','expert'])('S-44,S-45: parameterized policy boundaries for %s',async task_class=>{
   const before=rt.store.meta().high;
   for(const [extra,rule] of [
-   [{model:'@low'},'MODEL_POLICY_TIER_BELOW_FLOOR'],[{model:'@high'},'MODEL_POLICY_TIER_ABOVE_CEILING'],
+   [{model:'@low'},'MODEL_POLICY_TIER_BELOW_FLOOR'],[{model:'fake-low'},'MODEL_POLICY_TIER_BELOW_FLOOR'],[{model:'@high'},'MODEL_POLICY_TIER_ABOVE_CEILING'],
    [{reasoning_effort:'low'},'MODEL_POLICY_EFFORT_BELOW_FLOOR'],[{reasoning_effort:'max'},'MODEL_POLICY_EFFORT_ABOVE_CEILING'],
    [{reasoning_effort:'default'},'MODEL_POLICY_DEFAULT_INHERITED'],
   ] as const) {const r=await create({task_class,...extra});expect(r.status).toBe(422);expect(r.body.error.violations.map((v:any)=>v.rule)).toEqual([rule]);}
@@ -118,6 +119,24 @@ describe('A1 S-43–S-49 and C-12 supplemental HTTP conformance',()=>{
   const usage=await (await fetch(`${url}/v0/usage?group_by=task_class&task_id=${source.body.task.id}`,{headers:headers()})).json() as any;
   expect(usage.rows).toEqual(expect.arrayContaining([expect.objectContaining({group:{task_class:'standard'},runs:1,dev_runs:1,reworked_dev_runs:1}),expect.objectContaining({group:{task_class:'expert'},runs:1,dev_runs:1,reworked_dev_runs:0})]));expect(usage.rows.reduce((n:number,r:any)=>n+r.runs,0)).toBe(2);
  });
+ it.each([undefined,null,'','   '])('S-46(a): HTTP reason %j is semantic 422 with the underlying breach',async override_reason=>{
+  const r=await create({model:'@low',policy_override:{bounds:['tier_floor'],override_reason}});expect(r.status).toBe(422);expect(r.body.error.violations.map((v:any)=>v.rule)).toEqual(expect.arrayContaining(['MODEL_POLICY_OVERRIDE_REASON_REQUIRED','MODEL_POLICY_TIER_BELOW_FLOOR']));expect(rt.store.list()).toHaveLength(0);
+ });
+ it('S-46(c): every redundant bound is reported independently',async()=>{
+  const r=await create({model:'@low',policy_override:{bounds:['tier_floor','effort_floor','effort_ceiling'],override_reason:'specific exception'}});expect(r.status).toBe(422);
+  expect(r.body.error.violations.filter((v:any)=>v.reason==='redundant').map((v:any)=>v.override_bound)).toEqual(['effort_floor','effort_ceiling']);expect(rt.store.list()).toHaveLength(0);
+ });
+ it('S-44(h): two below-floor accounts produce one violation with complete sorted tiers',async()=>{
+  const a=cfg.runners[0].accounts[0],b=structuredClone(a);b.id='second';a.models.push({...structuredClone(a.models[0]),id:'shared',tier:'low'});b.models.push({...structuredClone(b.models[0]),id:'shared',tier:'mid'});cfg.runners[0].accounts.push(b);
+  const p=structuredClone(cfg.modelPolicy);p.version=2;p.classes.forEach((c:any)=>c.tier={floor:'high',ceiling:'high'});expect(api.reloadModelPolicy(p)).toBe(true);
+  const r=await create({model:'shared'});expect(r.status).toBe(422);expect(r.body.error.violations).toHaveLength(1);expect(r.body.error.violations[0]).toMatchObject({rule:'MODEL_POLICY_TIER_BELOW_FLOOR',value:'low',tiers:['low','mid']});
+ });
+ it('S-49(b): reordered classes hash identically, rejected reload retains policy and emits a closed alert',async()=>{
+  const cap=async()=>(await (await fetch(url+'/v0/capabilities',{headers:headers()})).json() as any).model_policy;
+  const before=await cap(),p=structuredClone(cfg.modelPolicy);p.version=2;p.classes.reverse();expect(api.reloadModelPolicy(p)).toBe(true);expect((await cap()).sha256).toBe(before.sha256);
+  expect(rt.store.eventsSince(0,1000).events.some(e=>e.type==='capabilities.changed'&&(e.data.changed as any).fields.includes('model_policy'))).toBe(true);
+  expect(api.reloadModelPolicy({...p,version:4})).toBe(false);expect((await cap()).version).toBe(2);expect(rt.store.eventsSince(0,1000).events.some(e=>e.type==='alert'&&e.data.kind==='model_policy_rejected')).toBe(true);
+ });
 
  it('N1: every executable review fallback needs independence or an authorized waiver',async()=>{
   const reviewer=structuredClone(cfg.runners[0]);reviewer.id='reviewer';cfg.runners.push(reviewer);
@@ -140,6 +159,16 @@ describe('A1 S-43–S-49 and C-12 supplemental HTTP conformance',()=>{
   expect(r.body.runs[0].model_policy.policy_decision.warnings.map((w:any)=>w.rule)).toEqual(['REVIEW_CLASS_BELOW_SUBJECT']);
   const journal=await (await fetch(`${url}/v0/tasks/${r.body.task.id}/journal`,{headers:headers()})).json() as any;
   expect(journal.items.some((j:any)=>j.kind==='decision'&&j.data.warnings?.some((w:any)=>w.rule==='REVIEW_TIER_BELOW_SUBJECT'))).toBe(true);
+ });
+ it('N4: omitted fallback account uses its own runner candidates for the tier warning',async()=>{
+  const reviewer=structuredClone(cfg.runners[0]);reviewer.id='reviewer';cfg.runners.push(reviewer);
+  const backup=structuredClone(cfg.runners[0]);backup.id='backup';backup.accounts[0].id='backup-account';cfg.runners.push(backup);
+  const p=structuredClone(cfg.modelPolicy);p.version=2;p.classes.forEach((c:any)=>c.tier.ceiling='high');expect(api.reloadModelPolicy(p)).toBe(true);
+  const source=await create({model:'@high'});
+  for(const account of [undefined,'backup-account']) {
+   const r=await create({role:'review',runner:'reviewer',account:'fake',model:'@high',read_only:false,review_of:{run_id:source.body.runs[0].id},fallbacks:[{runner:'backup',account,model:'@mid',reasoning_effort:'medium'}]});expect(r.status).toBe(201);
+   expect(r.body.warnings).toEqual(expect.arrayContaining([expect.objectContaining({rule:'REVIEW_TIER_BELOW_SUBJECT',path:'runs[0].fallbacks[0].model'})]));expect(r.body.runs[0].model_policy.policy_decision.warnings).toEqual([]);
+  }
  });
 
 });

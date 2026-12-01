@@ -41,15 +41,8 @@ describe('D2A consolidation: real fault windows and state invariants', () => {
     return { id, taskId: created.task.id, run: runtime.store.get(id) };
   }
   async function review(taskId: string, source: { id: string; sha: string }, invalid = false) {
-    const response = await post(`tasks/${taskId}/runs`, { runs: [spec()] }); expect(response.status).toBe(201);
+    const response = await post(`tasks/${taskId}/runs`, { runs: [spec({role:'review',review_of:{run_id:source.id,sha:source.sha},read_only:false,waivers:[{rule:'REVIEW_SAME_RUNNER',reason:'Same fake endpoint for isolated host receipt validation'}]})] }); expect(response.status).toBe(201);
     const id = (await response.json()).runs[0].id;
-    // Internal receipt fixture: public review dispatch remains a Phase 4/501
-    // boundary. Exercise the host validator used by rulings without widening it.
-    runtime.store.transaction(() => {
-      const r = runtime.store.get(id); r.role = 'review'; runtime.store.put(r);
-      const m = meta(id); m.role = 'review'; m.review_of = { run_id: source.id, sha: source.sha };
-      runtime.store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(m), id);
-    });
     const dir = join(runtime.store.get(id).runDir, 'artifacts'); mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'verdict.json'), JSON.stringify({ schema: 'mac.verdict/0.2', reviewed: { run_id: source.id, sha: source.sha }, overall: 'PASS', summary: 'reviewed', items: [{ id: 'V1', title: 'check', result: invalid ? 'fail' : 'pass' }] }));
     runtime.start(id); await state(runtime, id, invalid ? 'failed' : 'done'); return id;

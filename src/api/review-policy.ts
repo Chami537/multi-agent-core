@@ -49,7 +49,8 @@ export function reviewAndDependencies(params:{store:Store;spec:Record<string,unk
       placements.forEach((placement,i)=>{
         const placementField=(f:string)=>field(i===0?f:`fallbacks[${i-1}].${f}`);
         if(subject.runner===placement.runner&&!waiverNames.has('REVIEW_SAME_RUNNER')) add('REVIEW_SAME_RUNNER',placementField('runner'));
-        const tiers=params.resolveTiers?.({...spec,...placement,fallbacks:[]})??[];
+        const target={...spec,...placement,fallbacks:[],...(i>0?{account:placement.account??null,degrade:placement.degrade??[]}:{})};
+        const tiers=params.resolveTiers?.(target)??[];
         if(tiers.some(t=>subject.tiers.some(s=>TIERS.indexOf(t as typeof TIERS[number])<TIERS.indexOf(s as typeof TIERS[number])))) warnings.push({rule:'REVIEW_TIER_BELOW_SUBJECT',path:placementField('model'),message:'Review tier is below subject tier'});
       });
       if(review.sha&&subject.sha&&review.sha!==subject.sha) add('REVIEW_SHA_MISMATCH',field('review_of.sha'));
