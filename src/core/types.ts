@@ -39,6 +39,8 @@ export interface Message { id: string; text: string; state: 'pending' | 'dispatc
 export interface Run {
   modelPolicySegmentBaseline?: PolicyEffective | null;
   priority?: number;
+  modelPolicySegmentReported?: boolean;
+  modelPolicyEndedSegment?: number;
   modelPolicyContext?: PolicyExecutionContext;
   modelPolicyAlerts?: string[];
   id: string; projectId: string; taskId: string; account: string; runner: 'fake';

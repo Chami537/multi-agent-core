@@ -19,6 +19,7 @@ export function validateSelection(params: Parameters<typeof validateRunSpec>[0] 
   operation?: PolicyDecision['operation'] | undefined; overrideInput?: unknown; classPath?: string; overridePath?: string;
 }) {
   const check = validateRunSpec(params);
+  if(check.violations.some(v=>v.rule==='SCHEMA_INVALID')) return {...check, modelPolicy:null};
   const specs: Record<string, unknown>[] = [params.spec, ...((params.spec.fallbacks as Record<string, unknown>[] | undefined) ?? []).map(f => fallbackSpec(params.spec,f))];
   const placements: AdmissionPlacement[] = [];
   specs.forEach((spec,i) => {

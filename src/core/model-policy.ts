@@ -21,13 +21,13 @@ function keys(v: Record<string, unknown>, allowed: string[]): void { if (Object.
 function bound(v: unknown, ladder: readonly string[]): void {
   if (!object(v)) invalid();
   keys(v, ['floor', 'ceiling']);
-  if (!ladder.includes(String(v.floor)) || !ladder.includes(String(v.ceiling)) || ladder.indexOf(String(v.floor)) > ladder.indexOf(String(v.ceiling))) invalid();
+  if (typeof v.floor !== 'string' || typeof v.ceiling !== 'string' || !ladder.includes(v.floor) || !ladder.includes(v.ceiling) || ladder.indexOf(v.floor) > ladder.indexOf(v.ceiling)) invalid();
 }
 function rule(v: Record<string, unknown>, partial = false): void {
   if (!partial || v.tier !== undefined) bound(v.tier, TIERS);
   if (!partial || v.effort !== undefined) bound(v.effort, EFFORT_LADDER);
-  if ((!partial || v.uncontrolled_effort !== undefined) && !['allow', 'deny'].includes(String(v.uncontrolled_effort))) invalid();
-  if ((!partial || v.on_effective_breach !== undefined) && !['alert', 'pause'].includes(String(v.on_effective_breach))) invalid();
+  if ((!partial || v.uncontrolled_effort !== undefined) && (typeof v.uncontrolled_effort !== 'string' || !['allow', 'deny'].includes(v.uncontrolled_effort))) invalid();
+  if ((!partial || v.on_effective_breach !== undefined) && (typeof v.on_effective_breach !== 'string' || !['alert', 'pause'].includes(v.on_effective_breach))) invalid();
 }
 
 /** Validated, detached snapshot; never supplies a deployment policy. */

@@ -251,6 +251,7 @@ export class Runtime {
         const recovered = this.store.get(r.id);
         this.store.transaction(() => {
           recovered.outputDrained = true; recovered.groupEmpty = true;
+          if(recovered.modelPolicyContext && recovered.modelPolicyEndedSegment!==recovered.segment) reconcileStoredPolicy(this.store,recovered,Date.now(),true,recovered.candidate?.data);
           this.store.emit('alert', { kind: 'host_restart', run_id: recovered.id }, recovered);
           if (!recovered.stop && !recovered.candidate) recordCandidate(recovered, this.syntheticFinished('failed', 'host_restart', recovered), Date.now(), 'host');
           if (candidateOutcome(recovered).state === 'waiting') {
@@ -367,6 +368,7 @@ export class Runtime {
     }
     if (!drained && !facts.status && existsSync(directory) && crashCode === 'recovery_failed') drained = true;
     if (!drained || (!r.candidate && !r.stop)) return;
+    if(r.modelPolicyContext && r.modelPolicyEndedSegment!==r.segment) this.store.transaction(()=>{reconcileStoredPolicy(this.store,r,now,true,r.candidate?.data);this.store.put(r);});
     if (!r.stop && !r.protocolViolation && r.candidate && environmentFailure(r.candidate.data)) {
       const current = workspaceState(r.workspace);
       if (noWorkProduced(r.candidate.data, { toolOrFileEvent: r.hadWorkEvents,

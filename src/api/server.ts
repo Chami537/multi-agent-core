@@ -329,7 +329,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
   };
 
   configureRunLifecycle({ runtime, store, projectMap, getRunMeta, runners:config.runners, onInterrupted(run,meta,now) {
-    if(meta.on_interrupt!=='auto_continue' || run.preservation.state==='failed' || !['runner_crash','host_restart','recovery_failed','auth_failed','gateway_unavailable','quota_exhausted','upstream_unavailable','region_restricted'].includes(run.reason??'')) return;
+    if(meta.on_interrupt!=='auto_continue' || run.preservation.state==='failed' || !['runner_crash','host_restart','recovery_failed','auth_failed','gateway_unavailable','quota_exhausted','upstream_unavailable'].includes(run.reason??'')) return;
     if(store.db.prepare('SELECT run_id FROM api_auto_continues WHERE run_id=?').get(run.id)) return;
     store.db.prepare('INSERT INTO api_auto_continues(run_id) VALUES (?)').run(run.id);
     let depth=0,ancestor=meta;
@@ -1248,7 +1248,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         if (violations.length > 0) {
           return {
             status: violations.some(v => v.rule === 'SCHEMA_INVALID') ? 400 : 422,
-            body: { error: { code: violations.some(v => v.rule === 'SCHEMA_INVALID') ? 'invalid_request' : 'validation_failed', message: `${violations.length} validation error(s)`, retryable: false, retry_after_s: null, request_id: requestId, violations: violations.some(v => v.rule === 'SCHEMA_INVALID') ? violations.filter(v => !v.rule.startsWith('MODEL_POLICY_')) : violations } },
+            body: { error: { code: violations.some(v => v.rule === 'SCHEMA_INVALID') ? 'invalid_request' : 'validation_failed', message: `${violations.length} validation error(s)`, retryable: false, retry_after_s: null, request_id: requestId, ...(violations.some(v => v.rule === 'SCHEMA_INVALID') ? {details:{violations:violations.filter(v => !v.rule.startsWith('MODEL_POLICY_'))}} : {violations}) } },
             projectId: task.project_id,
           };
         }
@@ -1672,6 +1672,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       if (!requireScope('control')) return;
       const runId = runMatch[1]!;
       const unknown = findUnknownFields(bodyObj, versionedFields(PATCH_RUN_FIELDS, ver.effective));
+      unknown.push(...collectRunSpecUnknownFields(bodyObj,'',ver.effective).filter(p=>p.startsWith('.fallbacks')).map(p=>p.slice(1)));
       unknown.push(...findUnknownFields(bodyObj.policy_override, ['bounds', 'override_reason'], 'policy_override'));
 
       if (Array.isArray(bodyObj.degrade)) {
@@ -1751,7 +1752,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
         runners: config.runners,
       });
       if (check.violations.length > 0) {
-        sendError(res, { status: 422, code: 'validation_failed', message: `${check.violations.length} validation error(s)`, requestId, violations: check.violations, headers: respHeaders });
+        const schema=check.violations.some(v=>v.rule==='SCHEMA_INVALID');
+        sendError(res, { status: schema?400:422, code: schema?'invalid_request':'validation_failed', message: `${check.violations.length} validation error(s)`, requestId, ...(schema?{details:{violations:check.violations.filter(v=>!v.rule.startsWith('MODEL_POLICY_'))}}:{violations:check.violations}), headers: respHeaders });
         return;
       }
 
@@ -2079,6 +2081,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
             return { status: 400, body: { error: { code: 'invalid_request', message: 'overrides must be an object', retryable: false, retry_after_s: null, request_id: requestId } } };
           }
           const ov = bodyObj.overrides as Record<string, unknown>;
+          unknown.push(...collectRunSpecUnknownFields(ov,'overrides',ver.effective).filter(p=>p.startsWith('overrides.fallbacks')));
           unknown.push(...findUnknownFields(ov.policy_override, ['bounds', 'override_reason'], 'overrides.policy_override'));
           unknown.push(...findUnknownFields(ov, versionedFields(OVERRIDES_FIELDS, ver.effective), 'overrides'));
           if (Array.isArray(ov.degrade)) {
@@ -2187,7 +2190,8 @@ export function createApiServer(config: ServerConfig): ApiServer {
         };
         const check = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, operation: 'continue', classPath: 'overrides.task_class', overridePath: 'overrides.policy_override', spec: newSpec, pathPrefix: 'overrides', taskLevel: task.level, project, runners: config.runners });
         if (check.violations.length > 0) {
-          return { status: 422, body: { error: { code: 'validation_failed', message: 'Validation failed on continue', retryable: false, retry_after_s: null, request_id: requestId, violations: check.violations } }, projectId: meta.project_id };
+          const schema=check.violations.some(v=>v.rule==='SCHEMA_INVALID');
+          return { status: schema?400:422, body: { error: { code: schema?'invalid_request':'validation_failed', message: 'Validation failed on continue', retryable: false, retry_after_s: null, request_id: requestId, ...(schema?{details:{violations:check.violations.filter(v=>!v.rule.startsWith('MODEL_POLICY_'))}}:{violations:check.violations}) } }, projectId: meta.project_id };
         }
 
         const now = Date.now();

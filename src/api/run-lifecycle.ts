@@ -61,6 +61,7 @@ export function configureRunLifecycle(params: {
     const meta = getRunMeta(run.id);
     if (!meta?.model_policy?.policy_decision) return;
     const placement = meta.placement.active_fallback_index === null ? 'primary' : `fallback:${meta.placement.active_fallback_index}`;
+    run.modelPolicySegmentReported=false;
     run.modelPolicySegmentBaseline = structuredClone(meta.model_policy.effective);
     const decision = meta.model_policy.policy_decision;
     const pd = decision.placements.find(p => p.placement === placement)!;

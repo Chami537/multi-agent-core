@@ -17,8 +17,11 @@ export function reconcileStoredPolicy(store: Store, run: Run, now: number, ended
   const mp = meta.model_policy;
   if (!mp?.policy_decision) return;
   const previous = mp.effective;
+  const evidence = (r: Run['reportedModel'] | Run['reportedEffort']) => r && ['native_reported','runner_reported'].includes(r.effective_source??'') && (typeof r.effective==='string' || ('effective_native' in r && typeof r.effective_native==='string'));
+  if(evidence(run.reportedModel)||evidence(run.reportedEffort)) run.modelPolicySegmentReported=true;
+  if(ended) run.modelPolicyEndedSegment=run.segment;
   let retryWithoutReports = false;
-  if (finished && !run.stop && !run.protocolViolation && run.launchAttempts < 3 && environmentFailure(finished)) {
+  if (finished && !run.modelPolicySegmentReported && !run.stop && !run.protocolViolation && run.launchAttempts < 3 && environmentFailure(finished)) {
     const current = workspaceState(run.workspace);
     retryWithoutReports = noWorkProduced(finished,{toolOrFileEvent:run.hadWorkEvents,headUnchanged:run.workspaceHead===null||current.head===null?null:run.workspaceHead===current.head,clean:current.clean});
   }
