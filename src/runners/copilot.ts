@@ -64,10 +64,23 @@ const processes = () => {
   return table;
 };
 const childStart = child.pid ? procInfo(child.pid)?.start ?? null : null;
+const childReused = table => {
+  if (!child.pid || childStart === null) return false;
+  const info = table.get(child.pid);
+  return Boolean(info && info.start !== childStart);
+};
+const inGroup = (pid, info, reused) => !reused && child.pid && childStart !== null && info.group === child.pid && BigInt(info.start) >= BigInt(childStart);
 const track = (table = processes()) => {
   if (!child.pid) return;
+  const reused = childReused(table);
   const frontier = [child.pid];
   for (const [pid, start] of tracked) if (table.get(pid)?.start === start) frontier.push(pid);
+  for (const [pid, info] of table) {
+    if (pid !== process.pid && inGroup(pid, info, reused) && tracked.get(pid) !== info.start) {
+      tracked.set(pid, info.start);
+      frontier.push(pid);
+    }
+  }
   const seen = new Set(frontier);
   while (frontier.length) {
     const parent = frontier.pop();
@@ -80,13 +93,13 @@ const track = (table = processes()) => {
   }
 };
 const leftovers = (table = processes()) => {
+  const reused = childReused(table);
   const out = [];
   for (const [pid, info] of table) {
     if (pid === process.pid) continue;
     const isChild = pid === child.pid && childStart !== null && info.start === childStart;
     const isTracked = tracked.get(pid) === info.start;
-    const inChildGroup = child.pid && childStart !== null && info.group === child.pid && BigInt(info.start) >= BigInt(childStart);
-    if (isChild || isTracked || inChildGroup) out.push(pid);
+    if (isChild || isTracked || inGroup(pid, info, reused)) out.push(pid);
   }
   return out;
 };
@@ -109,7 +122,10 @@ const destroyStreams = () => {
   try { child.stdout.destroy(); } catch {}
   try { child.stderr.destroy(); } catch {}
 };
-const poll = setInterval(() => track(), 100);
+const deadline = Date.now() + cfg.timeoutMs;
+const poll = setInterval(() => track(), 25);
+poll.unref();
+track();
 const finish = async (code, signal) => {
   if (finishing) return; finishing = true;
   clearTimeout(timer); clearInterval(poll);
@@ -143,7 +159,7 @@ child.stdout.on('data', c => {
     let msg = null;
     try { msg = JSON.parse(buf.subarray(h + 4, h + 4 + len).toString('utf8')); } catch {}
     buf = buf.subarray(h + 4 + len);
-    if (msg && msg.id !== undefined && waiters.has(msg.id)) { const r = waiters.get(msg.id); waiters.delete(msg.id); r(msg); }
+    if (msg && msg.id !== undefined && waiters.has(msg.id)) { track(); const r = waiters.get(msg.id); waiters.delete(msg.id); r(msg); }
   }
 });
 child.on('exit', (code, signal) => {
@@ -165,6 +181,15 @@ const send = (id, method) => new Promise(resolve => {
     const msg = await send(id++, method);
     if (!msg || timedOut) break;
     replies[method] = msg;
+    track();
+  }
+  if (!timedOut && !finishing) {
+    track();
+    const settleMs = Math.min(20, Math.max(0, deadline - Date.now() - 500));
+    if (settleMs > 0) {
+      await new Promise(r => setTimeout(r, settleMs));
+      track();
+    }
   }
   try { child.stdin.end(); } catch {}
 })();

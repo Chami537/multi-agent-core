@@ -841,6 +841,38 @@ describe('Copilot bridge process over the native stub', () => {
     expect(autoEff.model).toMatchObject({ effective: 'gpt-6-luna', tier: null, check: 'out_of_policy', reason: 'uncatalogued' });
   });
 
+  it('COP-01 probe: fast normal-exit probe and capabilities queries sweep both in-group and setsid descendants across 10 runs', async () => {
+    const leaked: { method: string; run: number; pid: number; detached: boolean }[] = [];
+    const spawnPids: number[] = [];
+    try {
+      for (let run = 0; run < 5; run++) {
+        for (const method of ['probe', 'capabilities'] as const) {
+          const orphanLog = join(temp(), `${method}-${run}-orphans.log`);
+          const ctrl = bridge({ stub: ['--stub-server-delay', '0', '--stub-server-orphan', orphanLog], env: { MAC_SESSION_KIND: 'control' } });
+          await ctrl.rpc('initialize', control);
+          const reply = await ctrl.rpc(method, method === 'probe' ? { level: 'auth' } : {});
+          if (method === 'probe') expect(reply.result).toMatchObject({ status: 'ok', billable: false });
+          else expect((reply.result as { models: unknown[] }).models.length).toBeGreaterThan(0);
+          const orphans = readFileSync(orphanLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { pid: number; parent: number; detached: boolean });
+          expect(orphans.map(o => o.detached)).toEqual([false, true]);
+          for (const o of orphans) {
+            spawnPids.push(o.parent, o.pid);
+            const info = processInfo(o.pid);
+            if (info && info.state !== 'Z') leaked.push({ method, run, pid: o.pid, detached: o.detached });
+          }
+          ctrl.closeStdin();
+          expect((await ctrl.waitForExit()).code).toBe(0);
+          expect(ctrl.isGroupAlive()).toBe(false);
+        }
+      }
+      expect(leaked).toEqual([]);
+    } finally {
+      for (const pid of new Set(spawnPids)) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+    }
+  }, 30_000);
+
   it('COP-02 probe: bridge process counts error, cancelled and rejected model calls in steps', async () => {
     for (const outcome of ['success', 'error', 'cancelled', 'rejected'] as const) {
       const lines = nativeLines('ok_simple').map(l => {
