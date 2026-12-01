@@ -21,11 +21,14 @@ const env = process.env;
 let nativeVersion: string | null = null, catalog: Catalog | null = null;
 
 // Local invocations of the native CLI under the account's HOME, from `/` so that no workspace is involved. Stdin is
-// an empty pipe: signed out, agy then fails at once instead of waiting for an OAuth code.
+// an empty pipe: signed out, agy then fails at once instead of waiting for an OAuth code. A query past its time is
+// killed outright, so that a native ignoring SIGTERM cannot hold the method past its limit.
 function native(args: string[], timeout: number) {
   const command = nativeCommand(env, options.agyBin);
-  return spawnSync(command[0]!, [...command.slice(1), ...args], { cwd: '/', env: nativeEnv(env, options, null), encoding: 'utf8', timeout, input: '' });
+  return spawnSync(command[0]!, [...command.slice(1), ...args], { cwd: '/', env: nativeEnv(env, options, null), encoding: 'utf8', timeout, killSignal: 'SIGKILL', input: '' });
 }
+// capabilities and run.start answer within 30 s (§4.2); the whole catalog query, every native call included, gets 25.
+const catalogBudgetMs = 25_000;
 const said = (r: ReturnType<typeof native> | null, failure = '') => `${failure}${r?.error?.message ?? ''}${r?.stderr ?? ''}`.replace(/^Fetching available models\.\.\.\n?/m, '').trim();
 function lookupVersion(): string | null {
   try { const result = native(['--version'], 5_000); return result.status === 0 ? /\d+\.\d+\.\d+\S*/.exec(result.stdout)?.[0] ?? null : null; } catch { return null; }
@@ -34,14 +37,17 @@ function lookupVersion(): string | null {
 // (or a run.start that finds no snapshot), once per session, and their result is stored for validate.
 function queryCatalog(): Catalog {
   if (catalog) return catalog;
+  const deadline = Date.now() + catalogBudgetMs, left = (cap: number) => Math.min(cap, deadline - Date.now());
   let result: ReturnType<typeof native> | null = null, failure = '';
-  try { result = native(['models'], 15_000); } catch (e) { failure = String(e); }
+  try { result = native(['models'], left(15_000)); } catch (e) { failure = String(e); }
   if (result?.status !== 0) catalog = { ok: false, models: [], fetched_at: null, note: `agy models failed: ${said(result, failure) || `exit ${result?.status}`}` };
   else {
-    const fetchedAt = new Date().toISOString(), deadline = Date.now() + 15_000, defaults: Record<string, string | null> = {};
+    const fetchedAt = new Date().toISOString(), defaults: Record<string, string | null> = {};
+    // A family whose /effort report does not fit in what is left keeps an unknown native default (catalog note).
     for (const family of families(result.stdout)) {
-      if (Date.now() > deadline) { defaults[family] = null; continue; }
-      try { defaults[family] = parseEffortReport(native(['--model', family, '--output-format', 'json', '-p', '/effort'], 10_000).stdout ?? ''); } catch { defaults[family] = null; }
+      const timeout = left(10_000);
+      if (timeout < 1_000) { defaults[family] = null; continue; }
+      try { defaults[family] = parseEffortReport(native(['--model', family, '--output-format', 'json', '-p', '/effort'], timeout).stdout ?? ''); } catch { defaults[family] = null; }
     }
     catalog = parseCatalog(result.stdout, defaults, options, fetchedAt);
   }

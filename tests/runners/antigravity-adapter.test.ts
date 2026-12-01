@@ -493,6 +493,20 @@ describe('Antigravity bridge process over the native stub', () => {
     expect(launches(log).filter(e => e.query?.includes('/effort'))).toHaveLength(0);
   });
 
+  // RC-34 (review probe slow-catalog): models 14 s and each /effort 9 s used to answer capabilities after 32 s.
+  it('RC-34: a slow catalog is cut at one budget for the whole method; a family whose /effort report does not fit keeps an unknown default', async () => {
+    const ctrl = bridge({ stub: ['--stub-catalog', 'extra', '--stub-models-delay', '14000', '--stub-effort-delay', '9000'], env: { MAC_SESSION_KIND: 'control' },
+      args: ['--tier', 'gemini-5-oxygen=mid'] });
+    await ctrl.rpc('initialize', control);
+    const t0 = Date.now();
+    ctrl.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'capabilities', params: {} })}\n`);
+    await until(() => ctrl.rawLines.some(l => l.startsWith('{"jsonrpc":"2.0","id":99')), 35_000);
+    expect(Date.now() - t0).toBeLessThan(27_000);
+    const caps = (JSON.parse(ctrl.rawLines.find(l => l.startsWith('{"jsonrpc":"2.0","id":99'))!) as { result: Record<string, any> }).result;
+    expect(caps.models.map((m: { id: string; default_effort: string }) => [m.id, m.default_effort])).toEqual([['gemini-4-hydrogen', 'high'], ['gemini-5-oxygen', 'default']]);
+    expect(caps.catalog.note).toBe('native default effort unknown: gemini-5-oxygen');
+  }, 40_000);
+
   it('RC-10: probe auth is answered by `agy models`, never billable; other levels are refused', async () => {
     const ok = bridge({ env: { MAC_SESSION_KIND: 'control' } });
     await ok.rpc('initialize', control);

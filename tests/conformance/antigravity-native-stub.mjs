@@ -27,6 +27,7 @@ if (argv.includes('--version')) {
 }
 if (argv[0] === 'models') {
   log({ query: argv });
+  if (own['models-delay']) await sleep(Number(own['models-delay']));
   process.stderr.write('Fetching available models...\n');
   if (own.auth === 'garbled') { process.stderr.write('panic: runtime error\n'); process.exit(2); }
   if (own.auth === 'logged_out') { process.stderr.write(readFileSync(join(fixtures, 'models.logged_out.stderr'), 'utf8').split('\n').slice(1).join('\n')); process.exit(1); }
@@ -36,6 +37,7 @@ if (argv[0] === 'models') {
   exit(0);
 } else if (flag('-p') === '/effort') {
   log({ query: argv });
+  if (own['effort-delay']) await sleep(Number(own['effort-delay']));
   if (own.auth === 'logged_out') { out(JSON.stringify(signedOut)); process.exit(1); }
   if (own.effort === 'none' || flag('--model') !== 'gemini-4-hydrogen') {
     out(JSON.stringify({ ...signedOut, error: `invalid model selection (--model "${flag('--model')}" --effort ""): model ${flag('--model')} is not recognized as a known model or custom model in settings` }));
