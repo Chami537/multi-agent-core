@@ -4,8 +4,9 @@
 // see docs/codex-bridge.md for the evidence behind each choice.
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import type { StartParams } from '../core/types.js';
-import { RpcError, strict, type Violation } from './claude-map.js';
+import { emptyUsage, type Finished, type StartParams, type Usage } from '../core/types.js';
+import { redact } from '../host/logs.js';
+import { clip, errorObject, RpcError, strict, type ErrorObject, type Evidence, type Violation } from './claude-map.js';
 
 export { RpcError } from './claude-map.js';
 export const runner = { id: 'codex', name: 'Codex CLI', impl_version: '0.1.0' } as const;
@@ -136,4 +137,202 @@ export function nativeEnv(env: NodeJS.ProcessEnv, options: BridgeOptions, start:
     if (start.conformance) out.MAC_CONFORMANCE_SCENARIO = JSON.stringify(start.conformance.scenario);
   }
   return out;
+}
+
+const commandKind = (item: Record<string, unknown>) => (item.type === 'command_execution' ? 'shell' : 'edit');
+function toolSummary(item: Record<string, unknown>): string {
+  if (item.type === 'command_execution') return clip(String(item.command ?? ''), 2048).text;
+  const changes = Array.isArray(item.changes) ? item.changes as { path?: unknown; kind?: unknown }[] : [];
+  return clip(changes.map(c => `${String(c.kind)} ${String(c.path)}`).join(', '), 2048).text;
+}
+
+const quotaText = /\[usageLimitExceeded\]|hit your (?:[\w ]+ )?limit|usage limit reached|out of (?:extra )?usage|insufficient[_ ]quota/i;
+const regionText = /not available in your (?:country|region)|(?:country|region|territory|location) (?:is )?not supported|unsupported[_ ]country/i;
+const overflowText = /context (?:window|length) (?:exceeded|limit)|exceeds? the (?:maximum )?context|context_length_exceeded/i;
+const authText = /not logged in|please (?:log ?in|run codex login)|invalid api key|token (?:has )?expired|refresh token/i;
+function relative(text: string): number | null {
+  const m = /(?:retry after|try again in|resets? in)\s+(\d+)\s*(s|sec|seconds?|m|min|minutes?|h|hours?)\b/i.exec(text);
+  if (!m) return null;
+  const unit = m[2]!.toLowerCase();
+  return Number(m[1]) * (unit.startsWith('h') ? 3600 : unit.startsWith('m') ? 60 : 1);
+}
+// codex exec reports a fatal error only as text: either an API error body serialized as JSON (model_unavailable
+// recording: {status, error: {code, type, message}}) or `unexpected status NNN <reason>: ...` (auth_failed
+// recording). Structured code first, then the HTTP status, text patterns only as a fallback.
+export function classify(message: string | null, at: number): ErrorObject {
+  let text = message ?? '', code: string | null = null, status: number | null = null;
+  try {
+    const body = JSON.parse(text) as { status?: unknown; error?: { code?: unknown; message?: unknown } };
+    if (body && typeof body === 'object') {
+      if (typeof body.status === 'number') status = body.status;
+      if (typeof body.error?.code === 'string') code = body.error.code;
+      if (typeof body.error?.message === 'string') text = body.error.message;
+    }
+  } catch { const m = /\bunexpected status (\d{3})\b/.exec(text); if (m) status = Number(m[1]); }
+  const native = { code, status, excerpt: message };
+  const by = (c: string, classified_by: Evidence['classified_by'], timing: Parameters<typeof errorObject>[4] = {}, resets: Evidence['resets_at_from'] = null) =>
+    errorObject(c, text || c, native, { classified_by, resets_at_from: resets }, timing);
+  const quota = () => {
+    const iso = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/.exec(text)?.[0];
+    if (iso) return by('quota_exhausted', 'text_pattern', { resets_at: new Date(iso).toISOString() }, 'text');
+    const rel = relative(text);
+    return rel === null ? by('quota_exhausted', 'text_pattern') : by('quota_exhausted', 'text_pattern', { resets_at: new Date(at + rel * 1000).toISOString() }, 'relative');
+  };
+  if (regionText.test(text)) return by('region_restricted', 'text_pattern');
+  if (overflowText.test(text)) return by('context_overflow', 'text_pattern');
+  if (quotaText.test(text)) return quota();
+  if (code === 'model_not_found') return by('model_unavailable', 'structured');
+  if (status === 401 || status === 403) return by('auth_failed', 'http_status');
+  if (status === 429) return by('rate_limited', 'http_status', { retry_after_s: relative(text) });
+  if (status !== null && status >= 500 && status <= 504) return by('upstream_unavailable', 'http_status');
+  if (status === 404 && /model/i.test(text)) return by('model_unavailable', 'http_status');
+  if (status === 400 || status === 413) return by('invalid_request', 'http_status');
+  if (authText.test(text)) return by('auth_failed', 'text_pattern');
+  return by('runner_internal', status !== null ? 'http_status' : 'exit_code');
+}
+
+type Counter = 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'cache_write_tokens';
+const counters: Counter[] = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'];
+interface Cumulative extends Record<Counter, number | null> { extra: Record<string, number> }
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+// turn.completed.usage counts every model call of the thread so far: inside one exec it is the sum over the turn
+// (ok_tools), and a resumed exec restores the thread total (resume_turn2). Input includes cached input.
+function cumulative(u: Record<string, unknown>): Cumulative {
+  const reasoning = num(u.reasoning_output_tokens);
+  return { input_tokens: num(u.input_tokens), output_tokens: num(u.output_tokens), cache_read_tokens: num(u.cached_input_tokens),
+    cache_write_tokens: num(u.cache_write_input_tokens), extra: reasoning === null ? {} : { reasoning_output_tokens: reasoning } };
+}
+
+const knownItems = new Set(['agent_message', 'reasoning', 'command_execution', 'file_change', 'error']);
+export interface TranslatorOptions { start: StartParams; nativeVersion: string | null; now?: () => number }
+export interface NativeExit { code: number | null; signal: string | null; cancelled: boolean; spawnError: string | null; stderr: string }
+type Emit = (type: string, data: Record<string, unknown>) => void;
+export class Translator {
+  started = false; workStarted = false; turns = 0; sessionId: string | null;
+  private calls = new Map<string, number>(); private receipt: Cumulative | null = null;
+  private lastTurn: 'completed' | 'failed' | null = null; private failure: string | null = null; private lastText: string | null = null;
+  private readonly now: () => number;
+  constructor(private readonly o: TranslatorOptions, private readonly emit: Emit) { this.sessionId = o.start.resume?.token ?? null; this.now = o.now ?? Date.now; }
+
+  // codex exec --json names neither the model nor the effort; turn_context in the rollout file only echoes the request.
+  private model(): Record<string, unknown> { return { requested: this.o.start.model.id, effective: null, effective_source: 'unknown', auxiliary: [], evidence: null }; }
+  private effort(): Record<string, unknown> {
+    return { requested: this.o.start.reasoning_effort.effort, requested_native: this.o.start.reasoning_effort.native, effective_native: null, effective: null, effective_source: 'unknown' };
+  }
+  private ensureStarted(threadId?: unknown): void {
+    if (this.started) return;
+    this.started = true;
+    if (typeof threadId === 'string') this.sessionId = threadId;
+    this.emit('session.started', { native_session_id: this.sessionId, model: this.model(), reasoning_effort: this.effort(), native_version: this.o.nativeVersion });
+  }
+  private unknown(type: string, text: string): void { this.emit('native.unknown', { native_type: type, excerpt: clip(redact(text), 4096).text }); }
+
+  line(text: string): void {
+    let o: Record<string, unknown>;
+    try { const parsed: unknown = JSON.parse(text); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object'); o = parsed as Record<string, unknown>; }
+    catch { this.ensureStarted(); this.unknown('non_json', text); return; }
+    const type = String(o.type);
+    if (type === 'thread.started') {
+      if (this.started && typeof o.thread_id === 'string') this.sessionId = o.thread_id;
+      this.ensureStarted(o.thread_id); return;
+    }
+    this.ensureStarted();
+    if (type === 'turn.started') return;
+    if (type === 'item.started' || type === 'item.completed' || type === 'item.updated') return this.item(type, (o.item ?? {}) as Record<string, unknown>, text);
+    if (type === 'turn.completed') {
+      this.turns++; this.lastTurn = 'completed';
+      if (o.usage && typeof o.usage === 'object') this.receipt = cumulative(o.usage as Record<string, unknown>);
+      this.emit('turn.completed', { turn: this.turns, stop_reason: 'end_turn' }); return;
+    }
+    if (type === 'turn.failed') {
+      this.turns++; this.lastTurn = 'failed';
+      const error = (o.error ?? {}) as { message?: unknown };
+      this.failure = typeof error.message === 'string' ? error.message : null;
+      this.emit('turn.completed', { turn: this.turns, stop_reason: 'other' }); return;
+    }
+    if (type === 'error') return this.error(typeof o.message === 'string' ? o.message : '');
+    this.unknown(type, text);
+  }
+  // `Reconnecting... n/m (<cause>)` is a retry the native performs itself: a non-fatal error event.
+  // Any other top-level error repeats the coming turn.failed, so it is only logged.
+  private error(message: string): void {
+    const retry = /^Reconnecting\.\.\. (\d+\/\d+) \((.*)\)$/s.exec(message);
+    if (!retry) { this.emit('log', { level: 'warn', message: clip(redact(message), 4096).text }); return; }
+    const error = classify(retry[2]!, this.now());
+    this.emit('error', { error: { ...error, retryable: true, message: clip(`native retry ${retry[1]}: ${error.message}`, 2048).text } });
+  }
+  private item(event: string, item: Record<string, unknown>, text: string): void {
+    const kind = String(item.type);
+    if (!knownItems.has(kind)) { this.unknown(`item/${kind}`, text); return; }
+    if (kind === 'error') { if (event === 'item.completed') this.emit('log', { level: 'warn', message: clip(redact(String(item.message ?? '')), 4096).text }); return; }
+    if (event !== 'item.completed' && !(event === 'item.started' && (kind === 'command_execution' || kind === 'file_change'))) return;
+    const id = String(item.id);
+    this.workStarted = true;
+    if (kind === 'agent_message') {
+      const raw = String(item.text ?? ''); this.lastText = raw;
+      const { text: body, truncated } = clip(raw, 262144);
+      this.emit('message', { role: 'assistant', text: body, truncated, final: false }); return;
+    }
+    if (kind === 'reasoning') {
+      const { text: body, truncated } = clip(String(item.text ?? ''), 262144);
+      this.emit('reasoning', { text: body, summary: true, redacted: false, truncated }); return;
+    }
+    if (!this.calls.has(id)) {
+      this.calls.set(id, this.now());
+      const input = kind === 'command_execution' ? { command: item.command } : { changes: item.changes };
+      const big = Buffer.byteLength(JSON.stringify(input)) > 65536;
+      this.emit('tool.call', { call_id: id, tool: kind, kind: commandKind(item), summary: toolSummary(item), input: big ? null : input, ...(big ? { input_truncated: true } : {}) });
+    }
+    if (event !== 'item.completed') return;
+    const output = typeof item.aggregated_output === 'string' && item.aggregated_output ? clip(item.aggregated_output, 16384).text : null;
+    this.emit('tool.result', { call_id: id, status: item.status === 'completed' ? 'ok' : 'error', summary: null, output_excerpt: output,
+      exit_code: num(item.exit_code), duration_ms: this.now() - this.calls.get(id)! });
+  }
+
+  // §11.1 rule 4: a new thread's cumulative is the segment; a resumed thread's segment is cumulative − baseline,
+  // with null (never 0, never negative) wherever either side is missing or the counter went backwards.
+  usage(cancelled: boolean): Usage {
+    const r = this.receipt;
+    if (!r) return { ...emptyUsage(), turns: this.turns };
+    const resume = this.o.start.resume;
+    const usage: Usage = { ...emptyUsage(), extra: {}, turns: this.turns, completeness: cancelled ? 'partial' : 'exact',
+      basis: { native_scope: 'session', aggregation: 'cumulative', cache_in_input: true, source: 'turn.completed.usage' },
+      native_cumulative: { ...Object.fromEntries(counters.map(k => [k, r[k]])), extra: { ...r.extra } } };
+    if (!resume) { for (const k of counters) usage[k] = r[k]; usage.extra = { ...r.extra }; return usage; }
+    const base = resume.usage_baseline;
+    if (!base || this.sessionId !== resume.token) { usage.completeness = 'unknown'; return usage; }
+    const reset: string[] = [];
+    let missing = false;
+    const minus = (cur: number | null, prev: unknown, name: string): number | null => {
+      const b = num(prev);
+      if (cur === null || b === null) { missing = true; return null; }
+      if (cur < b) { reset.push(name); return null; }
+      return cur - b;
+    };
+    for (const k of counters) usage[k] = minus(r[k], base[k], k);
+    const baseExtra = (base.extra && typeof base.extra === 'object' ? base.extra : {}) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(r.extra)) if (num(baseExtra[k]) !== null && v >= num(baseExtra[k])!) usage.extra[k] = v - num(baseExtra[k])!;
+    if (reset.length) usage.extra.usage_reset = reset;
+    if (missing || reset.length) usage.completeness = 'unknown';
+    return usage;
+  }
+
+  finish(exit: NativeExit, interactive: boolean): Finished {
+    this.ensureStarted();
+    let outcome: Finished['outcome'], error: Finished['error'] = null;
+    if (exit.cancelled) outcome = 'cancelled';
+    else if (this.lastTurn === 'completed') outcome = interactive ? 'awaiting_input' : 'completed';
+    else {
+      outcome = 'failed';
+      const tail = exit.stderr.trim().split('\n').slice(-20).join('\n') || null;
+      if (exit.spawnError) error = errorObject('runner_internal', `cannot start native tool: ${exit.spawnError}`, { code: null, status: null, excerpt: exit.spawnError }, { classified_by: 'structured', resets_at_from: null });
+      else if (this.lastTurn === 'failed') error = classify(this.failure, this.now());
+      else error = errorObject('runner_crash', `native process exited without a turn result (code ${exit.code}, signal ${exit.signal})`,
+        { code: exit.code === null ? exit.signal : String(exit.code), status: null, excerpt: tail }, { classified_by: 'exit_code', resets_at_from: null });
+    }
+    const final = this.lastText === null ? null : clip(this.lastText, 32768);
+    return { outcome, error, work_started: this.workStarted, final_message: final?.text ?? null, ...(final?.truncated ? { final_message_truncated: true } : {}),
+      usage: this.usage(exit.cancelled), model: this.model(), reasoning_effort: this.effort(), steps: null, turns: this.turns,
+      resume_token: outcome === 'awaiting_input' ? this.sessionId : null, native_session_id: this.sessionId, native_exit: { code: exit.code, signal: exit.signal } };
+  }
 }
