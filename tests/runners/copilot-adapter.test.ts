@@ -346,6 +346,22 @@ describe('Copilot bridge mapping: stream edge cases', () => {
     const bare = okSimple.map(l => (l.includes('"session.usage_checkpoint"') ? '{"type":"session.usage_checkpoint","data":{"totalNanoAiu":1,"totalPremiumRequests":1},"id":"c","timestamp":"t","parentId":null}' : l));
     expect(translate(bare, { start: asked, model: luna }).fin.reasoning_effort).toMatchObject({ effective_native: null, effective: null, effective_source: 'unknown' });
   });
+
+  it('RC-15 (COP-02): every main model.call_finished counts as a step regardless of outcome; subagent calls do not', () => {
+    for (const outcome of ['success', 'error', 'cancelled', 'rejected'] as const) {
+      const lines = okSimple.map(l => {
+        const e = JSON.parse(l) as Record<string, unknown> & { data?: Record<string, unknown> };
+        if (e.type === 'model.call_finished') e.data = { ...e.data, outcome };
+        if (e.type === 'result') e.exitCode = outcome === 'success' ? 0 : 1;
+        return JSON.stringify(e);
+      });
+      const subagentCall = JSON.stringify({ type: 'model.call_finished', agentId: 'sub-1', data: { turnId: '0', outcome: 'success' }, id: 'sub-call', timestamp: 't', parentId: null });
+      const { fin } = translate([lines[0]!, subagentCall, ...lines.slice(1)], { usage: usageOf('ok_simple') });
+      expect(fin.steps).toBe(1);
+      expect(fin.usage.steps).toBe(1);
+      expect(fin.usage.input_tokens).toBe(13361);
+    }
+  });
 });
 
 describe('Copilot bridge mapping: error classification (session.error fields from the 1.0.117 schema; texts synthetic unless recorded)', () => {
@@ -789,6 +805,26 @@ describe('Copilot bridge process over the native stub', () => {
       catalog: autoOnlyCaps.models.map(m => ({ id: m.id, tier: m.tier, aliases: m.aliases })), modelReporting: 'per_event', effortReporting: 'session' },
       previous: null, segment: 1, reported: { model: fin.model, reasoning_effort: fin.reasoning_effort }, ended: true, retryWithoutReports: false, now: 2_000 });
     expect(autoEff.model).toMatchObject({ effective: 'gpt-6-luna', tier: null, check: 'out_of_policy', reason: 'uncatalogued' });
+  });
+
+  it('COP-02 probe: bridge process counts error, cancelled and rejected model calls in steps', async () => {
+    for (const outcome of ['success', 'error', 'cancelled', 'rejected'] as const) {
+      const lines = nativeLines('ok_simple').map(l => {
+        const e = JSON.parse(l) as Record<string, unknown> & { data?: Record<string, unknown> };
+        if (e.type === 'model.call_finished') e.data = { ...e.data, outcome };
+        if (e.type === 'result') e.exitCode = outcome === 'success' ? 0 : 1;
+        return JSON.stringify(e);
+      });
+      const s = bridge();
+      await s.rpc('initialize', init);
+      expect((await s.rpc('run.start', runStart({ fixture: 'ok_simple', steps: lines.map(line => ({ op: 'emit', line })) }))).result?.accepted).toBe(true);
+      const fin = await finished(s);
+      s.closeStdin();
+      expect((await s.waitForExit()).code).toBe(0);
+      expect(fin.steps).toBe(1);
+      expect(fin.usage.steps).toBe(1);
+      expect(fin.usage.input_tokens).toBe(13361);
+    }
   });
 });
 

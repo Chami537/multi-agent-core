@@ -376,7 +376,7 @@ export class Translator implements NativeTranslator {
     switch (type) {
       case 'session.auto_mode_resolved': this.reported(d.chosenModel, type, str(d.selectionReason) && clip(String(d.selectionReason), 1024).text); return;
       case 'model.call_start': if (main) this.reported(d.model, type); return;
-      case 'model.call_finished': if (main && d.outcome === 'success') this.steps++; return;
+      case 'model.call_finished': if (main) this.steps++; return;
       case 'user.message': if (main) this.turns++; return;
       // §13.4: the first assistant text is work, even if its message never completes.
       case 'assistant.message_delta': if (main && typeof d.deltaContent === 'string' && d.deltaContent.trim()) this.workStarted = true; return;
