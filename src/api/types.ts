@@ -145,6 +145,7 @@ export interface DegradeSpec {
 }
 
 export interface Violation {
+  [key: string]: unknown;
   rule: string;
   kind: 'schema' | 'dependency' | 'capability' | 'policy' | 'review';
   path: string;
