@@ -412,11 +412,12 @@ export class Translator implements NativeTranslator {
         this.tools.set(id, -1);
         return;
       }
-      // The effort each call of the main conversation was sent with; copilot reports it nowhere else in prompt mode.
+      // The effort the current effective model was sent with; copilot reports it nowhere else in prompt mode.
       case 'session.usage_checkpoint': {
-        const main = (Array.isArray(d.promptCacheBreakState) ? d.promptCacheBreakState.map(obj) : []).find(c => c?.conversation === 'main');
-        const efforts = Object.values(obj(main?.models) ?? {}).map(m => str(obj(m)?.reasoning_effort)).filter((e): e is string => e !== null);
-        const latest = efforts.at(-1) ?? null;
+        const mainState = (Array.isArray(d.promptCacheBreakState) ? d.promptCacheBreakState.map(obj) : []).find(c => c?.conversation === 'main');
+        const models = obj(mainState?.models);
+        const target = this.effective ?? str(mainState?.lastActiveModel);
+        const latest = target && models ? str(obj(models[target])?.reasoning_effort) : null;
         if (latest !== null && latest !== this.effortNative) { this.effortNative = latest; this.emit('model.changed', { model: null, reasoning_effort: this.effort(), reason: null }); }
         return;
       }

@@ -362,6 +362,32 @@ describe('Copilot bridge mapping: stream edge cases', () => {
       expect(fin.usage.input_tokens).toBe(13361);
     }
   });
+
+  it('RC-18 (COP-03): multi-model usage checkpoint attributes effort to the current effective model regardless of key order', () => {
+    const luna = paid.models[0]!;
+    const asked = start({ model: { id: 'gpt-6-luna' }, reasoning_effort: { effort: 'low', native: 'low' } });
+    const withModels = (models: Record<string, unknown>) => okSimple.map(l => {
+      const e = JSON.parse(l) as Record<string, unknown> & { data?: { promptCacheBreakState?: Record<string, unknown>[] } };
+      if (e.type === 'session.usage_checkpoint') {
+        const mainState = e.data!.promptCacheBreakState!.find(c => c.conversation === 'main')!;
+        mainState.models = models;
+      }
+      return JSON.stringify(e);
+    });
+    const baseModel = (JSON.parse(okSimple.find(l => l.includes('"session.usage_checkpoint"'))!) as {
+      data: { promptCacheBreakState: { conversation: string; models: Record<string, Record<string, unknown>> }[] };
+    }).data.promptCacheBreakState.find(c => c.conversation === 'main')!.models['gpt-6-luna']!;
+    const low = { ...baseModel, reasoning_effort: 'low' }, high = { ...baseModel, model: 'claude-sonnet-5.5', reasoning_effort: 'high' };
+    for (const pair of [{ 'gpt-6-luna': low, 'claude-sonnet-5.5': high }, { 'claude-sonnet-5.5': high, 'gpt-6-luna': low }]) {
+      expect(translate(withModels(pair), { start: asked, model: luna }).fin.reasoning_effort).toEqual({
+        requested: 'low', requested_native: 'low', effective_native: 'low', effective: 'low', effective_source: 'native_reported',
+      });
+    }
+    // Missing effective model in checkpoint never borrows another model's effort.
+    expect(translate(withModels({ 'claude-sonnet-5.5': high }), { start: asked, model: luna }).fin.reasoning_effort).toMatchObject({
+      effective_native: null, effective: null, effective_source: 'unknown',
+    });
+  });
 });
 
 describe('Copilot bridge mapping: error classification (session.error fields from the 1.0.117 schema; texts synthetic unless recorded)', () => {
@@ -824,6 +850,33 @@ describe('Copilot bridge process over the native stub', () => {
       expect(fin.steps).toBe(1);
       expect(fin.usage.steps).toBe(1);
       expect(fin.usage.input_tokens).toBe(13361);
+    }
+  });
+
+  it('COP-03 probe: bridge process resolves checkpoint effort by effective model regardless of JSON key order', async () => {
+    for (const order of ['A,B', 'B,A'] as const) {
+      const lines = nativeLines('ok_simple').map(l => {
+        const e = JSON.parse(l) as { type: string; data?: { promptCacheBreakState?: { conversation: string; models: Record<string, Record<string, unknown>> }[] } };
+        if (e.type === 'session.usage_checkpoint') {
+          const mainState = e.data!.promptCacheBreakState!.find(c => c.conversation === 'main')!;
+          const base = mainState.models['gpt-6-luna']!;
+          const a = { ...base, reasoning_effort: 'low' }, b = { ...base, reasoning_effort: 'high' };
+          mainState.models = order === 'A,B' ? { 'gpt-6-luna': a, 'claude-sonnet-5.5': b } : { 'claude-sonnet-5.5': b, 'gpt-6-luna': a };
+        }
+        return JSON.stringify(e);
+      });
+      const s = bridge({ stub: ['--stub-catalog', 'paid'] });
+      await s.rpc('initialize', init);
+      const p = runStart({ fixture: 'ok_simple', steps: lines.map(line => ({ op: 'emit', line })) },
+        { model: { id: 'gpt-6-luna' }, reasoning_effort: { effort: 'low', native: 'low' } });
+      expect((await s.rpc('run.start', p)).result?.accepted).toBe(true);
+      const fin = await finished(s);
+      s.closeStdin();
+      expect((await s.waitForExit()).code).toBe(0);
+      expect(fin.model).toMatchObject({ effective: 'gpt-6-luna', effective_source: 'native_reported' });
+      expect(fin.reasoning_effort).toEqual({
+        requested: 'low', requested_native: 'low', effective_native: 'low', effective: 'low', effective_source: 'native_reported',
+      });
     }
   });
 });
