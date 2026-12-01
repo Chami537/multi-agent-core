@@ -1,10 +1,15 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Finished, RunnerEvent, StartParams } from '../../dist/core/types.js';
 import { binding, capabilities, checkStart, classify, nativeArgs, nativeEnv, parseCatalog, readSnapshot, readSnapshots, RpcError, snapshotDir, Translator, usagePath, writeSnapshot,
   type BridgeOptions, type Catalog, type CatalogModel, type NativeExit, type SessionError } from '../../dist/runners/copilot-map.js';
+import { processInfo } from '../../dist/host/process.js';
+import { createProcessSession, type RunnerSession } from '../conformance/adapter.js';
+import { until } from '../helpers/runtime.js';
 
 const fixtures = resolve('tests/conformance/fixtures/copilot');
 const SID = '82204485-2196-431b-b154-e610de43ed09';
@@ -368,5 +373,323 @@ describe('Copilot bridge mapping: error classification (session.error fields fro
       evidence: { classified_by: 'text_pattern' } });
     expect(e({}, 'Error: Model "auto" does not support reasoning effort configuration (requested: "low").\n')).toMatchObject({ code: 'invalid_request', native: { code: null } });
     expect(e({ errorType: 'query', message: 'something odd' })).toMatchObject({ code: 'runner_internal', evidence: { classified_by: 'exit_code' } });
+  });
+});
+
+const BRIDGE = resolve('dist/runners/copilot.js');
+const STUB = [process.execPath, resolve('tests/conformance/copilot-native-stub.mjs')];
+const sessions: RunnerSession[] = [];
+afterEach(async () => { for (const s of sessions.splice(0)) { s.killGroup('SIGKILL'); await s.waitForExit().catch(() => {}); } });
+// Every bridge gets its own account home unless a test shares one: the catalog snapshot lives there.
+function bridge(opts: { stub?: string[]; env?: Record<string, string>; args?: string[]; conformance?: boolean; home?: string } = {}): RunnerSession {
+  const env: Record<string, string> = { MAC_SESSION_KIND: 'run', MAC_ACCOUNT_HOME: opts.home ?? temp(),
+    ...(opts.conformance === false ? { MAC_CONFORMANCE: '0' } : { MAC_CONFORMANCE: '1', MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify([...STUB, ...(opts.stub ?? [])]) }), ...opts.env };
+  const s = createProcessSession(process.execPath, [BRIDGE, '--mac-runner', '--copilot-bin', '/nonexistent/copilot', ...(opts.args ?? [])], env);
+  sessions.push(s); return s;
+}
+const init = { protocol_versions: ['0.2'], host: { name: 'copilot-tests', version: '0', instance_id: 't' }, session_kind: 'run', conformance: true };
+const control = { ...init, session_kind: 'control' };
+function runStart(scenario: unknown, overrides: Partial<StartParams> = {}): StartParams {
+  const d = temp();
+  return start({ workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] }, conformance: scenario === undefined ? null : { scenario }, ...overrides });
+}
+async function finished(s: RunnerSession, ms = 5_000): Promise<Finished> { return (await s.waitForEvent(e => e.type === 'run.finished', ms)).data as unknown as Finished; }
+function frames(s: RunnerSession): void {
+  const seqs = s.events.map(e => e.seq);
+  expect(seqs).toEqual(seqs.map((_, i) => i + 1));
+  expect(s.events[0]?.type).toBe('session.started');
+  expect(s.events.filter(e => e.type === 'run.finished')).toHaveLength(1);
+  expect(s.events.at(-1)?.type).toBe('run.finished');
+  for (const line of s.rawLines) expect(Buffer.byteLength(line)).toBeLessThan(1_048_576);
+}
+// §16.2 golden rule: identical type sequence, every field equal, "<any>" matches anything, text trimmed.
+function normalize(actual: unknown, expected: unknown): unknown {
+  if (expected === '<any>') return '<any>';
+  if (typeof actual === 'string') return actual.trim();
+  if (Array.isArray(actual) && Array.isArray(expected)) return actual.map((v, i) => normalize(v, expected[i]));
+  if (actual && typeof actual === 'object' && expected && typeof expected === 'object') return Object.fromEntries(Object.entries(actual).map(([k, v]) => [k, normalize(v, (expected as Record<string, unknown>)[k])]));
+  return actual;
+}
+const trimmed = (v: unknown): unknown => (typeof v === 'string' ? v.trim() : Array.isArray(v) ? v.map(trimmed) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trimmed(x)])) : v);
+const launches = (log: string) => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as { argv?: string[]; query?: string[]; prompt?: string; cwd: string; env: string[]; home: string }) : []);
+const goldens: [string, Partial<StartParams>][] = [
+  ['ok_simple', {}], ['ok_tools', {}], ['auth_failed', {}], ['model_unavailable', {}],
+  ['resume_turn2', { segment: 2, interaction: 'interactive', resume: { token: SID, input: { input_id: 'm-2', text: 'Now reply PONG2' }, usage_baseline: turn1Cumulative } }],
+  ['cancel_midtool', {}],
+];
+
+describe('Copilot bridge process over the native stub', () => {
+  it.each(goldens)('RC-13 golden replay (native_recording): %s', async (name, overrides) => {
+    // model_unavailable asks for a model the recorded account cannot use; the stub's paid catalog offers it, so run.start lets the native refuse it.
+    const target = bridge(name === 'model_unavailable' ? { stub: ['--stub-catalog', 'paid'] } : {});
+    await target.rpc('initialize', init);
+    const params = runStart(name, { ...overrides, ...(name === 'model_unavailable' ? { model: { id: 'gpt-6-luna' }, reasoning_effort: { effort: 'low', native: 'low' } } : {}) });
+    expect((await target.rpc('run.start', params)).result?.accepted).toBe(true);
+    if (name === 'cancel_midtool') { await target.waitForEvent(e => e.type === 'tool.call'); await target.rpc('run.cancel', { reason: 'supervisor', grace_s: 2 }); }
+    await finished(target);
+    target.closeStdin();
+    expect((await target.waitForExit()).code).toBe(0);
+    frames(target);
+    const expected = readFileSync(join(fixtures, name, 'expected.ndjson'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as RunnerEvent);
+    expect(target.events.map(e => e.type)).toEqual(expected.map(e => e.type));
+    expect(target.events.map((e, i) => normalize(e, expected[i]))).toEqual(trimmed(expected));
+  });
+
+  // Synthetic faults (evidence: synthetic) through the real bridge process: the replayed native lines must reach
+  // the same terminal error as the Translator gives them, framed like any other run.
+  const synthetic: [string, Record<string, unknown>][] = [
+    ['quota_exhausted', { outcome: 'failed', work_started: false, error: { code: 'quota_exhausted', resets_at: '2027-01-01T00:00:00.000Z', evidence: { classified_by: 'structured', resets_at_from: 'text' } } }],
+    ['quota_local_time_only', { outcome: 'failed', work_started: false, error: { code: 'quota_exhausted', resets_at: null, native: { excerpt: expect.stringContaining('6:18 PM') } } }],
+    ['rate_limited', { outcome: 'failed', work_started: false, error: { code: 'rate_limited', retry_after_s: 300 } }],
+    ['upstream_unavailable', { outcome: 'failed', work_started: false, error: { code: 'upstream_unavailable', evidence: { attribution: 'upstream' } } }],
+    ['region_restricted', { outcome: 'failed', work_started: false, error: { code: 'region_restricted', category: 'access' } }],
+    ['unknown_event', { outcome: 'completed', work_started: true, error: null }],
+    ['native_crash', { outcome: 'failed', work_started: true, error: { code: 'runner_crash', native: { code: '2' } }, native_exit: { code: 2, signal: null } }],
+  ];
+  it.each(synthetic)('RC-14/19/20/23/25/51 replay through the bridge process (synthetic_fault): %s', async (name, expected) => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    expect((await s.rpc('run.start', runStart(name))).result?.accepted).toBe(true);
+    const fin = await finished(s);
+    s.closeStdin();
+    expect((await s.waitForExit()).code).toBe(0);
+    frames(s);
+    expect(fin).toMatchObject(expected);
+    const t = translate(nativeLines(name, { '<session-id>': fin.native_session_id ?? SID }), { exit: { code: (fin.native_exit as { code: number }).code, stderr: stderrOf(name) },
+      usage: name === 'unknown_event' ? usageOf('ok_simple') : null });
+    expect(s.events.map(e => e.type)).toEqual(t.events.map(e => e.type));
+    if (name === 'unknown_event') expect(s.events.filter(e => e.type === 'native.unknown').map(e => e.data.native_type)).toEqual(['session.hologram', 'non_json']);
+  });
+
+  it('native argv, the prompt on stdin, cwd and env as seen by the native; the session id is the one the bridge chose and reported', async () => {
+    const log = join(temp(), 'launch.log'), home = temp();
+    const s = bridge({ stub: ['--stub-launch-log', log], home, env: { GH_TOKEN: 'gho_canary', COPILOT_HOME: '/elsewhere', COPILOT_MODEL: 'claude-opus-5.5' } });
+    await s.rpc('initialize', init);
+    const params = runStart('ok_simple', { prompt: { text: '/usage is not a command here', format: 'markdown' } });
+    const accepted = (await s.rpc('run.start', params)).result as { accepted: boolean; native_session_id: string };
+    expect(accepted.native_session_id).toMatch(/^[0-9a-f-]{36}$/);
+    const fin = await finished(s);
+    const entries = launches(log), runs = entries.filter(e => e.argv);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.argv).toEqual(nativeArgs(params, accepted.native_session_id, account.models[0]!));
+    expect(runs[0]!.prompt).toBe('/usage is not a command here');
+    expect(runs[0]!.cwd).toBe(params.workspace.cwd);
+    expect(runs[0]!.home).toBe(home);
+    expect(runs[0]!.env).toEqual(expect.arrayContaining(['HOME', 'MAC_RUN_ID', 'MAC_ARTIFACTS_DIR', 'TMPDIR', 'MAC_CONFORMANCE_SCENARIO', 'PATH', 'COPILOT_AUTO_UPDATE',
+      'COPILOT_DISABLE_LOGIN_SHELL_ENV', 'COPILOT_DISABLE_RESUME_AUTO_CD']));
+    for (const hidden of ['MAC_CONFORMANCE', 'MAC_CONFORMANCE_NATIVE_CMD', 'MAC_SESSION_KIND', 'MAC_ACCOUNT_HOME', 'GH_TOKEN', 'COPILOT_HOME', 'COPILOT_MODEL']) expect(runs[0]!.env).not.toContain(hidden);
+    // With no snapshot yet, run.start asked the native for the catalog itself, from `/`, as the account, in SDK server mode.
+    expect(entries.filter(e => e.query).map(e => [e.query, e.cwd, e.home])).toEqual([[['--headless', '--stdio', '--no-auto-update'], '/', home]]);
+    expect(fin).toMatchObject({ outcome: 'completed', native_session_id: accepted.native_session_id, usage: { input_tokens: 13361, completeness: 'exact' } });
+    expect(s.events[0]!.data.native_session_id).toBe(accepted.native_session_id);
+  });
+
+  it('resume segment: --resume <id>, the input text on stdin, and awaiting_input with the same token', async () => {
+    const log = join(temp(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log] });
+    await s.rpc('initialize', init);
+    const accepted = await s.rpc('run.start', runStart(undefined, { segment: 2, interaction: 'interactive',
+      resume: { token: SID, input: { input_id: 'msg-7', text: 'second turn' }, usage_baseline: turn1Cumulative } }));
+    expect(accepted.result).toEqual({ accepted: true, native_session_id: SID });
+    const fin = await finished(s);
+    const run = launches(log).find(e => e.argv)!;
+    expect(run.argv!.slice(run.argv!.indexOf('--resume'), run.argv!.indexOf('--resume') + 2)).toEqual(['--resume', SID]);
+    expect(run.argv).not.toContain('--session-id');
+    expect(run.prompt).toBe('second turn');
+    expect(fin).toMatchObject({ outcome: 'awaiting_input', resume_token: SID, native_session_id: SID, usage: { input_tokens: 13412, completeness: 'exact', basis: { native_scope: 'session' } } });
+  });
+
+  it('capabilities query the catalog once and leave a snapshot; validate reads only the snapshot and never queries the native', async () => {
+    const log = join(temp(), 'launch.log'), home = temp();
+    const ctrl = bridge({ stub: ['--stub-launch-log', log, '--stub-catalog', 'paid'], home, env: { MAC_SESSION_KIND: 'control' } });
+    expect((await ctrl.rpc('initialize', control)).result?.runner).toMatchObject({ id: 'copilot', native_version: '1.0.117' });
+    const caps = (await ctrl.rpc('capabilities')).result as { models: { id: string }[]; catalog: Record<string, unknown> };
+    expect(caps.models.map(m => m.id)).toEqual(['gpt-6-luna', 'claude-sonnet-5.5', 'claude-opus-5.5', 'gpt-4.1', 'auto']);
+    expect(caps.catalog).toMatchObject({ source: 'native_query', fetched_at: expect.any(String) });
+    expect((await ctrl.rpc('capabilities')).result).toEqual(caps);
+    const queries = launches(log).filter(e => e.query).length;
+    expect(queries).toBe(1);
+    const other = bridge({ stub: ['--stub-launch-log', log], home, env: { MAC_SESSION_KIND: 'control' } });
+    await other.rpc('initialize', control);
+    const valid = start({ model: { id: 'claude-sonnet-5.5' }, reasoning_effort: { effort: 'xhigh', native: 'xhigh' } });
+    expect((await other.rpc('validate', { start: valid })).result).toEqual({ ok: true, violations: [], warnings: [] });
+    expect((await other.rpc('validate', { start: start({ model: { id: 'claude-fable-5.2' } }) })).result).toMatchObject({ ok: false, violations: [{ rule: 'MODEL_UNKNOWN' }] });
+    expect(launches(log).filter(e => e.query)).toHaveLength(queries);
+    expect(readdirSync(join(home, '.mac-runner', 'copilot-catalog'))).toHaveLength(1);
+  });
+
+  it('with no catalog every model is unknown and nothing launches; a signed-out account has no catalog', async () => {
+    const log = join(temp(), 'launch.log');
+    const ctrl = bridge({ stub: ['--stub-launch-log', log, '--stub-auth', 'logged_out'], env: { MAC_SESSION_KIND: 'control' } });
+    await ctrl.rpc('initialize', control);
+    const caps = (await ctrl.rpc('capabilities')).result as { models: unknown[]; catalog: { note: string } };
+    expect(caps.models).toEqual([]);
+    expect(caps.catalog.note).toBe('models.list failed: Request models.list failed with message: Not authenticated. Please authenticate first.');
+    const run = bridge({ stub: ['--stub-launch-log', log, '--stub-catalog', 'none'] });
+    await run.rpc('initialize', init);
+    expect((await run.rpc('run.start', runStart('ok_simple'))).error).toMatchObject({ code: -32005, data: { violations: [{ rule: 'MODEL_UNKNOWN' }] } });
+    expect(launches(log).filter(e => e.argv)).toHaveLength(0);
+    expect(run.events).toHaveLength(0);
+  });
+
+  it('RC-34: a server query that does not answer is cut at its budget, inside the method limit', async () => {
+    const ctrl = bridge({ stub: ['--stub-server-delay', '60000'], env: { MAC_SESSION_KIND: 'control' } });
+    await ctrl.rpc('initialize', control);
+    const t0 = Date.now();
+    ctrl.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'probe', params: { level: 'auth' } })}\n`);
+    await until(() => ctrl.rawLines.some(l => l.startsWith('{"jsonrpc":"2.0","id":77')), 15_000);
+    expect(Date.now() - t0).toBeLessThan(15_000);
+    const probe = (JSON.parse(ctrl.rawLines.find(l => l.startsWith('{"jsonrpc":"2.0","id":77'))!) as { result: Record<string, unknown> }).result;
+    expect(probe).toMatchObject({ status: 'failed', billable: false, components: [{ id: 'auth', status: 'unknown', error: { code: 'runner_internal', native: { excerpt: expect.stringContaining('timed out') } } }] });
+    await until(() => !readdirSync('/proc').some(p => /^\d+$/.test(p) && (processInfo(Number(p))?.parent === ctrl.child.pid)), 3_000);
+  }, 20_000);
+
+  it('RC-10: probe auth asks the SDK server for the signed-in account, never billable; other levels are refused', async () => {
+    const ok = bridge({ env: { MAC_SESSION_KIND: 'control' } });
+    await ok.rpc('initialize', control);
+    expect((await ok.rpc('probe', { level: 'auth' })).result).toMatchObject({ level: 'auth', status: 'ok', billable: false, observed: null,
+      components: [{ id: 'auth', status: 'ok', detail: 'signed in (gh-cli)', error: null }] });
+    expect((await ok.rpc('probe', { level: 'minimal' })).error).toMatchObject({ code: -32005, data: { violations: [{ rule: 'PROBE_LEVEL_UNSUPPORTED' }] } });
+    const out = bridge({ stub: ['--stub-auth', 'logged_out'], env: { MAC_SESSION_KIND: 'control' } });
+    await out.rpc('initialize', control);
+    expect((await out.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'failed', billable: false,
+      components: [{ id: 'auth', status: 'failed', error: { code: 'auth_failed', category: 'auth', scope: 'account', evidence: { classified_by: 'structured' } } }] });
+    const garbled = bridge({ stub: ['--stub-auth', 'garbled'], env: { MAC_SESSION_KIND: 'control' } });
+    await garbled.rpc('initialize', control);
+    expect((await garbled.rpc('probe', { level: 'auth' })).result).toMatchObject({ status: 'failed',
+      components: [{ id: 'auth', status: 'unknown', error: { code: 'runner_internal', evidence: { classified_by: 'exit_code' } } }] });
+    expect(ok.events).toHaveLength(0);
+  });
+
+  it('RC-28: run.cancel kills a native that ignores SIGTERM inside the grace period, exits 0 on its own, and leaves the group empty', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_ignored'));
+    await s.waitForEvent(e => e.type === 'tool.call');
+    expect((await s.rpc('run.input', { input_id: 'x', text: 'y' })).error?.code).toBe(-32004);
+    const t0 = Date.now();
+    expect((await s.rpc('run.cancel', { reason: 'supervisor', grace_s: 2 })).result).toEqual({ accepted: true });
+    const fin = await finished(s);
+    expect((await s.waitForExit()).code).toBe(0);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    // Killed before it wrote its usage file: the receipt is unknown, not zero.
+    expect(fin).toMatchObject({ outcome: 'cancelled', error: null, work_started: true, native_exit: { code: null, signal: 'SIGKILL' }, usage: { input_tokens: null, completeness: 'unknown' } });
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+  });
+
+  it('RC-27/RC-36: SIGTERM to the bridge is the same cancellation; copilot aborts, writes its usage file and exits 143, the run is cancelled', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_midtool'));
+    await s.waitForEvent(e => e.type === 'tool.call');
+    s.kill('SIGTERM');
+    expect((await s.waitForExit()).code).toBe(0);
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+    expect(s.events.at(-1)!.data).toMatchObject({ outcome: 'cancelled', error: null, native_exit: { code: 143, signal: null }, usage: { input_tokens: 13376, completeness: 'partial' } });
+  });
+
+  it('RC-30: stdin EOF mid-run cancels the native and exits within the grace period', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('cancel_ignored'));
+    await s.waitForEvent(e => e.type === 'tool.call');
+    s.closeStdin();
+    expect((await s.waitForExit(12_000)).code).toBe(0);
+    expect(s.isGroupAlive()).toBe(false);
+    frames(s);
+    expect(s.events.at(-1)!.data).toMatchObject({ outcome: 'cancelled' });
+  }, 20_000);
+
+  it('RC-29: grandchildren the native leaves behind, in-group or setsid-detached, are gone when the bridge exits', async () => {
+    const log = join(temp(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log] });
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart('orphan_attempt'));
+    expect((await finished(s)).outcome).toBe('completed');
+    s.closeStdin();
+    await s.waitForExit();
+    const orphans = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l) as { orphan?: number; detached?: boolean }).filter(e => e.orphan);
+    expect(orphans.map(o => o.detached)).toEqual([false, true]);
+    await until(() => orphans.every(o => { const p = processInfo(o.orphan!); return !p || p.state === 'Z'; }), 2_000);
+    expect(s.isGroupAlive()).toBe(false);
+  });
+
+  it('RC-41: with MAC_RAW_FD=3 the native stdout and stderr bytes go to fd 3 only; stdout carries protocol lines only', async () => {
+    const d = temp(), home = temp();
+    const diagnostic = 'warning: rc41 diagnostic\n';
+    const canary = 'gho_RC41CANARY0123456789abcdefghijklmnopq';
+    const child = spawn(process.execPath, [BRIDGE, '--copilot-bin', '/nonexistent/copilot'], { detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      env: { PATH: process.env.PATH!, MAC_CONFORMANCE: '1', MAC_RAW_FD: '3', MAC_ACCOUNT_HOME: home, MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB), GH_TOKEN: canary } });
+    const rawBytes: Buffer[] = [], out: string[] = [];
+    let stderr = '';
+    (child.stdio[3] as NodeJS.ReadableStream).on('data', (c: Buffer) => rawBytes.push(c));
+    child.stderr!.on('data', (c: Buffer) => { stderr += c.toString(); });
+    createInterface({ input: child.stdout! }).on('line', l => out.push(l));
+    const exit = new Promise<number | null>(r => child.once('exit', code => r(code)));
+    const scenario = { fixture: 'ok_tools', steps: [{ op: 'stderr', text: diagnostic }, { op: 'replay' }] };
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: init })}\n`);
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'run.start', params: runStart(scenario, { workspace: { cwd: d, read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } }) })}\n`);
+    await until(() => out.some(l => l.includes('"run.finished"')));
+    child.stdin!.end();
+    expect(await exit).toBe(0);
+    const fin = (JSON.parse(out.find(l => l.includes('"run.finished"'))!) as { params: { data: Finished } }).params.data;
+    const native = readFileSync(join(fixtures, 'ok_tools', 'native.stdout'), 'utf8').split('<session-id>').join(fin.native_session_id!).split('<cwd>').join(d)
+      .split('<copilot-home>').join(join(home, '.copilot')).split('<cache>').join(join(home, '.cache', 'copilot')).split('<home>').join(home);
+    const raw = Buffer.concat(rawBytes).toString('utf8');
+    expect(raw).toContain(diagnostic);
+    expect(raw.replace(diagnostic, '')).toBe(native);
+    for (const line of out) expect((JSON.parse(line) as { jsonrpc: string }).jsonrpc).toBe('2.0');
+    expect(out.join('\n')).not.toContain('rc41');
+    expect(stderr).toBe('');
+    for (const text of [raw, out.join('\n'), stderr]) expect(text).not.toContain(canary);
+  });
+
+  it('bridge flags are strict: an unknown flag or a bad tier exits 64 before serving', async () => {
+    for (const args of [['--bogus'], ['--tier', 'auto'], ['--tier', 'auto=huge']]) {
+      const s = bridge({ args });
+      expect((await s.waitForExit()).code).toBe(64);
+      expect(s.getStderr()).toContain('not_implemented');
+    }
+  });
+
+  it('RC-03: a control session refuses every run.* method with -32601 and never launches the native', async () => {
+    const log = join(temp(), 'launch.log');
+    const s = bridge({ stub: ['--stub-launch-log', log], env: { MAC_SESSION_KIND: 'control' } });
+    await s.rpc('initialize', control);
+    for (const [method, params] of [['run.start', runStart('ok_simple')], ['run.input', { input_id: 'x', text: 'y' }], ['run.complete', {}],
+      ['run.cancel', { reason: 'supervisor', grace_s: 1 }]] as const) expect((await s.rpc(method, params)).error?.code).toBe(-32601);
+    expect(s.events).toHaveLength(0);
+    expect(launches(log).filter(e => e.argv)).toHaveLength(0);
+  });
+
+  it('without MAC_CONFORMANCE=1 the override is ignored: a missing native binary has no version and no catalog', async () => {
+    const s = bridge({ conformance: false, env: { MAC_CONFORMANCE_NATIVE_CMD: JSON.stringify(STUB) } });
+    expect((await s.rpc('initialize', init)).result?.runner).toMatchObject({ id: 'copilot', native_version: null });
+    expect((await s.rpc('run.start', runStart(undefined))).error?.code).toBe(-32005);
+    expect(s.events).toHaveLength(0);
+  });
+
+  it('spawn failure is a runner_internal failure before work; crash before output is runner_crash; oversized output is truncated', async () => {
+    const d = temp();
+    const gone = bridge();
+    await gone.rpc('initialize', init);
+    await gone.rpc('run.start', runStart(undefined, { workspace: { cwd: join(d, 'removed'), read_only: false, artifacts_dir: d, scratch_dir: d, readonly_paths: [] } }));
+    expect(await finished(gone)).toMatchObject({ outcome: 'failed', work_started: false, error: { code: 'runner_internal', native: { excerpt: expect.stringContaining('ENOENT') } } });
+    frames(gone);
+    const crash = bridge({ stub: ['--stub-crash', '42'] });
+    await crash.rpc('initialize', init);
+    await crash.rpc('run.start', runStart('ok_simple'));
+    expect(await finished(crash)).toMatchObject({ outcome: 'failed', error: { code: 'runner_crash' }, native_exit: { code: 42, signal: null }, work_started: false });
+    frames(crash);
+    const large = bridge();
+    await large.rpc('initialize', init);
+    await large.rpc('run.start', runStart('large_output'));
+    expect((await finished(large)).outcome).toBe('completed');
+    frames(large);
+    expect(large.events.find(e => e.type === 'message' && e.data.truncated)).toBeDefined();
+    expect(large.events.find(e => e.type === 'tool.call')!.data).toMatchObject({ input: null, input_truncated: true });
+    expect(String(large.events.find(e => e.type === 'tool.result')!.data.output_excerpt).length).toBeLessThanOrEqual(16_384);
   });
 });
