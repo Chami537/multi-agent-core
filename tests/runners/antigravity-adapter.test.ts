@@ -259,6 +259,24 @@ describe('Antigravity bridge mapping: stream edge cases', () => {
     expect(fin.usage).toMatchObject({ input_tokens: 12354, output_tokens: 231, cache_read_tokens: 7982, completeness: 'partial', basis: segmentBasis, native_cumulative: null });
   });
 
+  it('RC-37: while no model call ends, the last snapshot is repeated on a timer; nothing before the first call, nothing after finish', async () => {
+    const events: RunnerEvent[] = [];
+    const t = new Translator({ start: start(), nativeVersion: '1.5.20', usageEveryMs: 40 }, (type, data) => events.push({ seq: events.length + 1, ts: '', type, data }));
+    const lines = nativeLines('ok_simple');
+    lines.slice(0, 3).forEach(l => t.line(l));
+    await new Promise(r => setTimeout(r, 150));
+    expect(types(events)).toEqual(['session.started']);
+    t.line(lines[3]!);
+    await until(() => events.filter(e => e.type === 'usage').length >= 3, 2_000);
+    const usages = events.filter(e => e.type === 'usage').map(e => e.data);
+    for (const u of usages) expect(u).toEqual(usages[0]);
+    lines.slice(4).forEach(l => t.line(l));
+    t.finish({ code: 0, signal: null, cancelled: false, spawnError: null, stderr: '' }, false);
+    const count = events.length;
+    await new Promise(r => setTimeout(r, 150));
+    expect(events).toHaveLength(count);
+  });
+
   it('unknown events, step types and non-JSON lines become native.unknown once each, and the run carries on', () => {
     const lines = [okTools[0]!, '{"event":"heartbeat","n":1}', 'plain text', okTools[1]!,
       '{"event":"step_update","step_update":{"conversation_id":"x","step_index":3,"state":"ACTIVE","step_type":"browser_subagent"}}',
@@ -403,6 +421,20 @@ describe('Antigravity bridge process over the native stub', () => {
     expect(s.events.map(e => e.type)).toEqual(t.events.map(e => e.type));
     if (name === 'unknown_event') expect(s.events.filter(e => e.type === 'native.unknown').map(e => e.data.native_type)).toEqual(['heartbeat', 'step/planner_response', 'non_json']);
   });
+
+  // RC-37 (review probe usage_30s_cadence): one model call, then 31.5 s with no native output before the result.
+  it('RC-37: a native silent for over 30 s after a model call still gets a usage snapshot inside every 30 s', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart({ fixture: 'ok_simple', steps: [{ op: 'replay', from: 0, to: 4 }, { op: 'sleep', ms: 31_500 }, { op: 'replay', from: 4 }, { op: 'exit', code: 0 }] }));
+    expect(await finished(s, 40_000)).toMatchObject({ outcome: 'completed' });
+    frames(s);
+    const at = s.events.map((e, i) => [e.type, s.eventTimes[i]!] as const).filter(([type]) => type === 'usage' || type === 'run.finished').map(([, t]) => t);
+    expect(at.length).toBeGreaterThanOrEqual(3);
+    for (let i = 1; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeLessThan(30_000);
+    const usages = s.events.filter(e => e.type === 'usage').map(e => e.data);
+    for (const u of usages) expect(u).toEqual(usages[0]);
+  }, 45_000);
 
   it('a quota error whose reset date is not a real date still ends the run, keeping the text and no reset time (review probe invalid_reset_timestamp)', async () => {
     const s = bridge();

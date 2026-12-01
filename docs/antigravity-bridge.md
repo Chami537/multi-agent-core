@@ -107,6 +107,8 @@ stdin 是一行 `{"event":"user","message":{"role":"user","content":"<prompt 或
   `PONG7` 探查里正文约 4 个 token、`output_tokens` 17、`thinking_tokens` 13）。`thinking_tokens` 原样放入 `extra`，不另加。`cache_write_tokens` 恒为 `null`（原生不提供，`fields` 不含它）。
 - **流式快照**：每个 `agent_response` DONE 的 `usage` 是那一次模型调用的计数；桥把本段各步骤相加，发 `usage` 事件（`completeness: partial`，
   `basis: {native_scope: segment, cache_in_input: false, source: step_update.usage}`，`steps` 为已完成的调用数）。
+  一次调用之后原生若长时间没有新的计数（慢工具、长生成），桥每 25 秒重发最后一条快照，满足 RC-37 的「至少每 30 秒一次」；数值不变的 `usage` 不计入活动（§10.2），
+  所以不会掩盖无输出。第一次调用结束之前没有计数可重发，不发快照（见已知偏差 8）。
 - **结束回执取 `result.usage`**：它是**原生会话**的累计——同一次调用内是本轮各步骤之和（`ok_tools`：input 19000 = 10031+2323+2210+2229+2207），
   `--conversation` 续接时是整个会话的累计（`resume_turn2`：25777 = 19000 + 本段 6777），`num_turns`、`duration_seconds` 也跨段累计。
   所以 `basis.native_scope` 为 `session`，`native_cumulative` 给出原值；新会话（`resume` 为 `null`）直接取累计值，续接段按 §11.1 规则 4 计算「本段 = 累计 − `usage_baseline`」：
@@ -199,6 +201,8 @@ MAC_AGY_LIVE=1 [MAC_AGY_BIN=<agy>] [MAC_AGY_LIVE_GEMINI=<账号的 .gemini 目�
 5. **会话建立前失败的零用量记为 `exact`**：原生 `result` 明确给出零计数且 `conversation_id` 为空，桥把它当作「本段没有模型调用」的精确回执，而不是 `unknown`。
 6. **tier 是判断而非原生证据**：原生目录没有档次信息，`gemini-*-hydrogen → high` 需主管确认；实例配置可覆盖。
 7. **`permission_blocked` 不会出现**：桥授予全部工具权限；print 模式下 agent 调用 `ask_question` 一类交互工具会怎样没有验证。
+8. **第一次模型调用结束之前没有流式 `usage`**：agy 只在调用结束时给计数，进行中的调用没有部分值。RC-37 的「每 30 秒」从第一条快照起才能满足；
+   在此之前发全 `null` 的快照是编造，而且共享 RC-31 要求原生静默期间端点不发任何事件。首个调用超过 30 秒时，第一条快照晚于 30 秒。
 
 ## 对附录 B 的修正（初稿 → 实测）
 

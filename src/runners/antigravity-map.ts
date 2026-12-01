@@ -249,11 +249,14 @@ function counts(u: Record<string, unknown>): Counts {
 }
 interface NativeResult { status: string; error: string | null; response: string | null; conversationId: string | null; usage: Counts | null }
 
-export interface TranslatorOptions { start: StartParams; nativeVersion: string | null; now?: () => number }
+// Under RC-37's 30 s, with room for event delivery.
+const usageEveryMs = 25_000;
+export interface TranslatorOptions { start: StartParams; nativeVersion: string | null; now?: () => number; usageEveryMs?: number }
 export class Translator implements NativeTranslator {
   started = false; workStarted = false; turns = 0; sessionId: string | null;
   private steps = new Map<number, Counts>(); private texts = new Map<number, string>(); private tools = new Map<number, number>(); private unknownSeen = new Set<string>();
   private turnBegan = false; private result: NativeResult | null = null; private lastText: string | null = null; private last: string | null = null;
+  private repeat: NodeJS.Timeout | null = null;
   private readonly now: () => number;
   constructor(private readonly o: TranslatorOptions, private readonly emit: Emit) { this.sessionId = o.start.resume?.token ?? null; this.now = o.now ?? Date.now; }
 
@@ -355,7 +358,16 @@ export class Translator implements NativeTranslator {
   private streamUsage(): void {
     const next = this.streamed(), key = JSON.stringify([...reported.map(k => next[k]), next.steps]);
     if (key === this.last) return;
-    this.last = key; this.emit('usage', { ...next });
+    this.last = key; this.sendUsage(next);
+  }
+  // RC-37: a snapshot at least every 30 s while running. A long step (a slow tool, a long generation) gives no
+  // count until it ends, so the last snapshot is repeated; unchanged values are not activity (§10.2), and before the
+  // first model call ends there is no count to repeat.
+  private sendUsage(usage: Usage): void {
+    this.emit('usage', { ...usage });
+    if (this.repeat) clearTimeout(this.repeat);
+    this.repeat = setTimeout(() => this.sendUsage(this.streamed()), this.o.usageEveryMs ?? usageEveryMs);
+    this.repeat.unref();
   }
   // §11.1 rule 4: result.usage is the conversation's cumulative count. A new conversation's cumulative is the
   // segment; a resumed one's segment is cumulative − baseline, null (never 0, never negative) wherever either side
@@ -393,6 +405,7 @@ export class Translator implements NativeTranslator {
   }
 
   finish(exit: NativeExit, interactive: boolean): Finished {
+    if (this.repeat) { clearTimeout(this.repeat); this.repeat = null; }
     this.ensureStarted();
     let outcome: Finished['outcome'], error: Finished['error'] = null;
     const tail = exit.stderr.trim().split('\n').slice(-20).join('\n') || null;
