@@ -2212,10 +2212,10 @@ Phase 1 实现事件落盘与 JSON 补收页，SSE 在 Phase 4 实现；Phase 1 
 - **调参**：`task_class` 加入 `PATCH /v0/runs/{run_id}` 的可改字段（[§10.6](#106-调参-patch-v0runsrun_id)）。
 - **显式的 `null`**：`PATCH` 或 `continue` 的 `overrides` 中给出 `task_class: null`，表示把 run 改为未分级，以 `MODEL_POLICY_UNCLASSIFIED` 拒绝（`path` 为 `task_class` 或 `overrides.task_class`），不等于「不修改」。RunSpec 中的 `task_class: null` 与缺失相同。
 - **审查不低于被审**：review/audit run 的 `task_class` 低于被审 run 时，产生警告 `REVIEW_CLASS_BELOW_SUBJECT`。它不拒绝请求，与 `REVIEW_TIER_BELOW_SUBJECT`（[§7.5](#75-校验规则)）并列，记入判定段的 `warnings`（[§19.6](#196-选型台账)）与台账。被审 run 未分级时不判定。两个方向都检查：
-  - 新建或修改 review/audit run（创建、追加、`PATCH`、`continue`）时，与它的被审 run 比较；
+  - 新建或修改 review/audit run（创建、追加、`PATCH`、`continue`）时，与它的被审 run 比较：`review_run_id` 为这个 review/audit run 本身的 ID；O-05 不创建 run，被校验的 review/audit run 还没有 ID，`review_run_id` 为 `null`（字段不省略），由 `path`（`runs[i].task_class`）指明是哪一个；
   - 被审 run 的 `task_class` 经 `PATCH` 改变，或者 `continue` 新建的 run 经 `rehome_dependents` 成为 review/audit run 的被审 run 时，与这些尚未结束的 review/audit run 逐个比较：每个低于它的 review/audit run 一条警告，`review_run_id` 指明是哪一个。这些 review/audit run 本身不被修改。
 
-  警告的载体：响应带 `warnings[]` 的操作（O-05、O-06、O-09、O-16）照常列入 `warnings[]`；O-05 只在响应中返回，不写判定段与台账。`PATCH` 的响应是 run 资源本身，没有 `warnings[]`（[§10.6](#106-调参-patch-v0runsrun_id)），警告只出现在该 run 新判定段的 `policy_decision.warnings` 中。
+  警告的载体：响应带 `warnings[]` 的操作（O-05、O-06、O-09、O-16）照常列入 `warnings[]`；O-05 只在响应中返回，不写判定段与台账，其中新建 review/audit run 的警告 `review_run_id` 为 `null`。`PATCH` 的响应是 run 资源本身，没有 `warnings[]`（[§10.6](#106-调参-patch-v0runsrun_id)），警告只出现在该 run 新判定段的 `policy_decision.warnings` 中。
 
 **`MODEL_POLICY_UNCLASSIFIED`**：选型操作涉及的 run 没有 `task_class`。kind `policy`，`path` 指向缺失的位置（`runs[i].task_class`、`overrides.task_class`，或 `PATCH` 的 `task_class`）。这条规则同样适用于按 `0.2` 声明的请求：严格请求校验（[§2.4](#24-前向兼容must-ignore)）使 `0.2` 请求体不能携带 `task_class`（`null` 也不能），所以在实现 A1 的实例上，按 `0.2` 声明的新建 run 的选型操作，所建的 run 一律未分级，一律被拒。对已分级 run 的 `0.2` `PATCH`、`continue` 与批量调档沿用该 run 已有的 `task_class`，`0.2` 请求不能修改它。
 
@@ -2468,7 +2468,7 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 | `placements` | 逐 placement 的结论 `{placement, runner, account, tiers, reasoning_effort, rule, result, overridden}`。`account` 是请求值，可能为 `null`；`tiers` 是判定所用的档位（判定账号集合上的档位去重后升序排列，[§19.4](#194-准入判定与拒绝码)）；`rule` 是覆盖后的生效规则 `{tier, effort, uncontrolled_effort, on_effective_breach}`；`result` 为 `{tier, effort}`：`tier` 取 `within`、`below_floor`、`above_ceiling`，或 `both`（`tiers` 同时有低于地板和高于天花板的档位，两界都经 override 放行）；`effort` 取 `within`、`below_floor`、`above_ceiling`，或 `uncontrolled`（所选模型没有强度控制，且本档 `uncontrolled_effort: allow`，或本档为 `deny` 而经 override 放行；后者的 `overridden` 含 `uncontrolled_effort`）；`overridden` 是本 placement 上被放行的界 |
 | `override` | `{bounds, override_reason, by, at, carried_from}` 或 `null`。`bounds` 是本次实际放行的界（沿用时已去掉不再需要的界）；它是之后沿用的唯一来源（[§19.5](#195-越界放行override)）。`by`、`at` 是起始判定（最初显式给出它的判定）的主体与时间；`carried_from` 是起始判定的 ID，由本次请求显式给出时为 `null` |
 | `decided_at`、`decided_by` | 本次判定的时间与主体。服务端发起的判定（`operation: auto_continue`）的 `decided_by` 为保留值 `framework`，与 [§15.4](#154-run-终止原因码) 的 `source: framework` 同义；实例不得为主体名 `framework` 签发令牌（[§16.1](#161-认证)） |
-| `warnings` | 本次判定产生的 A1 警告，目前只有 `REVIEW_CLASS_BELOW_SUBJECT`（[§19.2](#192-难度等级-task_class)）。每项为 `{rule, path, message, review_run_id}`；没有时为 `[]`。`PATCH` 的 A1 警告只在这里返回 |
+| `warnings` | 本次判定产生的 A1 警告，目前只有 `REVIEW_CLASS_BELOW_SUBJECT`（[§19.2](#192-难度等级-task_class)）。每项为 `{rule, path, message, review_run_id}`，四个字段都必填；`review_run_id` 是低于被审 run 的那个 review/audit run 的 ID（判定段中总是已有 ID 的 run；只有 O-05 响应的 `warnings[]` 中它为 `null`，见 §19.2）；没有时为 `[]`。`PATCH` 的 A1 警告只在这里返回 |
 
 **写入**：
 
