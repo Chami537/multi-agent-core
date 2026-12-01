@@ -1,4 +1,4 @@
-import type { ModelPolicyInput } from '../core/model-policy.js';
+import type { ModelPolicyInput, PolicyOverride, TaskClass } from '../core/model-policy.js';
 import type { ModelPolicyRecord } from '../core/model-policy-admission.js';
 import type { Runtime } from '../core/runtime.js';
 import type { Role } from '../core/types.js';
@@ -7,6 +7,56 @@ export type Scope = 'read' | 'submit' | 'control' | 'decide' | 'admin';
 export type Level = 'L1' | 'L2' | 'L3' | 'L4';
 export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'default';
 export type Tier = 'low' | 'mid' | 'high';
+
+export interface Placement {
+  runner:string;
+  account?:string|null;
+  model:string;
+  reasoning_effort:Effort;
+  degrade?:DegradeSpec[];
+}
+export interface RunTimeouts { total_s?:number|null; idle_s?:number|null; waiting_s?:number|null }
+export interface RunBudget { tokens?:number|null; estimated_cost_usd?:number|null; warn_ratio?:number; max_steps?:number|null }
+export interface Waiver { rule:'REVIEW_SAME_RUNNER'; reason:string }
+/** Protocol 0.3 submission. Classification and controlled effort are explicit. */
+export interface RunSpec extends Placement {
+  task_class:TaskClass;
+  policy_override?:PolicyOverride|null;
+  ref?:string;
+  role:Role;
+  title:string;
+  instructions:string;
+  tier_rationale:string;
+  fallbacks?:Placement[];
+  priority?:number;
+  critical?:boolean;
+  depends_on?:string[];
+  base?:{kind:'branch';ref:string}|{kind:'commit'|'wip';sha:string}|{kind:'run';run_id:string};
+  workspace?:'worktree'|'in_place';
+  read_only?:boolean;
+  toolchain_write?:boolean;
+  review_of?:{run_id:string;sha?:string|null};
+  target_branch?:string;
+  integrate_sources?:{run_id:string;sha:string}[];
+  interaction?:'autonomous'|'interactive';
+  budget?:RunBudget|null;
+  timeouts?:RunTimeouts;
+  on_interrupt?:'notify'|'auto_continue';
+  waivers?:Waiver[];
+  context?:{notes:string};
+  client_ref?:string;
+}
+export type RunPatch = Partial<Pick<RunSpec,'title'|'priority'|'critical'|'depends_on'|'runner'|'account'|'fallbacks'|'model'|'reasoning_effort'|'tier_rationale'|'budget'|'timeouts'|'degrade'|'waivers'|'policy_override'>> & {task_class?:TaskClass|null};
+export type ContinueOverrides = Omit<RunPatch,'title'> & Pick<RunSpec,'interaction'> & {instructions_append?:string};
+export interface ContinueRequest {
+  mode:'resume'|'takeover'|'rework';
+  overrides?:ContinueOverrides;
+  verdicts?:string[];
+  ruling_id?:string;
+  notes?:string;
+  rehome_dependents?:boolean;
+  source_version?:number;
+}
 
 export const PROTOCOL_VERSION = '0.3';
 export const SUPPORTED_VERSIONS = ['0.2', '0.3'] as const;

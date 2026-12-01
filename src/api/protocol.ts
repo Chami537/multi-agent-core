@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { PROTOCOL_VERSION, SUPPORTED_VERSIONS } from './types.js';
+import { SUPPORTED_VERSIONS } from './types.js';
 
 const ULID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
@@ -93,14 +93,15 @@ export type VersionResult =
   | { ok: true; effective: string; warning?: string }
   | { ok: false; reason: 'missing' | 'unsupported'; message: string };
 
-export function negotiateVersion(req: IncomingMessage, isWrite: boolean): VersionResult {
+export function negotiateVersion(req: IncomingMessage, isWrite: boolean, supportedVersions:readonly [string,...string[]]=SUPPORTED_VERSIONS): VersionResult {
+  const highestMinor=Math.max(...supportedVersions.map(v=>Number(v.split('.')[1])));
   const raw = req.headers['supervisor-protocol'];
   const header = Array.isArray(raw) ? raw[0] : raw;
   if (!header || header.trim() === '') {
     if (isWrite) {
       return { ok: false, reason: 'missing', message: 'Missing Supervisor-Protocol header on write request' };
     }
-    return { ok: true, effective: PROTOCOL_VERSION, warning: '299 - "missing Supervisor-Protocol"' };
+    return { ok: true, effective: `0.${highestMinor}`, warning: '299 - "missing Supervisor-Protocol"' };
   }
   const trimmed = header.trim();
   const match = /^(\d+)\.(\d+)$/.exec(trimmed);
@@ -113,12 +114,12 @@ export function negotiateVersion(req: IncomingMessage, isWrite: boolean): Versio
     return { ok: false, reason: 'unsupported', message: `Unsupported Supervisor-Protocol: ${trimmed}` };
   }
   if (isWrite) {
-    if (!(SUPPORTED_VERSIONS as readonly string[]).includes(trimmed)) {
-      return { ok: false, reason: 'unsupported', message: `Write request requires exact supported version (${SUPPORTED_VERSIONS.join(', ')}), got ${trimmed}` };
+    if (!supportedVersions.includes(trimmed)) {
+      return { ok: false, reason: 'unsupported', message: `Write request requires exact supported version (${supportedVersions.join(', ')}), got ${trimmed}` };
     }
     return { ok: true, effective: trimmed };
   }
   // Read request: min(client MINOR, highest supported MINOR)
-  const effectiveMinor = Math.min(minor, Number(PROTOCOL_VERSION.split('.')[1]));
+  const effectiveMinor = Math.min(minor, highestMinor);
   return { ok: true, effective: `0.${effectiveMinor}` };
 }
