@@ -2281,16 +2281,24 @@ Phase 1 实现事件落盘与 JSON 补收页，SSE 在 Phase 4 实现；Phase 1 
 
 **判定对象**：每个选型操作中，涉及的每个 run 的每个 placement（主目标与每个 fallback）。判定与 [§7.5](#75-校验规则) 的其他规则在同一个事务中进行，违规一并收集、一次返回；任一违规都使整个请求被拒，不创建或修改任何资源（批量调档按 [§10.7](#107-批量调档-post-v0runsbatch-adjust) 逐项判定，越界的项记为跳过）。
 
+**判定账号集合**：一个 placement 的候选账号中，[§7.5](#75-校验规则) 里逐账号判定的规则（模型可用性、档位解析、强度支持、能力与禁止事项等）全部通过的那些账号。`account` 固定时至多一个；`account: null` 时与 [§7.4](#74-能力降级授权p1) 判定降级授权时一样，只取能通过校验的候选账号。集合为空时，该 placement 已被其他规则拒绝（比如 `MODEL_UNAVAILABLE`、`TIER_UNRESOLVABLE`、`EFFORT_UNSUPPORTED`），对它不执行下面的第 3、4 步，也不报告这两步的违规。
+
+**有无强度控制**：所选模型在某个账号目录中的 `efforts` 含至少一个阶梯上的取值，称它在该账号上**有强度控制**；`efforts` 恰为 `["default"]`，称它**没有强度控制**。
+
 **判定步骤**（对一个 placement）：
 
 1. 取 run 的 `task_class`。缺失时，该 run 记一条 `MODEL_POLICY_UNCLASSIFIED`（每个 run 一条，不按 placement 重复），不再判定以下各步。
 2. 取该 placement 的生效规则（[§19.3](#193-策略表)）。
-3. **档位**：档位别名取别名本身的档位；模型 ID 取能力目录中该模型的 `tier`。`account: null` 时，对每个能通过其他校验的候选账号分别取，任一候选账号上越界即判该 placement 越界。准入结论不依赖调度时才确定的账号，因此不按「剔除越界的候选账号」处理。模型无法解析（`MODEL_UNAVAILABLE`、`TIER_UNRESOLVABLE`）时跳过本步，由已有规则拒绝。
-4. **强度**：
-   - 阶梯上的取值：低于 `effort.floor` 或高于 `effort.ceiling` 即越界；
-   - `default`，且所选模型没有强度控制（`efforts` 恰为 `["default"]`）：按生效规则的 `uncontrolled_effort` 判定，`deny` 即越界；
-   - `default`，且所选模型有强度控制（`efforts` 中有阶梯上的取值）：这等于让 runner 按本地配置自选强度，判 `MODEL_POLICY_DEFAULT_INHERITED`，不可放行。
-5. 越界项与该 run 的 `policy_override` 逐界对照（[§19.5](#195-越界放行override)）。被放行的越界不报违规，记入判定段（[§19.6](#196-选型台账)）。
+3. **档位**：在判定账号集合的每个账号上取档位：档位别名取别名本身的档位，模型 ID 取该账号目录中该模型的 `tier`。任一账号上的档位低于 `tier.floor`，报 `MODEL_POLICY_TIER_BELOW_FLOOR`；任一账号上的档位高于 `tier.ceiling`，报 `MODEL_POLICY_TIER_ABOVE_CEILING`。各账号的档位跨过两界时两条都报。准入结论不依赖调度时才确定的账号，因此不按「剔除越界的候选账号」处理。
+4. **强度**：在判定账号集合的每个账号上分别判定：
+   - 阶梯上的取值：低于 `effort.floor` 或高于 `effort.ceiling` 即越界（与账号无关）；
+   - `default`，且所选模型在该账号上没有强度控制：按生效规则的 `uncontrolled_effort` 判定，`deny` 即越界；
+   - `default`，且所选模型在该账号上有强度控制：这等于让 runner 按本地配置自选强度，判 `MODEL_POLICY_DEFAULT_INHERITED`，不可放行。
+
+   各账号的结论不同时（比如同一模型在账号 A 上没有强度控制，在账号 B 上有），各条结论都报告。所选模型的 `efforts` 不含 `default`（比如只有 `["high"]`）而请求为 `default` 时，该账号已因 `EFFORT_UNSUPPORTED` 不在判定账号集合中，本步不再对它报违规。
+5. **对照放行**：越界项与该 run 适用的 override 逐界对照：请求显式给出的 override 按 [§19.5](#195-越界放行override) 的规则 1–7，沿用的 override 按 §19.5「沿用」的来源与条件。被放行的越界不报违规，记入判定段（[§19.6](#196-选型台账)）。
+
+第 3、4 步中，同一 placement 上的同一条规则至多报一条。
 
 **规则**（追加到 [§7.5](#75-校验规则) 的规则表；kind 都是 `policy`，与 `LEVEL_*`、`WAIVER_INVALID` 同属策略类拒绝）：
 
@@ -2304,7 +2312,7 @@ Phase 1 实现事件落盘与 JSON 补收页，SSE 在 Phase 4 实现；Phase 1 
 | `MODEL_POLICY_EFFORT_UNCONTROLLED` | policy | `uncontrolled_effort` | 所选模型没有强度控制，生效规则的 `uncontrolled_effort` 为 `deny` |
 | `MODEL_POLICY_DEFAULT_INHERITED` | policy | 否 | `reasoning_effort: default`，而所选模型有强度控制 |
 | `MODEL_POLICY_OVERRIDE_REASON_REQUIRED` | policy | 否 | 给了 `policy_override`，但缺少有效的 `override_reason`（[§19.5](#195-越界放行override)） |
-| `MODEL_POLICY_OVERRIDE_INVALID` | policy | 否 | `policy_override` 列出了不需要放行的界，或令牌缺少 `decide` scope（[§19.5](#195-越界放行override)） |
+| `MODEL_POLICY_OVERRIDE_INVALID` | policy | 否 | `policy_override` 列出了不需要放行的界（每个这样的界一条），或者显式给出 override 对象的令牌缺少 `decide` scope（一条）（[§19.5](#195-越界放行override)） |
 
 **HTTP 状态**：以上违规都以 `422 validation_failed` 返回（[§15.2](#152-http-状态与错误码) 的既有错误码，A1 不新增 HTTP 错误码）。A1 判定以请求结构合法为前提：请求中有 `SCHEMA_INVALID` 时，按 v0.2 以 `400 invalid_request` 返回（这时错误体没有 `violations`，[§15.1](#151-错误体)），不进行 A1 判定，也不报 `MODEL_POLICY_*` 违规。`task_class` 取值不在词汇表内、`policy_override` 结构不合法（见 §19.5）属于 `SCHEMA_INVALID`。`POST /v0/runs/validate` 照常返回 `200`，违规列在 `violations` 中。
 
@@ -2315,11 +2323,13 @@ Phase 1 实现事件落盘与 JSON 补收页，SSE 在 Phase 4 实现；Phase 1 
 | `task_class` | 除 `MODEL_POLICY_UNCLASSIFIED` 外的全部 | 判定所用的难度等级 |
 | `placement` | 越界类、`MODEL_POLICY_DEFAULT_INHERITED` | `primary` 或 `fallback:<i>` |
 | `dimension` | 越界类 | `tier` 或 `effort` |
-| `value` | 越界类 | 判定所用的档位或强度。`account: null` 且候选账号的档位不一致时，取越界的那个值 |
+| `value` | 越界类 | 判定所用的档位或强度。判定账号集合上的档位不一致时，取这条违规方向上越界最远的值：`MODEL_POLICY_TIER_BELOW_FLOOR` 取最低档，`MODEL_POLICY_TIER_ABOVE_CEILING` 取最高档 |
+| `tiers` | `dimension` 为 `tier` 的越界类 | 判定账号集合上的全部档位，去重后升序 |
 | `bound` | 越界类 | 生效规则在该维度上的 `{floor, ceiling}`；`MODEL_POLICY_EFFORT_UNCONTROLLED` 为 `null` |
-| `override_bound` | 可放行的规则 | 放行这条违规需要在 `policy_override.bounds` 中列出的值 |
+| `override_bound` | 可放行的规则；`reason: redundant` 的 `MODEL_POLICY_OVERRIDE_INVALID` | 前者：放行这条违规需要在 `policy_override.bounds` 中列出的值；后者：多余的那个界 |
+| `override_not_carried` | 可放行的规则 | 只在沿用的 override 列出了这个界、却因 [§19.5](#195-越界放行override)「沿用的条件」不满足而不放行时出现：`task_class_changed`、`placement_changed` 或 `beyond_approved`。其余情形不出现这个字段 |
 | `policy` | 全部 | `{id, version}`：判定所用的策略表版本 |
-| `reason` | `MODEL_POLICY_OVERRIDE_INVALID` | `redundant`（多余放行）或 `scope`（缺少 `decide`） |
+| `reason` | `MODEL_POLICY_OVERRIDE_INVALID` | `redundant`（多余放行，每个多余的界一条）或 `scope`（显式给出 override 却缺少 `decide`，一条） |
 
 `path` 指向取值在请求中的位置，比如 `runs[1].model`、`runs[1].reasoning_effort`、`runs[1].fallbacks[0].model`、`overrides.model`。取值不在请求中、而是沿用自 run 已有选型的（`continue` 没有覆盖的字段、`PATCH` 没有修改的字段、批量调档），`path` 指向 run 资源中的字段，比如 `model.requested`。
 
@@ -2365,23 +2375,42 @@ Phase 1 实现事件落盘与 JSON 补收页，SSE 在 Phase 4 实现；Phase 1 
 **规则**
 
 1. **逐界放行**：只放行 `bounds` 列出的界上的越界，没有列出的照常拒绝。override 属于 run，对该 run 的主目标与全部 fallback 一并生效，因为 `task_class` 属于 run；这一点与按 placement 授权的 `degrade` 不同。
-2. **理由必填**：给了 `policy_override`，而 `override_reason` 缺失、为 `null`，或去掉首尾空白后为空，以 `MODEL_POLICY_OVERRIDE_REASON_REQUIRED` 拒绝（`path` 为 `…policy_override.override_reason`）。这种情形不按 `SCHEMA_INVALID` 处理。此时整个 override 不生效，它列出的界上的越界照常各自报告，客户端从一次响应中就能看到全部问题。`override_reason` 超长，或 `bounds` 为空、含未知取值、有重复，属于 `SCHEMA_INVALID`。
-3. **不允许多余放行**：`bounds` 中的某个界，在该 run 的所有 placement 上（`account: null` 时包括全部候选账号）都没有越界，以 `MODEL_POLICY_OVERRIDE_INVALID`（`reason: redundant`）拒绝。与 `DEGRADE_INVALID` 拒绝多余授权同理：不允许「保险起见全部放行」。
-4. **权限**：override 是策略例外，与 `waivers` 一样需要令牌有 `decide` scope（[§16.2](#162-令牌作用域)）；没有时以 `MODEL_POLICY_OVERRIDE_INVALID`（`reason: scope`）拒绝。
+2. **理由必填**：给了 `policy_override`，而 `override_reason` 缺失、为 `null`，或去掉首尾空白后为空，以 `MODEL_POLICY_OVERRIDE_REASON_REQUIRED` 拒绝（`path` 为 `…policy_override.override_reason`）。这种情形不按 `SCHEMA_INVALID` 处理。`override_reason` 超长，或 `bounds` 为空、含未知取值、有重复，属于 `SCHEMA_INVALID`。
+3. **不允许多余放行**：`bounds` 中的某个界，在该 run 的所有 placement 上（`account: null` 时包括判定账号集合中的全部账号，[§19.4](#194-准入判定与拒绝码)）都没有越界，以 `MODEL_POLICY_OVERRIDE_INVALID`（`reason: redundant`）拒绝：每个多余的界一条，`override_bound` 为该界，`path` 为 `…policy_override.bounds`。与 `DEGRADE_INVALID` 拒绝多余授权同理：不允许「保险起见全部放行」。run 没有 `task_class`，或者有 placement 因判定账号集合为空而跳过了 §19.4 的第 3、4 步时，无法确定哪些界越界，对该 run 不做本条判定（请求已因其他违规被拒）。
+4. **权限**：显式给出 override 对象（创建、追加，以及 `PATCH`、`continue` 中给出对象）是策略例外，与 `waivers` 一样需要令牌有 `decide` scope（[§16.2](#162-令牌作用域)）；没有时报一条 `MODEL_POLICY_OVERRIDE_INVALID`（`reason: scope`，`path` 为 `…policy_override`）。给出的对象与 run 当前的 override 相同也一样需要。显式给出 `null`（移除 override）不需要 `decide`：它只会收紧。沿用的 override 不检查 scope，见下文「沿用」。
 5. **不可放行的规则**：`MODEL_POLICY_UNCLASSIFIED`、`MODEL_POLICY_DEFAULT_INHERITED` 与两条 override 规则没有对应的界，任何 override 都不能放行它们。override 也不放宽 [§7.5](#75-校验规则) 的任何其他规则。
 6. **放行即留痕**：有越界被放行的判定，结论为 `admitted_with_override`；放行的界、`override_reason`、放行主体与时间都记入判定段与台账（[§19.6](#196-选型台账)）。
+7. **规则 2–4 互相独立**：对显式给出的 override，三条逐条判定、全部报告，不因其中一条不成立而跳过其他条。任一条不成立时，整个 override 不生效，它列出的界上的越界照常各自报告。客户端从一次响应中就能看到全部问题。
 
-**沿用**：对已有 run 的选型操作，override 的来源如下：
+**沿用**：对已有 run 的选型操作，适用的 override 按下表确定。
 
-| 操作 | override 的来源 |
-|---|---|
-| `PATCH` | 请求不含 `policy_override` 时，沿用 run 当前的 override；含对象时以它替换；为 `null` 时移除 |
-| `continue` | 新 run 沿用源 run 的 override；`overrides.policy_override` 可以替换（对象）或移除（`null`） |
-| `auto_continue`、批量调档 | 沿用 |
+| 操作 | 请求没有提到 override | 请求给出对象 | 请求给出 `null` |
+|---|---|---|---|
+| `PATCH` | 沿用 run 当前的 override | 以它替换，不与当前的 override 合并；按规则 2–4、7 完整校验 | 移除 |
+| `continue` | 新 run 沿用源 run 当前的 override | `overrides.policy_override` 替换，同上 | 移除 |
+| `auto_continue`、批量调档 | 沿用 | —（没有对应的请求字段） | — |
 
-- 请求中显式给出的 override，按本节规则 2–4 完整校验。
-- 沿用的 override 只放行它列出、并且在本次判定中仍然越界的界。已经不越界的界从沿用的 override 中去掉，**不**构成多余放行；全部去掉时 override 失效，判定段中为 `null`。沿用的 override 不重新检查 scope，保留最初的放行主体、时间与理由，并在判定段中标出它来自哪一次判定（`carried_from`）。
-- 批量调档把某个 run 调出它的界，而沿用的 override 没有放行时，该项以 `skipped`（`reason: validation_failed`，附违规）跳过，其他项不受影响（[§10.7](#107-批量调档-post-v0runsbatch-adjust)）。
+**沿用的来源唯一**：「run 当前的 override」指该 run 最近一次判定段中的 `policy_decision.override`（[§19.6](#196-选型台账)），即上一次判定收缩之后的结果；它为 `null` 时没有可沿用的 override。`requested.policy_override` 只记录某一次判定的输入，不作为沿用的来源。因此，被收缩掉的界不会因之后的操作复活：再次需要时，只能显式给出 override（需要 `decide`）。
+
+**沿用的条件**：「起始判定」指最初显式给出这个 override 的那次判定，即判定段 `override.carried_from` 所指的判定。沿用的 override 列出的界 b，要放行 placement p 上 b 所对应的越界，下列三条必须同时成立：
+
+1. run 的 `task_class` 与起始判定相同；
+2. 起始判定中有同名的 placement（`primary` 或 `fallback:<i>`），并且两者的 `runner` 与 `account`（请求值，可以为 `null`）都相同；
+3. p 在 b 的维度上不比起始判定中的同名 placement 更越界：
+   - `tier_floor`：p 的判定账号集合上的最低档，不低于起始判定中该 placement `tiers` 的最低档；
+   - `tier_ceiling`：最高档不高于起始判定中的最高档；
+   - `effort_floor`：强度不低于起始判定中该 placement 的强度；
+   - `effort_ceiling`：强度不高于起始判定中该 placement 的强度；
+   - 起始判定中该 placement 的强度不是阶梯上的取值时，`effort_floor`、`effort_ceiling` 视为不满足；
+   - `uncontrolled_effort`：没有额外条件。
+
+不满足时，这条越界不被放行，照常报告，违规带 `override_not_carried`（[§19.4](#194-准入判定与拒绝码)）：按 1、2、3 的顺序取第一条不满足的，分别为 `task_class_changed`、`placement_changed`、`beyond_approved`。这样，沿用只覆盖起始判定的放行主体批准过的范围：改 `task_class`、换 runner 或账号、增加或重排 fallback、把选型进一步推离界，都需要显式给出 override，也就需要 `decide`。批准范围之内的操作，比如修改 `priority` 等非选型字段，或者把选型调回界内、调得离界更近，不需要 `decide`。
+
+沿用的其他规则：
+
+- 沿用的 override 只放行它列出、在本次判定中仍然越界、并满足上述条件的界。已经不越界的界从中去掉，**不**构成多余放行；全部去掉时 override 失效，判定段中为 `null`。
+- 沿用的 override 不检查 scope 与理由，也不判多余放行。判定段中保留起始判定的放行主体、时间与理由（`override.by`、`at`、`override_reason`），`carried_from` 指向起始判定；本次操作的主体记在 `decided_by`。台账因此能区分「谁批准了例外」与「谁做了这次操作」。
+- 批量调档把某个 run 调出它的界，而沿用的 override 不能放行时，该项以 `skipped`（`reason: validation_failed`，附违规）跳过，其他项不受影响（[§10.7](#107-批量调档-post-v0runsbatch-adjust)）。
 
 ### 19.6 选型台账
 
@@ -2403,7 +2432,8 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 | 字段 | 说明 |
 |---|---|
 | `placements` | `[{placement, runner, account, model, reasoning_effort}]`：主目标与各 fallback。`model` 是原值，可能是别名；`account` 可能为 `null` |
-| `policy_override` | 判定时适用的 override 原值（请求给出的或沿用的）；没有时为 `null` |
+| `policy_override` | 本次判定适用的 override 的 `{bounds, override_reason}`：显式给出的，是请求中的原值；沿用的，是沿用来源（run 或源 run 当时判定段中的 `override`，[§19.5](#195-越界放行override)）中的这两项，即本次收缩之前的值；没有时为 `null`。它只是本次判定的输入记录，不作为之后沿用的来源 |
+| `policy_override_source` | `request`（本次请求显式给出对象）、`carried`（沿用）、`removed`（本次请求显式给出 `null`）或 `none`（没有可沿用的 override，请求也没有提到） |
 
 **判定段** `policy_decision`
 
@@ -2414,9 +2444,9 @@ A1 之前创建、之后也没有经过选型操作的 run，四个字段都为 
 | `outcome` | `admitted` 或 `admitted_with_override`。被拒的请求不创建、不修改任何资源（[§7.5](#75-校验规则)），因此没有「被拒」的判定段 |
 | `operation` | `create`、`append`、`patch`、`continue`、`auto_continue`、`batch_adjust` |
 | `policy` | `{id, version, sha256}`：判定所用的策略表版本 |
-| `placements` | 逐 placement 的结论 `{placement, runner, tiers, reasoning_effort, rule, result, overridden}`。`tiers` 是判定所用的档位（候选账号上的档位去重后升序排列）；`rule` 是覆盖后的生效规则 `{tier, effort, uncontrolled_effort, on_effective_breach}`；`result` 为 `{tier, effort}`，`tier` 取 `within`、`below_floor`、`above_ceiling`，`effort` 另可取 `uncontrolled`（没有强度控制且本档接受）；`overridden` 是本 placement 上被放行的界 |
-| `override` | `{bounds, override_reason, by, at, carried_from}` 或 `null`。`bounds` 是本次实际放行的界（沿用时已去掉不再需要的界）；`by`、`at` 是最初给出它的主体与时间；`carried_from` 是最初给出它的判定 ID，由本次请求给出时为 `null` |
-| `decided_at`、`decided_by` | 本次判定的时间与主体 |
+| `placements` | 逐 placement 的结论 `{placement, runner, account, tiers, reasoning_effort, rule, result, overridden}`。`account` 是请求值，可能为 `null`；`tiers` 是判定所用的档位（判定账号集合上的档位去重后升序排列，[§19.4](#194-准入判定与拒绝码)）；`rule` 是覆盖后的生效规则 `{tier, effort, uncontrolled_effort, on_effective_breach}`；`result` 为 `{tier, effort}`：`tier` 取 `within`、`below_floor`、`above_ceiling`，或 `both`（`tiers` 同时有低于地板和高于天花板的档位，两界都经 override 放行）；`effort` 取 `within`、`below_floor`、`above_ceiling`，或 `uncontrolled`（所选模型没有强度控制，且本档 `uncontrolled_effort: allow`，或本档为 `deny` 而经 override 放行；后者的 `overridden` 含 `uncontrolled_effort`）；`overridden` 是本 placement 上被放行的界 |
+| `override` | `{bounds, override_reason, by, at, carried_from}` 或 `null`。`bounds` 是本次实际放行的界（沿用时已去掉不再需要的界）；它是之后沿用的唯一来源（[§19.5](#195-越界放行override)）。`by`、`at` 是起始判定（最初显式给出它的判定）的主体与时间；`carried_from` 是起始判定的 ID，由本次请求显式给出时为 `null` |
+| `decided_at`、`decided_by` | 本次判定的时间与主体。服务端发起的判定（`operation: auto_continue`）的 `decided_by` 为保留值 `framework`，与 [§15.4](#154-run-终止原因码) 的 `source: framework` 同义；实例不得为主体名 `framework` 签发令牌（[§16.1](#161-认证)） |
 
 **写入**：
 
@@ -2583,9 +2613,9 @@ A1 **不修改** [Runner Protocol](runner-protocol.md)：条款、能力声明�
 | 非选型写操作（取消、暂停、消息、完成、调整任务、取消任务、关闭任务、裁决、台账、释放 worktree） | 不受影响 |
 | 不带 run 的 `POST /v0/tasks` | 不受影响 |
 | 新建 run 的选型操作（O-05、带 run 的 O-06、O-09） | 请求体不能携带 `task_class`，所建 run 一律未分级，以 `MODEL_POLICY_UNCLASSIFIED` 被拒（validate 返回 `ok: false`）。这是有意的：未分级的选型不进入调度 |
-| 对已分级 run 的 `PATCH`、`continue` | 沿用该 run 的 `task_class` 与 override 照常判定；不能新给 override，越界即被拒 |
+| 对已分级 run 的 `PATCH`、`continue` | 沿用该 run 的 `task_class`；override 按 [§19.5](#195-越界放行override)「沿用」的来源与条件沿用。`0.2` 请求不能修改 `task_class`，也不能给出或移除 override；越界而沿用的 override 不能放行时被拒 |
 | 对未分级 run（A1 之前创建）的 `PATCH`、`continue` | 以 `MODEL_POLICY_UNCLASSIFIED` 被拒 |
-| 批量调档 | 已分级的 run 照常逐项判定；未分级的 run 以 `skipped`（`reason: validation_failed`）跳过 |
+| 批量调档 | 已分级的 run 照常逐项判定（沿用 override）；未分级的 run 以 `skipped`（`reason: validation_failed`，附 `MODEL_POLICY_UNCLASSIFIED`）跳过 |
 
 A1 没有「兼容模式」：实例不得为了旧客户端放行未分级的选型，也不得替它补缺省。旧客户端升级到 `0.3` 之前不能新建 run。A1 部署时已经准入、尚未开工的 run 不受影响（不追溯，[§19.3](#193-策略表)）。
 
