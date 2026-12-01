@@ -277,7 +277,7 @@ export class Translator implements NativeTranslator {
   started = false; workStarted = false; turns = 0; sessionId: string | null;
   private steps = new Map<number, Counts>(); private texts = new Map<number, string>(); private tools = new Map<number, number>(); private unknownSeen = new Set<string>();
   private turnBegan = false; private result: NativeResult | null = null; private lastText: string | null = null; private last: string | null = null;
-  private repeat: NodeJS.Timeout | null = null;
+  private repeat: NodeJS.Timeout | null = null; private done = false;
   private readonly now: () => number;
   constructor(private readonly o: TranslatorOptions, private readonly emit: Emit) { this.sessionId = o.start.resume?.token ?? null; this.now = o.now ?? Date.now; }
 
@@ -292,6 +292,7 @@ export class Translator implements NativeTranslator {
     this.started = true;
     if (typeof conversationId === 'string' && conversationId) this.sessionId = conversationId;
     this.emit('session.started', { native_session_id: this.sessionId, model: this.model(), reasoning_effort: this.effort(), native_version: this.o.nativeVersion });
+    if (!this.done) this.repeatUsage();
   }
   // Reported every time, except the further updates of a step already reported (deltas would repeat it per token).
   private unknown(type: string, text: string, step?: number): void {
@@ -381,11 +382,14 @@ export class Translator implements NativeTranslator {
     if (key === this.last) return;
     this.last = key; this.sendUsage(next);
   }
-  // RC-37: a snapshot at least every 30 s while running. A long step (a slow tool, a long generation) gives no
-  // count until it ends, so the last snapshot is repeated; unchanged values are not activity (§10.2), and before the
-  // first model call ends there is no count to repeat.
+  // RC-37: a snapshot at least every 30 s while running, counted from session.started. A long step (a slow tool, a
+  // long generation) gives no count until it ends, so the last snapshot is repeated; before the first model call ends
+  // that is the empty one (counts null, completeness unknown). Unchanged values are not activity (§10.2).
   private sendUsage(usage: Usage): void {
     this.emit('usage', { ...usage });
+    this.repeatUsage();
+  }
+  private repeatUsage(): void {
     if (this.repeat) clearTimeout(this.repeat);
     this.repeat = setTimeout(() => this.sendUsage(this.streamed()), this.o.usageEveryMs ?? usageEveryMs);
     this.repeat.unref();
@@ -426,6 +430,7 @@ export class Translator implements NativeTranslator {
   }
 
   finish(exit: NativeExit, interactive: boolean): Finished {
+    this.done = true;
     if (this.repeat) { clearTimeout(this.repeat); this.repeat = null; }
     this.ensureStarted();
     let outcome: Finished['outcome'], error: Finished['error'] = null;

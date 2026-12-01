@@ -276,16 +276,21 @@ describe('Antigravity bridge mapping: stream edge cases', () => {
     expect(fin.usage).toMatchObject({ input_tokens: 12354, output_tokens: 231, cache_read_tokens: 7982, completeness: 'partial', basis: segmentBasis, native_cumulative: null });
   });
 
-  it('RC-37: while no model call ends, the last snapshot is repeated on a timer; nothing before the first call, nothing after finish', async () => {
+  it('RC-37: from session.started the last snapshot is repeated on a timer while no model call ends; empty before the first call, nothing after finish', async () => {
     const events: RunnerEvent[] = [];
     const t = new Translator({ start: start(), nativeVersion: '1.5.20', usageEveryMs: 40 }, (type, data) => events.push({ seq: events.length + 1, ts: '', type, data }));
     const lines = nativeLines('ok_simple');
     lines.slice(0, 3).forEach(l => t.line(l));
-    await new Promise(r => setTimeout(r, 150));
-    expect(types(events)).toEqual(['session.started']);
+    await until(() => events.filter(e => e.type === 'usage').length >= 2, 2_000);
+    expect(events[0]!.type).toBe('session.started');
+    // No model call has ended: no count is invented, the snapshot says so.
+    const empty = events.filter(e => e.type === 'usage').map(e => e.data);
+    for (const u of empty) expect(u).toMatchObject({ input_tokens: null, output_tokens: null, cache_read_tokens: null, steps: 0, completeness: 'unknown', basis: { source: null } });
+    const before = events.length;
     t.line(lines[3]!);
-    await until(() => events.filter(e => e.type === 'usage').length >= 3, 2_000);
-    const usages = events.filter(e => e.type === 'usage').map(e => e.data);
+    await until(() => events.slice(before).filter(e => e.type === 'usage').length >= 3, 2_000);
+    const usages = events.slice(before).filter(e => e.type === 'usage').map(e => e.data);
+    expect(usages[0]).toMatchObject({ input_tokens: 9955, completeness: 'partial' });
     for (const u of usages) expect(u).toEqual(usages[0]);
     lines.slice(4).forEach(l => t.line(l));
     t.finish({ code: 0, signal: null, cancelled: false, spawnError: null, stderr: '' }, false);
@@ -451,6 +456,23 @@ describe('Antigravity bridge process over the native stub', () => {
     for (let i = 1; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeLessThan(30_000);
     const usages = s.events.filter(e => e.type === 'usage').map(e => e.data);
     for (const u of usages) expect(u).toEqual(usages[0]);
+  }, 45_000);
+
+  // RC-37 (residual probe AGY-F03_before_first_call_DONE): session.started, then 31.5 s with no native output before
+  // the first model call ends; the first usage used to come 31.7 s after session.started.
+  it('RC-37: a native silent for over 30 s before its first model call ends still gets a usage snapshot inside every 30 s from session.started', async () => {
+    const s = bridge();
+    await s.rpc('initialize', init);
+    await s.rpc('run.start', runStart({ fixture: 'ok_simple', steps: [{ op: 'replay', from: 0, to: 3 }, { op: 'sleep', ms: 31_500 }, { op: 'replay', from: 3 }, { op: 'exit', code: 0 }] }));
+    expect(await finished(s, 40_000)).toMatchObject({ outcome: 'completed' });
+    frames(s);
+    const at = s.events.map((e, i) => [e.type, s.eventTimes[i]!] as const).filter(([type]) => ['session.started', 'usage', 'run.finished'].includes(type)).map(([, t]) => t);
+    expect(s.events[0]!.type).toBe('session.started');
+    expect(at.length).toBeGreaterThanOrEqual(4);
+    for (let i = 1; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeLessThan(30_000);
+    const usages = s.events.filter(e => e.type === 'usage').map(e => e.data as unknown as Usage);
+    expect(usages[0]).toMatchObject({ input_tokens: null, completeness: 'unknown' });
+    expect(usages.at(-1)).toMatchObject({ input_tokens: 9955, completeness: 'partial' });
   }, 45_000);
 
   it('a quota error whose reset date is not a real date still ends the run, keeping the text and no reset time (review probe invalid_reset_timestamp)', async () => {
