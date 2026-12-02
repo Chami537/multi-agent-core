@@ -1,3 +1,4 @@
+import { effortName } from '../core/launch.js';
 import { reviewAndDependencies, type BatchRun } from './review-policy.js';
 import { fallbackSpec } from './dispatch.js';
 import type { Store } from '../store/database.js';
@@ -32,7 +33,7 @@ export function validateSelection(params: Parameters<typeof validateRunSpec>[0] 
     placements.push({placement:i===0?'primary':`fallback:${i-1}`,runner:String(spec.runner),account:spec.account as string|null ?? null,model:String(spec.model),reasoning_effort:String(spec.reasoning_effort),path,
       tiers:validation.resolved?.candidates.map(c=>c.tier) ?? [],controlled:validation.resolved?.candidates.map(c => {
         const runner = params.runners.find(r=>r.id===c.runner)!;
-        return runner.accounts.find(a=>a.id===c.account)!.models.find(m=>m.id===c.model)!.efforts.some(e=>e!=='default');
+        return runner.accounts.find(a=>a.id===c.account)!.models.find(m=>m.id===c.model)!.efforts.some(e=>effortName(e)!=='default');
       }) ?? []});
   });
   if(check.violations.some(v=>v.rule==='SCHEMA_INVALID')) return {...check, modelPolicy:null};

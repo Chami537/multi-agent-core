@@ -8,7 +8,27 @@ export function environmentFailure(finished: Finished): boolean {
   return finished.outcome === 'failed' && ['auth_failed','gateway_unavailable','quota_exhausted','upstream_unavailable','region_restricted','rate_limited','service_unavailable'].includes(finished.error?.code ?? '');
 }
 
-// One source for the exact value sent to the fake runner and exposed in the ledger.
-export function nativeEffort(effort: string): string | null {
-  return ({ minimal: 'min', low: 'l', medium: 'm', high: 'h', xhigh: 'xh', max: 'max' } as Record<string, string>)[effort] ?? null;
+export interface EffortEntry { effort: string; native?: string | null }
+export type CatalogEffort = string | EffortEntry;
+
+export function effortName(entry: CatalogEffort): string {
+  return typeof entry === 'string' ? entry : entry.effort;
+}
+
+export function effortNames(entries: readonly CatalogEffort[] | undefined): string[] {
+  return (entries ?? []).map(effortName);
+}
+
+export function resolveNativeEffort(entries: readonly CatalogEffort[] | undefined, effort: string): string | null {
+  if (effort === 'default') return null;
+  const match = (entries ?? []).find(e => effortName(e) === effort);
+  if (!match || typeof match === 'string') return null;
+  return typeof match.native === 'string' ? match.native : null;
+}
+
+export function normalizeEffortEntries(entries: readonly CatalogEffort[] | undefined): { effort: string; native: string | null }[] {
+  return (entries ?? []).map(e => ({
+    effort: effortName(e),
+    native: typeof e === 'string' ? null : (typeof e.native === 'string' ? e.native : null),
+  }));
 }

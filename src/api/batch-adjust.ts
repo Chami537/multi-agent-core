@@ -1,3 +1,4 @@
+import { effortNames } from '../core/launch.js';
 import type { Store } from '../store/database.js';
 import { move } from '../core/lifecycle.js';
 import { stateEvent } from '../store/ingest.js';
@@ -67,7 +68,8 @@ function item(ctx:BatchContext,plan:Plan,target:Plan['targets'][number],commit:b
     model=model.startsWith('@')?`@${targetTier}`:targetModel.id;modelEntry=targetModel;
   }
   if(body.adjust.effort_delta) {
-    const ladder=EFFORT_LADDER.filter(e=>modelEntry.efforts.includes(e));
+    const supported=effortNames(modelEntry.efforts);
+    const ladder=EFFORT_LADDER.filter(e=>supported.includes(e));
     const index=ladder.indexOf(effort as typeof EFFORT_LADDER[number]);
     if(index<0) return skip('not_adjustable');
     const next=ladder[index+body.adjust.effort_delta];

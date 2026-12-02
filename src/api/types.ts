@@ -6,6 +6,11 @@ import type { Role } from '../core/types.js';
 export type Scope = 'read' | 'submit' | 'control' | 'decide' | 'admin';
 export type Level = 'L1' | 'L2' | 'L3' | 'L4';
 export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'default';
+export interface EffortMapping {
+  effort: Effort;
+  native: string | null;
+}
+export type ModelEffort = Effort | EffortMapping;
 export type Tier = 'low' | 'mid' | 'high';
 
 export interface Placement {
@@ -114,7 +119,7 @@ export interface ModelCapability {
   tier_source: 'runner_default' | 'instance_config';
   preferred_for_tier: boolean;
   aliases: string[];
-  efforts: Effort[];
+  efforts: ModelEffort[];
   default_effort: Effort;
   availability: 'verified' | 'assumed' | 'unavailable';
   verified_at: string | null;

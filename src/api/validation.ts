@@ -1,10 +1,10 @@
+import { effortNames, resolveNativeEffort } from '../core/launch.js';
 import { TASK_CLASSES, OVERRIDE_BOUNDS } from '../core/model-policy.js';
 import { effectiveFeatures } from './capabilities.js';
 import {
   L4_ACTIONS,
   type AccountCapability,
   type DegradeSpec,
-  type Effort,
   type Level,
   type ModelCapability,
   type ProjectConfig,
@@ -481,12 +481,13 @@ export function validateRunSpec(params: {
 
     // Effort check (no silent fallback!)
     if (modelEntry && typeof effortReq === 'string') {
-      if (!modelEntry.efforts.includes(effortReq as Effort)) {
+      const supportedEfforts = effortNames(modelEntry.efforts);
+      if (!supportedEfforts.includes(effortReq)) {
         localErrors.push({
           rule: 'EFFORT_UNSUPPORTED',
           kind: 'capability',
           path: `${pathPrefix}.reasoning_effort`,
-          message: `Effort '${effortReq}' is not supported by model '${modelEntry.id}' (supported: ${modelEntry.efforts.join(', ')})`,
+          message: `Effort '${effortReq}' is not supported by model '${modelEntry.id}' (supported: ${supportedEfforts.join(', ')})`,
         });
       }
     }
@@ -548,7 +549,7 @@ export function validateRunSpec(params: {
         aliases: [...modelEntry.aliases],
         tier: modelEntry.tier,
         reasoning_effort: String(effortReq),
-        resolved_native: effortReq === 'default' ? null : String(effortReq),
+        resolved_native: resolveNativeEffort(modelEntry.efforts, String(effortReq)),
         account_status: acc.status,
         degraded: appliedDegrades,
         forbidden_guarantee: forbiddenGuarantee,

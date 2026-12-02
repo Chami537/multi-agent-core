@@ -240,6 +240,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       role: spec.role as Role,
       model: primary.model,
       reasoningEffort: primary.reasoning_effort,
+      resolvedNativeEffort: primary.resolved_native,
       reservation: false,
       segment: 0,
       launchAttempts: 0,
@@ -1830,6 +1831,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       run.model = primary.model;
       run.modelAliases = primary.aliases;
       run.reasoningEffort = primary.reasoning_effort;
+      run.resolvedNativeEffort = primary.resolved_native;
       run.readOnly = resolved.read_only && !readOnlyDegraded;
       run.forbidden = Object.entries(primary.forbidden_guarantee)
         .filter(([, levels]) => levels.includes('enforced'))

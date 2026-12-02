@@ -1,9 +1,10 @@
+import type { CatalogEffort } from './launch.js';
 import { EFFORT_LADDER, TIERS, type Rule } from './model-policy.js';
 import { pendingEffective, type Check, type DimensionCheck, type PolicyEffective, type Worst } from './model-policy-admission.js';
 
 export interface PolicyExecutionContext {
   decisionId: string; placement: string; model: string; tier: string; effort: string; controlled: boolean; rule: Rule;
-  catalog: { id: string; tier: string; aliases: string[]; efforts?: string[] }[];
+  catalog: { id: string; tier: string; aliases: string[]; efforts?: CatalogEffort[] }[];
   effortMapping?: Record<string,string>;
   modelReporting: string; effortReporting: string;
 }

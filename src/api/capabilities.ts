@@ -1,3 +1,4 @@
+import { effortNames } from '../core/launch.js';
 import type { ModelPolicy } from '../core/model-policy.js';
 import type { Store } from '../store/database.js';
 import { canonicalJson, sha256Hex } from './protocol.js';
@@ -68,6 +69,7 @@ export function buildCapabilitiesPayload(params: {
         .map(a => ({
           ...a,
           concurrency: { ...a.concurrency, running: accountRunning[a.id] ?? a.concurrency.running },
+          models: a.models.map(m => ({ ...m, efforts: effortNames(m.efforts) })),
         })),
     }));
 
@@ -159,7 +161,12 @@ export function defaultFakeCapabilities(): RunnerCapability[] {
               tier_source: 'runner_default',
               preferred_for_tier: true,
               aliases: [],
-              efforts: ['default', 'low', 'medium', 'high'],
+              efforts: [
+                { effort: 'default', native: null },
+                { effort: 'low', native: 'l' },
+                { effort: 'medium', native: 'm' },
+                { effort: 'high', native: 'h' },
+              ],
               default_effort: 'default',
               availability: 'verified',
               verified_at: '2026-11-27T00:00:00.000Z',

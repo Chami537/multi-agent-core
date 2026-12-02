@@ -8,7 +8,7 @@ import { ingest, stateEvent } from '../store/ingest.js';
 import { Host, safeEnvironment } from '../host/manager.js';
 import { bootId, tryLock, durableJson } from '../host/process.js';
 import { workspaceState } from '../host/workspace.js';
-import { environmentFailure, nativeEffort, noWorkProduced } from './launch.js';
+import { environmentFailure, normalizeEffortEntries, noWorkProduced, resolveNativeEffort } from './launch.js';
 import { repairTail } from '../host/logs.js';
 import { decide, type Snapshot } from './decide.js';
 import { candidateOutcome, cleanupAction, defaultTiming, finalize, move, recordCandidate, requestStop, type Timing } from './lifecycle.js';
@@ -140,7 +140,6 @@ export class Runtime {
     const message = r.messages.find(m => m.state === 'pending');
     this.store.transaction(() => {
       const from = r.state;
-      r.startResolution = { model: r.model, nativeEffort: nativeEffort(r.reasoningEffort) };
       r.previousSteps = r.usage.steps ?? 0;
       r.segment++; r.intent = { runId: r.id, segment: r.segment, segmentKind: isResume ? 'resume' : r.launchAttempts ? 'launch_retry' : 'initial', launchToken: randomUUID(), daemonEpoch: this.epoch, status: 'pending' };
       r.candidate = null; r.stop = null; r.finalizing = false; r.cleanupTermAt = null; r.segmentUsage[r.segment] = emptyUsage(); r.usage = aggregateUsage(r.segmentUsage); r.protocolViolation = null;
@@ -148,6 +147,11 @@ export class Runtime {
       delete r.reportedModel; delete r.reportedEffort;
       r.modelMismatchAlerted = false; r.effortMismatchAlerted = false;
       this.segmentStartedHook?.(r, now);
+      const modelEntry = r.modelPolicyContext?.catalog.find(m => m.id === r.model);
+      const resolvedNative = r.modelPolicyContext
+        ? resolveNativeEffort(modelEntry?.efforts, r.reasoningEffort)
+        : (r.resolvedNativeEffort ?? null);
+      r.startResolution = { model: r.model, nativeEffort: resolvedNative };
       r.outputDrained = false; r.groupEmpty = false; r.preservation = { state: 'not_required', kind: null, error: null, sha: null };
       if (isResume && message) message.state = 'delivered';
       move(r, 'running', null, isResume ? 'T10' : 'T5', now); this.store.put(r); stateEvent(this.store, r, from, now);
@@ -165,8 +169,8 @@ export class Runtime {
     const fakeArgs: string[] = [];
     if (r.modelPolicyContext) {
       const capsPath = join(r.runDir, `caps-${r.segment}.json`);
-      durableJson(capsPath, { models: r.modelPolicyContext.catalog.map(m=>({...m,efforts:(m.efforts??[]).map(e=>({effort:e,native:nativeEffort(e)}))})) });
-      fakeArgs.push('--caps',capsPath);
+      durableJson(capsPath, { models: r.modelPolicyContext.catalog.map(m => ({ ...m, efforts: normalizeEffortEntries(m.efforts) })) });
+      fakeArgs.push('--caps', capsPath);
     }
     this.host.launch({ runDir: r.runDir, segment: r.segment, token: r.intent!.launchToken,
       command: [process.execPath, fileURLToPath(new URL('../runners/fake.js', import.meta.url)), ...(r.inputMode === 'resume' ? ['--resume'] : []), ...fakeArgs],

@@ -1,4 +1,3 @@
-import { nativeEffort } from './launch.js';
 import type { Run } from './types.js';
 import type { EffortThreeStageValue, RunMetadata, ThreeStageValue } from '../api/types.js';
 
@@ -37,7 +36,7 @@ export function buildModelAndEffortRecords(
       ? 'runner_reported'
       : 'unknown';
   const resolvedNative = resolved
-    ? (run.startResolution ? run.startResolution.nativeEffort : nativeEffort(run.reasoningEffort))
+    ? (run.startResolution ? run.startResolution.nativeEffort : (meta.effort_record.resolved_native ?? null))
     : null;
   const effortMismatch =
     effectiveEffort !== null && meta.effort_record.requested !== 'default'

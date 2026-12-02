@@ -56,6 +56,7 @@ export interface Run {
   workspace: string; runDir: string; prompt: string; maxSteps: number | null;
   readOnly?: boolean; forbidden?: string[]; modelAliases?: string[];
   deliverableInvalid?: boolean;
+  resolvedNativeEffort?: string | null;
   startResolution?: { model: string; nativeEffort: string | null };
   reportedModel?: { requested?: string | null; effective?: string | null; effective_source?: string | null; auxiliary?: string[]; evidence?: unknown };
   reportedEffort?: { requested?: string | null; requested_native?: string | null; effective?: string | null; effective_native?: string | null; effective_source?: string | null };
