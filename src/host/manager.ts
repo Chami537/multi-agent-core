@@ -54,8 +54,31 @@ export class Host {
   }
   isVoid(runDir: string, segment: number): boolean { return existsSync(join(this.directory(runDir, segment), 'void.json')); }
 }
-export function safeEnvironment(cwd: string, accountHome: string, artifacts: string, scratch: string): Record<string, string> {
-  return { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', TZ: 'UTC', HOME: accountHome, TMPDIR: scratch,
+const networkEnvNames = [
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'no_proxy',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR',
+] as const;
+
+/**
+ * Builds the scrubbed endpoint environment, passing through only network proxy
+ * and TLS certificate variables from `parentEnv` when they have a non-empty value.
+ */
+export function safeEnvironment(
+  cwd: string,
+  accountHome: string,
+  artifacts: string,
+  scratch: string,
+  parentEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', TZ: 'UTC', HOME: accountHome, TMPDIR: scratch,
     MAC_ACCOUNT_HOME: accountHome, MAC_ACCOUNT_ID: 'fake', MAC_INSTANCE_ID: 'd1', MAC_SESSION_KIND: 'run', MAC_RUNNER_PROTOCOL: '0.2',
-    MAC_ARTIFACTS_DIR: artifacts, PWD: cwd, GIT_TERMINAL_PROMPT: '0' };
+    MAC_ARTIFACTS_DIR: artifacts, PWD: cwd, GIT_TERMINAL_PROMPT: '0',
+  };
+  for (const name of networkEnvNames) {
+    const value = parentEnv[name];
+    if (value !== undefined && value !== '') env[name] = value;
+  }
+  return env;
 }
