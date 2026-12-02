@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { defaultFakeCapabilities } from '../api/capabilities.js';
 import { Store } from '../store/database.js';
 import { ingest, stateEvent } from '../store/ingest.js';
 import { Host, safeEnvironment } from '../host/manager.js';
@@ -30,6 +31,12 @@ export interface CreateRun {
   readOnly?: boolean;
   forbidden?: string[];
   modelAliases?: string[];
+}
+function resolveRunnerNativeEffort(runnerId: string, accountId: string, modelId: string, effort: string): string | null {
+  const runnerCap = defaultFakeCapabilities().find(c => c.id === runnerId);
+  const accountCap = runnerCap?.accounts.find(a => a.id === accountId) ?? runnerCap?.accounts[0];
+  const modelEntry = accountCap?.models.find(m => m.id === modelId);
+  return resolveNativeEffort(modelEntry?.efforts, effort);
 }
 export class Runtime {
   readonly store: Store;
@@ -94,8 +101,13 @@ export class Runtime {
     if (this.store.db.prepare('SELECT id FROM runs WHERE id=?').get(id)) throw new Error('run_exists');
     const runDir = join(this.root, 'runs', id);
     mkdirSync(runDir, { recursive: true, mode: 0o700 });
-    const run: Run = { id, projectId: options.projectId ?? 'default', taskId: options.taskId ?? 'default', account: options.account ?? 'fake', runner: 'fake',
-      state: 'queued', reason: null, version: 1, inputMode: options.inputMode ?? 'none', role: options.role ?? 'dev', model: options.model ?? 'fake-high', reasoningEffort: options.reasoningEffort ?? 'default',
+    const runner = 'fake' as const;
+    const account = options.account ?? 'fake';
+    const model = options.model ?? 'fake-high';
+    const reasoningEffort = options.reasoningEffort ?? 'default';
+    const resolvedNativeEffort = resolveRunnerNativeEffort(runner, account, model, reasoningEffort);
+    const run: Run = { id, projectId: options.projectId ?? 'default', taskId: options.taskId ?? 'default', account, runner,
+      state: 'queued', reason: null, version: 1, inputMode: options.inputMode ?? 'none', role: options.role ?? 'dev', model, reasoningEffort, resolvedNativeEffort,
       reservation: false, segment: 0, launchAttempts: 0, intent: null, finalizing: false, stop: null, candidate: null,
       usage: aggregateUsage({}), segmentUsage: {}, previousSteps: 0, protocolViolation: null, timeouts, clocks: { totalMs: 0, runningSince: null, idleSince: null, waitingSince: null }, preservation: { state: 'not_required', kind: null, error: null, sha: null }, protected: false, messages: [], resumeToken: null,
       cleanupTermAt: null, outputDrained: false, groupEmpty: false, workspaceHead: null, hadWorkEvents: false, workspace: resolve(options.workspace), runDir, prompt: options.prompt ?? '', maxSteps: options.fakeMaxSteps ?? null,
@@ -150,7 +162,9 @@ export class Runtime {
       const modelEntry = r.modelPolicyContext?.catalog.find(m => m.id === r.model);
       const resolvedNative = r.modelPolicyContext
         ? resolveNativeEffort(modelEntry?.efforts, r.reasoningEffort)
-        : (r.resolvedNativeEffort ?? null);
+        : (r.resolvedNativeEffort !== undefined
+          ? r.resolvedNativeEffort
+          : resolveRunnerNativeEffort(r.runner, r.account, r.model, r.reasoningEffort));
       r.startResolution = { model: r.model, nativeEffort: resolvedNative };
       r.outputDrained = false; r.groupEmpty = false; r.preservation = { state: 'not_required', kind: null, error: null, sha: null };
       if (isResume && message) message.state = 'delivered';

@@ -117,4 +117,27 @@ describe('real shim + fake runner',()=>{
   expect(done.segmentUsage['2']).toMatchObject({input_tokens:35,output_tokens:12,cache_read_tokens:3,cache_write_tokens:0,completeness:'exact'});
   expect(done.usage).toMatchObject({input_tokens:155,output_tokens:42,cache_read_tokens:8,cache_write_tokens:2,steps:2,completeness:'exact'});
  });
+ it.each([
+  ['default', null],
+  ['low', 'l'],
+  ['medium', 'm'],
+  ['high', 'h'],
+ ] as const)('direct Runtime.create() resolves catalog native effort %s -> %s without API', async (effort, expectedNative) => {
+  const rt = makeRuntime();
+  const launches: Array<Parameters<typeof rt.host.launch>[0]> = [];
+  const origLaunch = rt.host.launch.bind(rt.host);
+  rt.host.launch = req => { launches.push(req); return origLaunch(req); };
+  const r = rt.create({ workspace: workspace(rt), reasoningEffort: effort });
+  rt.start(r.id);
+  await until(async () => {
+   await rt.tick();
+   return ['done', 'failed', 'paused', 'interrupted'].includes(rt.store.get(r.id).state);
+  });
+  const finalRun = rt.store.get(r.id);
+  expect(launches).toHaveLength(1);
+  expect(launches[0]!.start.reasoning_effort).toEqual({ effort, native: expectedNative });
+  expect(finalRun.state).toBe('done');
+  expect(finalRun.resolvedNativeEffort).toBe(expectedNative);
+  expect(finalRun.startResolution).toEqual({ model: 'fake-high', nativeEffort: expectedNative });
+ });
 });
