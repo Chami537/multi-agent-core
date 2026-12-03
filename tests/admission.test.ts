@@ -566,4 +566,86 @@ describe('Core Runner Admission Registry', () => {
       runnersDir: decoyCase.runnersDir,
     }).ok).toBe(true);
   });
+
+  it('tracks and rejects dynamic calls followed by a newline and standalone block (P33-F02)', () => {
+    const setupIsolated = (name: string, bridgePrefix: string) => {
+      const tmpDist = makeTmpDir(`mac-nlb-${name}-`);
+      cpSync(resolve('dist'), tmpDist, { recursive: true });
+      const runnersDir = join(tmpDist, 'runners');
+      const bridgeFile = join(runnersDir, 'claude.js');
+      const extraFile = join(runnersDir, 'closure-extra.js');
+      writeFileSync(extraFile, 'export const version = 1;\n');
+      writeFileSync(bridgeFile, `${bridgePrefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+      const shaBefore = computeBridgeArtifactSha256('claude', undefined, runnersDir);
+      const reportPath = join(tmpDist, 'report.json');
+      const report = {
+        schema: 'mac.conformance-report/0.2',
+        suite: 'mac.runner',
+        suite_version: '0.2.0',
+        protocol_version: '0.2',
+        subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: shaBefore },
+        profiles: [
+          { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+          { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+        ],
+        cases: [],
+        result: 'pass',
+        finished_at: '2026-12-03T00:00:00.000Z',
+      };
+      writeFileSync(reportPath, JSON.stringify(report));
+      const record = admissionFromConformanceReport(report, { reportPath, runnersDir });
+      expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir }).ok).toBe(true);
+      return { runnersDir, extraFile, shaBefore, record };
+    };
+
+    // Valid dynamic import with options followed by newline + standalone block must still track dependency
+    for (const [label, prefix] of [
+      ['options-newline-block', "await import('./closure-extra.js', {})\n{}"],
+      ['literal-crlf-block', "await import('./closure-extra.js')\r\n{}"],
+      ['literal-comment-nl-block', "await import('./closure-extra.js') /*\n*/ {}"],
+    ] as const) {
+      const { runnersDir, extraFile, shaBefore, record } = setupIsolated(label, prefix);
+      writeFileSync(extraFile, 'export const version = 2;\n');
+      expect(computeBridgeArtifactSha256('claude', undefined, runnersDir), `${label}: hash must change`).not.toBe(shaBefore);
+      expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir }), `${label}: verify must reject`).toMatchObject({
+        ok: false,
+        code: 'runner_admission_hash_mismatch',
+        reason: 'artifact_changed',
+      });
+    }
+
+    // Unresolvable dynamic calls followed by newline + standalone block must be rejected
+    for (const [label, prefix] of [
+      ['unres-import-nl-block', "const p = './closure-extra.js'; await import(p)\n{}"],
+      ['empty-import-nl-block', "await import()\n{}"],
+      ['unres-require-nl-block', "const p = './closure-extra.js'; require(p)\n{}"],
+      ['loader-nl-block', "process.getBuiltinModule('node:module')\n{}"],
+    ] as const) {
+      const tmpDist = makeTmpDir(`mac-nlb-unres-${label}-`);
+      cpSync(resolve('dist'), tmpDist, { recursive: true });
+      const runnersDir = join(tmpDist, 'runners');
+      const bridgeFile = join(runnersDir, 'claude.js');
+      writeFileSync(join(runnersDir, 'closure-extra.js'), 'export const version = 1;\n');
+      writeFileSync(bridgeFile, `${prefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+      expect(() => computeBridgeArtifactSha256('claude', undefined, runnersDir), `${label}: hash must throw`)
+        .toThrow('artifact_boundary_invalid');
+      const base = admissionFromCertificationDoc('claude');
+      expect(verifyRunnerAdmission({ runner: 'claude', record: base, runnersDir }), `${label}: verify must reject`).toMatchObject({
+        ok: false,
+        code: 'runner_admission_hash_mismatch',
+        reason: 'artifact_boundary_invalid',
+      });
+    }
+
+    // Same-line method definitions remain allowed decoys
+    const methodDecoy = setupIsolated(
+      'method-decoy',
+      'const _m = { import(x) { return x; }, require(x) { return x; }, getBuiltinModule(x) { return x; } };',
+    );
+    expect(verifyRunnerAdmission({
+      runner: 'claude',
+      record: methodDecoy.record,
+      runnersDir: methodDecoy.runnersDir,
+    }).ok).toBe(true);
+  });
 });
