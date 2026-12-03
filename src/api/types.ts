@@ -195,6 +195,9 @@ export interface ServerConfig {
   port?: number;
   keepaliveMs?: number;
   ssePollMs?: number;
+  dispatchPollMs?: number;
+  autoDispatch?: boolean;
+  globalLimit?: number;
 }
 
 export interface DegradeSpec {

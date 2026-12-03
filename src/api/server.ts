@@ -143,6 +143,8 @@ export interface ApiServer {
   reloadModelPolicy(input: ModelPolicyInput): boolean;
   listen(port?: number, host?: string): Promise<{ port: number; host: string; url: string }>;
   close(): Promise<void>;
+  startDispatchLoop(intervalMs?: number): void;
+  stopDispatchLoop(): Promise<void>;
 }
 
 export function createApiServer(config: ServerConfig): ApiServer {
@@ -150,6 +152,9 @@ export function createApiServer(config: ServerConfig): ApiServer {
   const store = runtime.store;
   // The runtime launches only registered runners; this array stays live (tests and reloads mutate it in place).
   runtime.registerRunners(config.runners);
+  const effectiveGlobalLimit = config.globalLimit ?? runtime.configuredGlobalLimit ?? 6;
+  const configuredProjectLimits = Object.fromEntries(config.projects.map(p => [p.id, p.limits.concurrency]));
+  runtime.setSchedulerLimits({ globalLimit: effectiveGlobalLimit, projectLimits: configuredProjectLimits });
   let modelPolicy = loadModelPolicy(config.modelPolicy, config.runners.map(r => r.id));
   const tokens = new TokenRegistry(config.tokens);
   ensureApiSchema(store.db);
@@ -565,7 +570,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         runners: config.runners,
         unadmitted: config.unadmitted ?? [],
         projectLimits,
-        globalLimit: 6,
+        globalLimit: effectiveGlobalLimit,
         modelPolicy,
       });
       const ifNoneMatch = req.headers['if-none-match'];
@@ -2512,11 +2517,20 @@ export function createApiServer(config: ServerConfig): ApiServer {
             rejectPromise(new Error('Unexpected server address'));
             return;
           }
+          const pollMs = config.dispatchPollMs ?? (config.autoDispatch ? (runtime.configuredDispatchPollMs ?? 50) : runtime.configuredDispatchPollMs);
+          if (pollMs !== undefined) runtime.startDispatchLoop(pollMs);
           resolvePromise({ port: addr.port, host: addr.address, url: `http://${addr.address}:${addr.port}` });
         });
       });
     },
-    close() {
+    startDispatchLoop(intervalMs = config.dispatchPollMs ?? runtime.configuredDispatchPollMs ?? 50) {
+      runtime.startDispatchLoop(intervalMs);
+    },
+    stopDispatchLoop() {
+      return runtime.stopDispatchLoop();
+    },
+    async close() {
+      await runtime.stopDispatchLoop();
       return new Promise((resolvePromise, rejectPromise) => {
         server.closeAllConnections();
         server.close(err => (err ? rejectPromise(err) : resolvePromise()));
