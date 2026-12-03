@@ -220,7 +220,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       waiting_s: rawTimeouts.waiting_s !== undefined ? (rawTimeouts.waiting_s as number | null) : (project.defaults.timeouts.waiting_s ?? null),
     };
 
-    const inputMode = inputModeFor(resolved);
+    const inputMode = inputModeFor(resolved, primary.account);
     const readOnlyDegraded = primary.degraded.some(d => d.capability === 'read_only');
     const enforcedForbidden = Object.entries(primary.forbidden_guarantee)
       .filter(([, levels]) => levels.includes('enforced'))

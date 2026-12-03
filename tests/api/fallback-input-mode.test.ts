@@ -58,4 +58,41 @@ describe('cross-runner fallback input mode', () => {
     expect(run).toMatchObject({ runner: 'claude', inputMode: 'resume', state: 'waiting', reason: 'awaiting_input', protocolViolation: null });
     expect(run.resumeToken).toEqual(expect.any(String));
   }, 30_000);
+
+  // P31-D01: the input mode follows the selected account's effective features, not the runner baseline alone.
+  it('a resume primary that falls back to an account whose features_delta overrides a stdin baseline to resume waits', async () => {
+    caps[0].features.interaction.input = 'resume'; caps[0].features.interaction.holds_slot_while_waiting = false;
+    const claude = caps[1];
+    claude.features.interaction.input = 'stdin'; claude.features.interaction.holds_slot_while_waiting = true;
+    claude.accounts[0].features_delta.interaction = { modes: ['autonomous', 'interactive'], input: 'resume', holds_slot_while_waiting: false, mid_turn_input: false };
+    const res = await fetch(url + '/v0/tasks', { method: 'POST',
+      headers: { Authorization: 'Bearer test', 'Supervisor-Protocol': '0.3', 'Content-Type': 'application/json', 'Idempotency-Key': 'fallback-account-delta' },
+      body: JSON.stringify({ project_id: 'p', title: 't', goal: 'g', level: 'L2', runs: [{ role: 'dev', title: 'r', runner: 'fake', account: 'fake', model: 'fake-high',
+        reasoning_effort: 'medium', task_class: 'mechanical', tier_rationale: 'test', interaction: 'interactive',
+        instructions: prompt({ schema: 'mac.fake-scenario/0.2', steps: [{ op: 'await_input' }] }),
+        fallbacks: [{ runner: 'claude', account: 'claude-a', model: 'claude-haiku-5-5', reasoning_effort: 'medium', degrade: [] }] }] }) });
+    expect(res.status).toBe(201);
+    const id = (await res.json() as any).runs[0].id as string;
+    expect(rt.store.get(id)).toMatchObject({ runner: 'fake', inputMode: 'resume' });
+    caps[0].health.status = 'down';
+    rt.start(id);
+    expect(rt.store.get(id)).toMatchObject({ runner: 'claude', account: 'claude-a', inputMode: 'resume' });
+    await until(async () => { await rt.tick(); const r = rt.store.get(id); return ['waiting', 'done', 'failed', 'paused'].includes(r.state) && !r.finalizing; }, 12_000);
+    const run = rt.store.get(id);
+    expect(run).toMatchObject({ runner: 'claude', inputMode: 'resume', state: 'waiting', reason: 'awaiting_input', protocolViolation: null });
+    expect(run.resumeToken).toEqual(expect.any(String));
+  }, 30_000);
+
+  it('a primary whose account features_delta overrides a resume baseline to stdin is admitted as stdin', async () => {
+    caps[0].features.interaction.input = 'resume'; caps[0].features.interaction.holds_slot_while_waiting = false;
+    caps[0].accounts[0].features_delta.interaction = { ...caps[0].features.interaction, input: 'stdin', holds_slot_while_waiting: true };
+    const res = await fetch(url + '/v0/tasks', { method: 'POST',
+      headers: { Authorization: 'Bearer test', 'Supervisor-Protocol': '0.3', 'Content-Type': 'application/json', 'Idempotency-Key': 'primary-account-delta' },
+      body: JSON.stringify({ project_id: 'p', title: 't', goal: 'g', level: 'L2', runs: [{ role: 'dev', title: 'r', runner: 'fake', account: 'fake', model: 'fake-high',
+        reasoning_effort: 'medium', task_class: 'mechanical', tier_rationale: 'test', interaction: 'interactive',
+        instructions: prompt({ schema: 'mac.fake-scenario/0.2', steps: [{ op: 'await_input' }] }) }] }) });
+    expect(res.status).toBe(201);
+    const id = (await res.json() as any).runs[0].id as string;
+    expect(rt.store.get(id)).toMatchObject({ runner: 'fake', account: 'fake', inputMode: 'stdin' });
+  });
 });
