@@ -154,6 +154,17 @@ describe('SQLite event transaction and NDJSON recovery',()=>{
       ingest(store,r.id,path);
       expect(store.get(r.id).protocolViolation).toContain('unexpected_rpc_frame');
     }
+    // Internal persisted candidate preserves raw host paths and credentials (P34-01-INTERNAL)
+    {
+      const {store,r,path}=fixture();
+      writeFileSync(path,JSON.stringify({jsonrpc:'2.0',id:3,error:{code:-32603,message:'failed in /workspace and /home/测试/项目',data:{workspace:'/home/测试/项目',token:'mact_SYNTHETIC_store_secret'}}})+'\n');
+      ingest(store,r.id,path);
+      const err=store.get(r.id).candidate?.data.error as {message?:string;detail?:{rpc_message?:string;data?:{workspace?:string;token?:string}}}|undefined;
+      expect(err?.message).toBe('failed in /workspace and /home/测试/项目');
+      expect(err?.detail?.rpc_message).toBe('failed in /workspace and /home/测试/项目');
+      expect(err?.detail?.data?.workspace).toBe('/home/测试/项目');
+      expect(err?.detail?.data?.token).toBe('mact_SYNTHETIC_store_secret');
+    }
   });
   it('treats id=3 JSON-RPC frame carrying both result and error as protocol_violation (P34-04)',()=>{
     const {store,r,path}=fixture();

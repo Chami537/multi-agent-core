@@ -248,6 +248,18 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     expect(runBody.state_reason.detail.data.nested.url).toBe('https://api.openai.com/v1/responses');
     expect(runBody.state_reason.detail.data.token).toBe('[REDACTED]');
     expect(runBody.state_reason.detail.data.note).toBe('Bearer [REDACTED]');
+
+    // Internal persisted candidate preserves original unsanitized values (P34-01-INTERNAL).
+    const internalErr = runtime.store.get(runId).candidate?.data.error as {
+      message?: string;
+      detail?: { rpc_message?: string; data?: { workspace?: string; nested?: { worktree?: string }; token?: string; note?: string } };
+    } | undefined;
+    expect(internalErr?.message).toBe('cannot launch in /home/private-user/work/project');
+    expect(internalErr?.detail?.rpc_message).toBe('cannot launch in /home/private-user/work/project');
+    expect(internalErr?.detail?.data?.workspace).toBe('/home/private-user/work/project');
+    expect(internalErr?.detail?.data?.nested?.worktree).toBe('file:///Users/alice/repo/worktree');
+    expect(internalErr?.detail?.data?.token).toBe('mact_SYNTHETIC_only_not_a_real_secret');
+    expect(internalErr?.detail?.data?.note).toBe('Bearer [REDACTED]');
   });
 
   it.each([
@@ -321,6 +333,73 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     const serialized = JSON.stringify(runBody.state_reason);
     expect(serialized).not.toContain(path);
     expect(serialized).not.toContain('测试');
+
+    // Internal persisted candidate retains original unsanitized path and message (P34-01-INTERNAL).
+    const internalErr = runtime.store.get(runId).candidate?.data.error as {
+      message?: string;
+      detail?: { rpc_message?: string; data?: { workspace?: string; note?: string } };
+    } | undefined;
+    expect(internalErr?.message).toBe(`cannot launch in ${path}`);
+    expect(internalErr?.detail?.rpc_message).toBe(`cannot launch in ${path}`);
+    expect(internalErr?.detail?.data?.workspace).toBe(path);
+    expect(internalErr?.detail?.data?.note).toBe(extra.note);
+  });
+
+  it('preserves raw error in internal candidate and store alert while sanitizing GET /v0/runs/:id and GET /v0/events (P34-01-INTERNAL)', async () => {
+    const runId = await createRun();
+    const rpcError = {
+      code: -32602,
+      message: 'invalid cwd /workspace and /home/测试/项目',
+      data: {
+        workspace: '/home/测试/项目',
+        token: 'mact_SYNTHETIC_alert_secret',
+      },
+    };
+    const stubScript = `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocol_version: '0.2', runner: { id: 'stub' }, extensions: [] } }) + '\\n');
+        else if (msg.method === 'capabilities') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { features: { cancel: { control_message: false, grace_s: 5 } } } }) + '\\n');
+        else if (msg.method === 'run.start') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: ${JSON.stringify(rpcError)} }) + '\\n');
+      });
+      rl.on('close', () => process.exit(0));
+    `;
+    const stubPath = join(root, 'stub-internal-alert.cjs');
+    writeFileSync(stubPath, stubScript);
+
+    const origLaunch = runtime.host.launch.bind(runtime.host);
+    runtime.host.launch = req => origLaunch({ ...req, command: [process.execPath, stubPath] });
+
+    runtime.start(runId);
+    await waitTerminal(runId);
+
+    // Internal persisted candidate & alert keep original unsanitized text.
+    const internalErr = runtime.store.get(runId).candidate?.data.error as {
+      message?: string;
+      detail?: { rpc_message?: string; data?: { workspace?: string; token?: string } };
+    } | undefined;
+    expect(internalErr?.message).toBe('invalid cwd /workspace and /home/测试/项目');
+    expect(internalErr?.detail?.rpc_message).toBe('invalid cwd /workspace and /home/测试/项目');
+    expect(internalErr?.detail?.data?.workspace).toBe('/home/测试/项目');
+    expect(internalErr?.detail?.data?.token).toBe('mact_SYNTHETIC_alert_secret');
+
+    // External GET /v0/runs/:id and GET /v0/events must be sanitized.
+    const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+    const runBody = await runRes.json() as { state_reason: { message: string; detail: { rpc_message: string; data: { workspace: string; token: string } } } };
+    expect(runBody.state_reason.message).toBe('invalid cwd [REDACTED_PATH] and [REDACTED_PATH]');
+    expect(runBody.state_reason.detail.rpc_message).toBe('invalid cwd [REDACTED_PATH] and [REDACTED_PATH]');
+    expect(runBody.state_reason.detail.data.workspace).toBe('[REDACTED_PATH]');
+    expect(runBody.state_reason.detail.data.token).toBe('[REDACTED]');
+
+    const evRes = await fetch(`${baseUrl}/v0/events?since=0&run_id=${runId}`, { headers: hdrs() });
+    const evBody = await evRes.json() as { events: { type: string; data: Record<string, unknown> }[] };
+    const gapAlert = evBody.events.find(e => e.type === 'alert' && e.data.kind === 'runner_validate_gap');
+    expect(gapAlert).toBeDefined();
+    const alertJson = JSON.stringify(gapAlert);
+    expect(alertJson).not.toContain('/workspace');
+    expect(alertJson).not.toContain('/home/测试/项目');
+    expect(alertJson).not.toContain('mact_SYNTHETIC_alert_secret');
   });
 
   it('rejects id=3 JSON-RPC response containing both result and error as protocol_violation (P34-04)', async () => {

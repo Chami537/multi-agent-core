@@ -1,4 +1,3 @@
-import { sanitizeText, sanitizeValue } from '../core/sanitize.js';
 import { reconcileStoredPolicy, journalPolicyCandidate } from './model-policy.js';
 import { recordCandidate } from '../core/lifecycle.js';
 import { emptyUsage, type Finished, type Run, type RunnerEvent } from '../core/types.js';
@@ -29,8 +28,8 @@ function emitValidateGapAlert(
   store.emit('alert', {
     kind: 'runner_validate_gap',
     subject: { run_id: run.id },
-    message: sanitizeText(message),
-    detail: detail && typeof detail === 'object' && !Array.isArray(detail) ? sanitizeValue(detail) : null,
+    message,
+    detail: detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : null,
   }, run, now);
 }
 
@@ -41,17 +40,16 @@ function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
   const dataObj = rpc.data && typeof rpc.data === 'object' && !Array.isArray(rpc.data)
     ? rpc.data as Record<string, unknown>
     : null;
-  const rawViolations = dataObj && Array.isArray(dataObj.violations)
+  const violations = dataObj && Array.isArray(dataObj.violations)
     ? dataObj.violations as { rule?: unknown; path?: unknown; message?: unknown }[]
     : [];
-  const violations = rawViolations.map(v => sanitizeValue(v)) as { rule?: unknown; path?: unknown; message?: unknown }[];
 
   let code = 'runner_internal';
   let category = 'runner';
   let message = rpc.message;
 
   if (rpc.code === -32005) {
-    const modelUnknownOnly = rawViolations.length > 0 && rawViolations.every(v => v && typeof v === 'object' && v.rule === 'MODEL_UNKNOWN');
+    const modelUnknownOnly = violations.length > 0 && violations.every(v => v && typeof v === 'object' && v.rule === 'MODEL_UNKNOWN');
     code = modelUnknownOnly ? 'model_unavailable' : 'invalid_request';
     category = 'request';
     if (violations.length > 0) {
@@ -66,16 +64,16 @@ function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
     category = 'request';
   }
 
-  const detail: Record<string, unknown> = { rpc_code: rpc.code, rpc_message: sanitizeText(rpc.message) };
+  const detail: Record<string, unknown> = { rpc_code: rpc.code, rpc_message: rpc.message };
   if (violations.length > 0) detail.violations = violations;
-  else if (rpc.data !== undefined && rpc.data !== null) detail.data = sanitizeValue(rpc.data);
+  else if (rpc.data !== undefined && rpc.data !== null) detail.data = rpc.data;
 
   return {
     error: {
       code,
       category,
       scope: code === 'model_unavailable' ? 'account' : 'run',
-      message: sanitizeText(message),
+      message,
       retryable: false,
       detail,
     },

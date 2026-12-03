@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { sanitizeText, sanitizeValue } from '../core/sanitize.js';
 import type { GlobalEvent, RunActivityEvent, Store } from '../store/database.js';
 import type { AuthPrincipal } from './auth.js';
 import { sendError, sendJson } from './protocol.js';
@@ -49,6 +50,55 @@ function parseLimitParam(url: URL): { ok: true; limit: number | null } | { ok: f
     return { ok: false, message: 'limit must be an integer between 1 and 1000' };
   }
   return { ok: true, limit };
+}
+
+function sanitizeActivityData(type: string, data: Record<string, unknown>): Record<string, unknown> {
+  if (type === 'run.finished' && data.error !== undefined && data.error !== null) {
+    return { ...data, error: sanitizeValue(data.error) };
+  }
+  if (type === 'error') {
+    return sanitizeValue(data) as Record<string, unknown>;
+  }
+  return data;
+}
+
+function sanitizeActivityEvent(ev: RunActivityEvent): RunActivityEvent {
+  const data = sanitizeActivityData(ev.type, ev.data);
+  return data === ev.data ? ev : { ...ev, data };
+}
+
+function sanitizeGlobalEvent(ev: GlobalEvent): GlobalEvent {
+  if (ev.type === 'alert') {
+    const data: Record<string, unknown> = { ...ev.data };
+    if (typeof data.message === 'string') data.message = sanitizeText(data.message);
+    if (typeof data.error === 'string') data.error = sanitizeText(data.error);
+    if (data.detail !== undefined && data.detail !== null) data.detail = sanitizeValue(data.detail);
+    return { ...ev, data };
+  }
+  if (ev.type === 'run.result') {
+    const preservation = ev.data.preservation;
+    if (preservation && typeof preservation === 'object' && !Array.isArray(preservation)) {
+      const p = preservation as Record<string, unknown>;
+      if (typeof p.error === 'string') {
+        return { ...ev, data: { ...ev.data, preservation: { ...p, error: sanitizeText(p.error) } } };
+      }
+    }
+    return ev;
+  }
+  if (ev.type === 'run.activity') {
+    const inner = ev.data.event;
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      const evObj = inner as Record<string, unknown>;
+      if (typeof evObj.type === 'string' && evObj.data && typeof evObj.data === 'object' && !Array.isArray(evObj.data)) {
+        const rawData = evObj.data as Record<string, unknown>;
+        const sanitized = sanitizeActivityData(evObj.type, rawData);
+        if (sanitized !== rawData) {
+          return { ...ev, data: { ...ev.data, event: { ...evObj, data: sanitized } } };
+        }
+      }
+    }
+  }
+  return ev;
 }
 
 function matchesEvent(
@@ -138,7 +188,9 @@ export function handleEventsEndpoint(params: {
       );
       return;
     }
-    const filtered = page.events.filter(e => matchesEvent(e, principal, projects, tasks, runs, filterTypes));
+    const filtered = page.events
+      .filter(e => matchesEvent(e, principal, projects, tasks, runs, filterTypes))
+      .map(sanitizeGlobalEvent);
     const nextSince = page.events.length > 0 ? page.events[page.events.length - 1]!.seq : effectiveSince;
     sendJson(
       res,
@@ -228,7 +280,7 @@ export function handleEventsEndpoint(params: {
         for (const ev of batch.events) {
           cursorSeq = ev.seq;
           if (matchesEvent(ev, principal, projects, tasks, runs, filterTypes)) {
-            res.write(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+            res.write(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(sanitizeGlobalEvent(ev))}\n\n`);
           }
         }
         if (batch.events.length < 200) break;
@@ -313,7 +365,7 @@ export function handleRunEventsEndpoint(params: {
     const page = store.runActivitySince(runId, since ?? 0);
     let filtered = page.events.filter(ev => matchesActivity(ev, filterTypes, segment));
     if (limitParsed.limit !== null) filtered = filtered.slice(0, limitParsed.limit);
-    const body = filtered.map(ev => `${JSON.stringify(ev)}\n`).join('');
+    const body = filtered.map(ev => `${JSON.stringify(sanitizeActivityEvent(ev))}\n`).join('');
     res.writeHead(200, {
       'Content-Type': 'application/x-ndjson; charset=utf-8',
       'Event-Seq': String(page.event_seq),
@@ -355,7 +407,7 @@ export function handleRunEventsEndpoint(params: {
         for (const ev of batch.events) {
           cursorSeq = ev.run_seq;
           if (matchesActivity(ev, filterTypes, segment)) {
-            res.write(`id: ${ev.run_seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+            res.write(`id: ${ev.run_seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(sanitizeActivityEvent(ev))}\n\n`);
           }
         }
         if (batch.events.length < 200) break;
