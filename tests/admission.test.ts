@@ -133,10 +133,15 @@ describe('Core Runner Admission Registry', () => {
       started_at: '2026-12-02T00:00:00.000Z',
       finished_at: '2026-12-02T00:05:00.000Z',
     };
-    const rec = admissionFromConformanceReport(report);
+    const dir = makeTmpDir('mac-report-');
+    const reportPath = join(dir, 'claude-report.json');
+    writeFileSync(reportPath, JSON.stringify(report, null, 2));
+    expect(() => admissionFromConformanceReport(report)).toThrow('conformance_report_missing');
+    const rec = admissionFromConformanceReport(report, { reportPath });
     expect(rec.runner).toBe('claude');
     expect(rec.artifact_sha256).toBe(artifactSha);
     expect(rec.profiles).toEqual(['core', 'live']);
+    expect(rec.report_path).toBe(reportPath);
     expect(verifyRunnerAdmission({ runner: 'claude', record: rec }).ok).toBe(true);
 
     const cap = structuredClone(defaultFakeCapabilities()[0]!);
@@ -183,6 +188,106 @@ describe('Core Runner Admission Registry', () => {
       now,
     });
     expect(forgedReportHash).toMatchObject({ ok: false, code: 'runner_admission_hash_mismatch', reason: 'report_hash_mismatch' });
+
+    // P33-F01: missing/null/empty report_path must NOT be accepted even with a non-zero or forged report_sha256
+    for (const badPath of [null, undefined, '', '   ']) {
+      expect(verifyRunnerAdmission({
+        runner: 'claude',
+        record: { ...base, report_path: badPath as string | null | undefined, report_sha256: 'e'.repeat(64) },
+        now,
+      })).toMatchObject({
+        ok: false,
+        code: 'runner_unadmitted',
+        reason: 'conformance_report_missing',
+      });
+    }
+
+    // P33-F01: report content must be validated (result=pass, schema, suite, subject.runner_id, impl_version, artifact_sha256)
+    const repDir = makeTmpDir('mac-rep-content-');
+    const writeReportAndCheck = (name: string, payload: unknown, overrides: Partial<typeof base> = {}) => {
+      const p = join(repDir, name);
+      writeFileSync(p, typeof payload === 'string' ? payload : JSON.stringify(payload));
+      return verifyRunnerAdmission({
+        runner: 'claude',
+        record: {
+          ...base,
+          source: 'conformance-report',
+          report_path: p,
+          report_sha256: sha256File(p),
+          ...overrides,
+        },
+        now,
+      });
+    };
+
+    const validPayload = {
+      schema: 'mac.conformance-report/0.2',
+      suite: 'mac.runner',
+      suite_version: '0.2.0',
+      protocol_version: '0.2',
+      subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: base.artifact_sha256 },
+      profiles: [
+        { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+        { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+      ],
+      cases: [],
+      result: 'pass',
+    };
+    expect(writeReportAndCheck('valid.json', validPayload).ok).toBe(true);
+
+    // result=fail even with valid sha256 -> rejected
+    expect(writeReportAndCheck('failed.json', { ...validPayload, result: 'fail' })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_report_failed',
+      reason: 'report_failed',
+    });
+
+    // wrong subject.runner_id -> rejected
+    expect(writeReportAndCheck('wrong-subject.json', {
+      ...validPayload,
+      subject: { ...validPayload.subject, runner_id: 'other' },
+    })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+    });
+
+    // wrong subject.impl_version -> rejected
+    expect(writeReportAndCheck('wrong-impl.json', {
+      ...validPayload,
+      subject: { ...validPayload.subject, impl_version: '9.9.9' },
+    })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+    });
+
+    // wrong subject.artifact_sha256 -> rejected
+    expect(writeReportAndCheck('wrong-art.json', {
+      ...validPayload,
+      subject: { ...validPayload.subject, artifact_sha256: 'a'.repeat(64) },
+    })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'artifact_changed',
+    });
+
+    // non-JSON file masquerading as conformance-report -> rejected
+    expect(writeReportAndCheck('not-json.md', '# markdown report\n')).toMatchObject({
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+    });
+
+    // failing case or failing required profile -> rejected
+    expect(writeReportAndCheck('failed-case.json', {
+      ...validPayload,
+      cases: [{ id: 'RC-01', profile: 'core', status: 'fail' }],
+    })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_report_failed',
+      reason: 'report_failed',
+    });
 
     // Copied dist artifact tampered after registration (bridge or any loaded core/host module)
     const tmpDist = makeTmpDir('mac-art-');

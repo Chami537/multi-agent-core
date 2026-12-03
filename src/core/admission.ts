@@ -682,30 +682,75 @@ export function deleteAdmission(db: DatabaseSync, runner: string): boolean {
 }
 
 // Build an admission record from a mac.conformance-report/0.2 JSON object (§16.5).
+// Requires a persisted report file on disk (reportPath) whose contents match the report object.
 export function admissionFromConformanceReport(
   report: unknown,
   options: {
     reportPath?: string | null;
     artifactPath?: string | null;
+    runnersDir?: string;
     expiresAt?: string | null;
     status?: 'admitted' | 'suspended';
   } = {},
 ): AdmissionRecord {
-  if (!report || typeof report !== 'object' || Array.isArray(report)) {
+  if (typeof options.reportPath !== 'string' || !options.reportPath.trim()) {
+    invalid('conformance_report_missing: reportPath is required');
+  }
+  const resolvedReportPath = resolveFilePath(options.reportPath);
+  if (!existsSync(resolvedReportPath) || !statSync(resolvedReportPath).isFile()) {
+    invalid(`conformance_report_missing: report file missing at ${options.reportPath}`);
+  }
+  const rawBytes = readFileSync(resolvedReportPath);
+  let fileReport: unknown;
+  try {
+    fileReport = JSON.parse(rawBytes.toString('utf8'));
+  } catch (e) {
+    invalid(`conformance report at ${options.reportPath} is not valid JSON: ${(e as Error).message}`);
+  }
+  if (!fileReport || typeof fileReport !== 'object' || Array.isArray(fileReport)) {
     invalid('conformance report must be an object');
   }
-  const r = report as Record<string, unknown>;
+  if (report !== undefined && report !== null && canonicalJson(fileReport) !== canonicalJson(report)) {
+    invalid(`conformance report object does not match file contents at ${options.reportPath}`);
+  }
+  const r = fileReport as Record<string, unknown>;
   if (r.schema !== 'mac.conformance-report/0.2') invalid(`unsupported conformance report schema: ${String(r.schema)}`);
   if (r.suite !== DEFAULT_SUITE) invalid(`conformance report suite must be ${DEFAULT_SUITE}`);
   if (r.result !== 'pass') invalid(`conformance report result is not pass: ${String(r.result)}`);
   const subject = r.subject as Record<string, unknown> | undefined;
-  if (!subject || typeof subject !== 'object' || typeof subject.runner_id !== 'string' || typeof subject.impl_version !== 'string') {
+  if (
+    !subject
+    || typeof subject !== 'object'
+    || Array.isArray(subject)
+    || typeof subject.runner_id !== 'string'
+    || typeof subject.impl_version !== 'string'
+  ) {
     invalid('conformance report missing subject.runner_id or subject.impl_version');
   }
-  const reportSha = options.reportPath ? sha256File(options.reportPath) : sha256Hex(canonicalJson(report));
-  const profiles = Array.isArray(r.profiles)
-    ? [...new Set((r.profiles as { id?: unknown; status?: unknown }[]).filter(p => p.status === 'pass' && typeof p.id === 'string').map(p => p.id as string))]
-    : ['core'];
+  if (typeof subject.artifact_sha256 !== 'string' || !SHA256_RE.test(subject.artifact_sha256)) {
+    invalid('conformance report missing valid subject.artifact_sha256');
+  }
+  if (options.artifactPath !== undefined && options.artifactPath !== null || options.runnersDir || Object.hasOwn(BRIDGE_ARTIFACT_FILES, subject.runner_id)) {
+    const actualArtifactSha = computeBridgeArtifactSha256(subject.runner_id, options.artifactPath, options.runnersDir);
+    if (actualArtifactSha !== subject.artifact_sha256) {
+      invalid(`conformance report subject.artifact_sha256 (${subject.artifact_sha256}) does not match artifact (${actualArtifactSha})`);
+    }
+  }
+  if (!Array.isArray(r.profiles)) {
+    invalid('conformance report missing profiles array');
+  }
+  const profileEntries = r.profiles as { id?: unknown; required?: unknown; status?: unknown }[];
+  if (profileEntries.some(p => p && p.required === true && p.status !== 'pass')) {
+    invalid('conformance report has failing required profile');
+  }
+  if (Array.isArray(r.cases) && (r.cases as { status?: unknown }[]).some(c => c && c.status === 'fail')) {
+    invalid('conformance report has failing case');
+  }
+  const reportSha = sha256Hex(rawBytes);
+  const profiles = [...new Set(profileEntries.filter(p => p.status === 'pass' && typeof p.id === 'string').map(p => p.id as string))];
+  if (!profiles.includes('core')) {
+    invalid('conformance report must pass core profile');
+  }
   const admittedAt = typeof r.finished_at === 'string' && Number.isFinite(Date.parse(r.finished_at))
     ? r.finished_at
     : new Date().toISOString();
@@ -718,11 +763,11 @@ export function admissionFromConformanceReport(
     protocol_version: r.protocol_version,
     report_sha256: reportSha,
     artifact_sha256: subject.artifact_sha256,
-    profiles: profiles.length ? profiles : ['core'],
+    profiles,
     admitted_at: admittedAt,
     expires_at: options.expiresAt ?? null,
     status: options.status ?? 'admitted',
-    report_path: options.reportPath ?? null,
+    report_path: options.reportPath,
     artifact_path: options.artifactPath ?? null,
     native_version: typeof subject.native_version === 'string' ? subject.native_version : null,
     source: 'conformance-report',
@@ -950,25 +995,32 @@ export function verifyRunnerAdmission(params: {
     };
   }
 
-  if (record.report_path) {
-    const resolvedReport = resolveFilePath(record.report_path);
-    if (!existsSync(resolvedReport)) {
-      return {
-        ok: false,
-        code: 'runner_admission_hash_mismatch',
-        reason: 'conformance_report_missing',
-        message: `Runner '${runner}' certification report missing at ${record.report_path}`,
-      };
-    }
-    const actualReportSha = sha256File(resolvedReport);
-    if (actualReportSha !== record.report_sha256) {
-      return {
-        ok: false,
-        code: 'runner_admission_hash_mismatch',
-        reason: 'report_hash_mismatch',
-        message: `Runner '${runner}' report_sha256 mismatch (expected ${actualReportSha}, registered ${record.report_sha256})`,
-      };
-    }
+  if (typeof record.report_path !== 'string' || !record.report_path.trim()) {
+    return {
+      ok: false,
+      code: 'runner_unadmitted',
+      reason: 'conformance_report_missing',
+      message: `Runner '${runner}' admission is missing conformance report_path`,
+    };
+  }
+  const resolvedReport = resolveFilePath(record.report_path);
+  if (!existsSync(resolvedReport) || !statSync(resolvedReport).isFile()) {
+    return {
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'conformance_report_missing',
+      message: `Runner '${runner}' certification report missing at ${record.report_path}`,
+    };
+  }
+  const rawReport = readFileSync(resolvedReport);
+  const actualReportSha = sha256Hex(rawReport);
+  if (actualReportSha !== record.report_sha256) {
+    return {
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'report_hash_mismatch',
+      message: `Runner '${runner}' report_sha256 mismatch (expected ${actualReportSha}, registered ${record.report_sha256})`,
+    };
   }
 
   if (record.source === '2026-12-02-live') {
@@ -987,9 +1039,174 @@ export function verifyRunnerAdmission(params: {
         message: `Runner '${runner}' does not match pinned 2026-12-02 live certification`,
       };
     }
+  } else {
+    const contentFailure = verifyConformanceReportContent({
+      runner,
+      record,
+      rawReport,
+      runnerCap,
+    });
+    if (contentFailure) return contentFailure;
   }
 
   return { ok: true, record };
+}
+
+function verifyConformanceReportContent(params: {
+  runner: string;
+  record: AdmissionRecord;
+  rawReport: Buffer;
+  runnerCap?: RunnerCapability | undefined;
+}): AdmissionCheckResult | null {
+  const { runner, record, rawReport, runnerCap } = params;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawReport.toString('utf8'));
+  } catch {
+    return {
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+      message: `Runner '${runner}' conformance report at ${record.report_path} is not valid JSON`,
+    };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+      message: `Runner '${runner}' conformance report must be a JSON object`,
+    };
+  }
+  const r = parsed as Record<string, unknown>;
+  if (r.schema !== 'mac.conformance-report/0.2' || r.suite !== DEFAULT_SUITE) {
+    return {
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+      message: `Runner '${runner}' conformance report schema/suite mismatch (${String(r.schema)} / ${String(r.suite)})`,
+    };
+  }
+  if (r.result !== 'pass') {
+    return {
+      ok: false,
+      code: 'runner_admission_report_failed',
+      reason: 'report_failed',
+      message: `Runner '${runner}' conformance report result is '${String(r.result)}' (expected 'pass')`,
+    };
+  }
+  if (r.protocol_version !== record.protocol_version) {
+    return {
+      ok: false,
+      code: 'runner_admission_version_mismatch',
+      reason: 'protocol_version_mismatch',
+      message: `Runner '${runner}' conformance report protocol_version '${String(r.protocol_version)}' does not match '${record.protocol_version}'`,
+    };
+  }
+  if (typeof r.suite_version !== 'string' || majorMinor(r.suite_version) !== majorMinor(record.suite_version)) {
+    return {
+      ok: false,
+      code: 'runner_admission_version_mismatch',
+      reason: 'suite_version_mismatch',
+      message: `Runner '${runner}' conformance report suite_version '${String(r.suite_version)}' does not match '${record.suite_version}'`,
+    };
+  }
+  const subject = r.subject as Record<string, unknown> | undefined;
+  if (!subject || typeof subject !== 'object' || Array.isArray(subject)) {
+    return {
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+      message: `Runner '${runner}' conformance report missing subject`,
+    };
+  }
+  if (subject.runner_id !== runner || subject.runner_id !== record.runner) {
+    return {
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+      message: `Runner '${runner}' conformance report subject.runner_id '${String(subject.runner_id)}' does not match`,
+    };
+  }
+  if (subject.impl_version !== record.bridge_version) {
+    return {
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+      message: `Runner '${runner}' conformance report subject.impl_version '${String(subject.impl_version)}' does not match '${record.bridge_version}'`,
+    };
+  }
+  if (subject.artifact_sha256 !== record.artifact_sha256) {
+    return {
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'artifact_changed',
+      message: `Runner '${runner}' conformance report subject.artifact_sha256 does not match registered artifact_sha256`,
+    };
+  }
+  if (!Array.isArray(r.profiles)) {
+    return {
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+      message: `Runner '${runner}' conformance report missing profiles array`,
+    };
+  }
+  const profileEntries = r.profiles as { id?: unknown; required?: unknown; status?: unknown }[];
+  if (profileEntries.some(p => p && p.required === true && p.status !== 'pass')) {
+    return {
+      ok: false,
+      code: 'runner_admission_report_failed',
+      reason: 'report_failed',
+      message: `Runner '${runner}' conformance report has failing required profile`,
+    };
+  }
+  const passedProfiles = new Set(profileEntries.filter(p => p && p.status === 'pass' && typeof p.id === 'string').map(p => p.id as string));
+  if (!passedProfiles.has('core') || record.profiles.some(p => !passedProfiles.has(p))) {
+    return {
+      ok: false,
+      code: 'runner_admission_report_failed',
+      reason: 'report_failed',
+      message: `Runner '${runner}' conformance report missing passing required profiles`,
+    };
+  }
+  if (r.cases !== undefined) {
+    if (!Array.isArray(r.cases)) {
+      return {
+        ok: false,
+        code: 'runner_admission_identity_mismatch',
+        reason: 'report_identity_mismatch',
+        message: `Runner '${runner}' conformance report cases must be an array`,
+      };
+    }
+    if ((r.cases as { status?: unknown }[]).some(c => c && c.status === 'fail')) {
+      return {
+        ok: false,
+        code: 'runner_admission_report_failed',
+        reason: 'report_failed',
+        message: `Runner '${runner}' conformance report contains failing case`,
+      };
+    }
+  }
+  if (Array.isArray(r.capability_classes) && r.capability_classes.length > 0 && runnerCap) {
+    const classHashes = new Set(
+      (r.capability_classes as { features_sha256?: unknown }[])
+        .map(c => c?.features_sha256)
+        .filter((h): h is string => typeof h === 'string'),
+    );
+    for (const acc of runnerCap.accounts.filter(a => a.admission.status === 'admitted')) {
+      const expectedFeatSha = computeFeaturesSha256(record.protocol_version, mergeFeatures(runnerCap, acc), []);
+      if (!classHashes.has(expectedFeatSha)) {
+        return {
+          ok: false,
+          code: 'runner_admission_identity_mismatch',
+          reason: 'report_identity_mismatch',
+          message: `Runner '${runner}' account '${acc.id}' features_sha256 is not covered by conformance report capability_classes`,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function mergeFeatures(runner: RunnerCapability, account: AccountCapability): RunnerFeatures {
