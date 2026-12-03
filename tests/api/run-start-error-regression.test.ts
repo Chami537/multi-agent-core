@@ -1,0 +1,191 @@
+import { legacyTestPolicy } from '../helpers/model-policy.js';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createApiServer, defaultFakeCapabilities, type ApiServer } from '../../dist/api/index.js';
+import { isTerminal } from '../../dist/core/state-machine.js';
+import { Runtime } from '../../dist/core/runtime.js';
+import { markerPreserver, until } from '../helpers/runtime.js';
+
+describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
+  let root: string;
+  let repoPath: string;
+  let runtime: Runtime;
+  let api: ApiServer;
+  let baseUrl: string;
+  const token = 'mact_ingest_reg';
+
+  const hdrs = (key?: string): Record<string, string> => ({
+    Authorization: `Bearer ${token}`,
+    'Supervisor-Protocol': '0.3',
+    'Content-Type': 'application/json',
+    ...(key ? { 'Idempotency-Key': key } : {}),
+  });
+
+  beforeEach(async () => {
+    root = mkdtempSync(join(tmpdir(), 'mac-ingest-reg-'));
+    repoPath = join(root, 'repo');
+    mkdirSync(repoPath, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoPath });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoPath });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoPath });
+    writeFileSync(join(repoPath, 'README.md'), 'init\n');
+    execFileSync('git', ['add', '.'], { cwd: repoPath });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoPath });
+
+    runtime = new Runtime({ root: join(root, 'rt'), preserve: markerPreserver });
+    api = createApiServer({
+      modelPolicy: legacyTestPolicy(),
+      runtime,
+      tokens: [{ token, token_id: 't1', principal: 'xiaoba', scopes: ['read', 'submit', 'control', 'decide'], projects: ['site'] }],
+      projects: [{
+        id: 'site',
+        name: 'Site',
+        default_branch: 'main',
+        workspace_path: repoPath,
+        max_level: 'L3',
+        forbidden: [],
+        limits: { concurrency: 2 },
+        defaults: { timeouts: { total_s: 600, idle_s: 120 }, reclaim_after_s: 3600 },
+      }],
+      runners: defaultFakeCapabilities(),
+    });
+    baseUrl = (await api.listen(0, '127.0.0.1')).url;
+  });
+
+  afterEach(async () => {
+    await api.close();
+    runtime.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function createRun(): Promise<string> {
+    const res = await fetch(`${baseUrl}/v0/tasks`, {
+      method: 'POST',
+      headers: hdrs(`k-${Math.random()}`),
+      body: JSON.stringify({
+        project_id: 'site',
+        title: 'Bootstrap Effort Rejection Regression',
+        goal: 'Ensure run.start RPC error maps to bridge error, not protocol_violation',
+        level: 'L2',
+        runs: [{
+          role: 'dev',
+          title: 'R1',
+          instructions: 'do work',
+          runner: 'fake',
+          model: '@high',
+          task_class: 'complex',
+          reasoning_effort: 'low',
+          tier_rationale: 'regression test',
+        }],
+      }),
+    });
+    expect(res.status).toBe(201);
+    return ((await res.json()) as { runs: { id: string }[] }).runs[0]!.id;
+  }
+
+  async function waitTerminal(runId: string): Promise<void> {
+    await until(async () => {
+      await runtime.tick();
+      return isTerminal(runtime.store.get(runId).state);
+    }, 5000);
+  }
+
+  it('maps EFFORT_UNSUPPORTED (-32005) on run.start to invalid_request without unexpected_rpc_frame or protocol_violation', async () => {
+    const runId = await createRun();
+
+    // Reproduce the 2026-12-02 bootstrap v1 mismatch: admission passes, but the endpoint receives
+    // an unsupported native effort and rejects run.start with JSON-RPC -32005 EFFORT_UNSUPPORTED.
+    const origLaunch = runtime.host.launch.bind(runtime.host);
+    runtime.host.launch = req => origLaunch({
+      ...req,
+      start: { ...req.start, reasoning_effort: { effort: 'low', native: 'unsupported-native' } },
+    });
+
+    runtime.start(runId);
+    await waitTerminal(runId);
+
+    const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+    expect(runRes.status).toBe(200);
+    const runBody = await runRes.json() as {
+      state: string;
+      state_reason: { code: string; category: string; source: string; message: string; detail: Record<string, unknown> | null };
+      result: { code: string };
+    };
+    expect(runBody.state).toBe('failed');
+    expect(runBody.state_reason).toMatchObject({
+      code: 'invalid_request',
+      category: 'capability',
+      source: 'runner',
+      detail: {
+        rpc_code: -32005,
+        violations: [{ rule: 'EFFORT_UNSUPPORTED' }],
+      },
+    });
+    expect(runBody.state_reason.message).toContain('EFFORT_UNSUPPORTED');
+    expect(runBody.result.code).toBe('invalid_request');
+    expect(runBody.state_reason.code).not.toBe('protocol_violation');
+
+    const diags = runtime.store.db.prepare('SELECT kind, payload FROM diagnostics WHERE run_id=?').all(runId) as { kind: string; payload: string }[];
+    expect(diags).toHaveLength(0);
+
+    const evRes = await fetch(`${baseUrl}/v0/events?since=0`, { headers: hdrs() });
+    const evBody = await evRes.json() as { events: { type: string; run_id: string | null; data: Record<string, unknown> }[] };
+    const runEvents = evBody.events.filter(e => e.run_id === runId);
+    expect(runEvents.some(e => e.type === 'alert' && e.data.kind === 'runner_validate_gap')).toBe(true);
+    expect(runEvents.some(e => e.type === 'run.state_changed' && e.data.to === 'failed' && e.data.reason === 'invalid_request')).toBe(true);
+    expect(runEvents.some(e => e.data.reason === 'protocol_violation')).toBe(false);
+  });
+
+  it.each([
+    {
+      name: 'MODEL_UNKNOWN (-32005)',
+      rpcError: { code: -32005, message: 'rejected', data: { violations: [{ rule: 'MODEL_UNKNOWN', path: 'model.id', message: 'model not in catalog' }] } },
+      expectedCode: 'model_unavailable',
+      expectedCategory: 'capability',
+    },
+    {
+      name: 'internal_error (-32603)',
+      rpcError: { code: -32603, message: 'bridge failed to prepare native launch' },
+      expectedCode: 'runner_internal',
+      expectedCategory: 'runner',
+    },
+  ])('maps endpoint run.start JSON-RPC error $name to terminal bridge error $expectedCode', async ({ rpcError, expectedCode, expectedCategory }) => {
+    const runId = await createRun();
+    const stubScript = `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocol_version: '0.2', runner: { id: 'stub' }, extensions: [] } }) + '\\n');
+        else if (msg.method === 'capabilities') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { features: { cancel: { control_message: false, grace_s: 5 } } } }) + '\\n');
+        else if (msg.method === 'run.start') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: ${JSON.stringify(rpcError)} }) + '\\n');
+      });
+      rl.on('close', () => process.exit(0));
+    `;
+    const stubPath = join(root, `stub-${expectedCode}.cjs`);
+    writeFileSync(stubPath, stubScript);
+
+    const origLaunch = runtime.host.launch.bind(runtime.host);
+    runtime.host.launch = req => origLaunch({ ...req, command: [process.execPath, stubPath] });
+
+    runtime.start(runId);
+    await waitTerminal(runId);
+
+    const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+    const runBody = await runRes.json() as {
+      state: string;
+      state_reason: { code: string; category: string; source: string };
+      result: { code: string };
+    };
+    expect(runBody.state).toBe('failed');
+    expect(runBody.state_reason).toMatchObject({
+      code: expectedCode,
+      category: expectedCategory,
+      source: 'runner',
+    });
+    expect(runBody.result.code).toBe(expectedCode);
+    expect(runtime.store.get(runId).protocolViolation).toBeNull();
+  });
+});
