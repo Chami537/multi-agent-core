@@ -1,7 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApiServer, defaultFakeCapabilities, type ApiServer } from '../../dist/api/index.js';
 import { Runtime } from '../../dist/core/runtime.js';
@@ -544,4 +544,101 @@ printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"
     expect(git(repo, 'status', '--porcelain')).toBe('?? dirty-untracked.txt');
     expect(git(repo, 'symbolic-ref', '--short', 'HEAD')).toBe('main');
   });
+
+  it('fails tools/live/dispatch-loop.mjs when offline CLI stand-ins omit usage receipts and passes when exact receipts are reported (P32-R03)', () => {
+    const localRoot = mkdtempSync(join(tmpdir(), 'mac-p32-r03-'));
+    try {
+      const fakeHome = join(localRoot, 'home');
+      mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+      mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+      const catalogPath = resolve('tests/conformance/fixtures/codex/catalog.account.json');
+
+      const writeCliStandIn = (name, runnerKind, includeUsage) => {
+        const binPath = join(localRoot, name);
+        const codexTurnDone = includeUsage
+          ? `{ type: 'turn.completed', usage: { input_tokens: 20, cached_input_tokens: 0, output_tokens: 8 } }`
+          : `{ type: 'turn.completed' }`;
+        const claudeResult = includeUsage
+          ? `{ type: 'result', subtype: 'success', is_error: false, result: 'done', num_turns: 1, total_cost_usd: 0.001, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, model_usage_since_last_result: { 'claude-haiku-5-5': { inputTokens: 10, outputTokens: 5, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.001 } } }`
+          : `{ type: 'result', subtype: 'success', is_error: false, result: 'done', num_turns: 1 }`;
+        const body = `#!${process.execPath}
+import { readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+const a = process.argv.slice(2);
+const say = x => console.log(typeof x === 'string' ? x : JSON.stringify(x));
+if (a.includes('--version')) { say(${JSON.stringify(runnerKind)} === 'codex' ? 'codex-cli 0.162.1' : '2.1.310 (Claude Code)'); process.exit(0); }
+if (a[0] === 'auth') { say({ loggedIn: true, authMethod: 'oauth_token', apiProvider: 'firstParty' }); process.exit(0); }
+if (a[0] === 'login') { console.error('Logged in using ChatGPT'); process.exit(0); }
+if (a[0] === 'debug') { process.stdout.write(readFileSync(${JSON.stringify(catalogPath)})); process.exit(0); }
+let p = '';
+for await (const c of process.stdin) p += c;
+const m = p.match(/Create a file named \`([^\`]+)\`[^]*?containing exactly \`([^\`]+)\`/);
+if (!m) throw new Error('missing prompt target');
+writeFileSync(m[1], m[2]);
+if (${JSON.stringify(runnerKind)} === 'codex') {
+  say({ type: 'thread.started', thread_id: randomUUID() });
+  say({ type: 'turn.started' });
+  say({ type: 'item.completed', item: { id: 'a', type: 'agent_message', text: 'done' } });
+  say(${codexTurnDone});
+} else {
+  say(${claudeResult});
+}
+`;
+        writeFileSync(binPath, body, { mode: 0o700 });
+        return binPath;
+      };
+
+      const scriptPath = resolve('tools/live/dispatch-loop.mjs');
+      const noUsageOut = join(localRoot, 'out-no-usage');
+      const noUsageRes = spawnSync(process.execPath, [scriptPath, '--out', noUsageOut, '--runs', 'claude,codex,claude', '--concurrency', '1'], {
+        encoding: 'utf8',
+        timeout: 25_000,
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          MAC_CLAUDE_BIN: writeCliStandIn('offline-claude-no-usage', 'claude', false),
+          MAC_CODEX_BIN: writeCliStandIn('offline-codex-no-usage', 'codex', false),
+        },
+      });
+      expect(noUsageRes.status).toBe(2);
+      const noUsageEvidence = JSON.parse(readFileSync(join(noUsageOut, 'evidence.json'), 'utf8')) as {
+        runs: Array<{ state: string; usage_ok: boolean; usage: { completeness: string; input_tokens: number | null; output_tokens: number | null } }>;
+      };
+      expect(noUsageEvidence.runs).toHaveLength(3);
+      for (const r of noUsageEvidence.runs) {
+        expect(r.state).toBe('done');
+        expect(r.usage_ok).toBe(false);
+        expect(r.usage.completeness).not.toBe('exact');
+        expect(r.usage.input_tokens).toBeNull();
+        expect(r.usage.output_tokens).toBeNull();
+      }
+
+      const withUsageOut = join(localRoot, 'out-with-usage');
+      const withUsageRes = spawnSync(process.execPath, [scriptPath, '--out', withUsageOut, '--runs', 'claude,codex,claude', '--concurrency', '1'], {
+        encoding: 'utf8',
+        timeout: 25_000,
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          MAC_CLAUDE_BIN: writeCliStandIn('offline-claude-with-usage', 'claude', true),
+          MAC_CODEX_BIN: writeCliStandIn('offline-codex-with-usage', 'codex', true),
+        },
+      });
+      expect(withUsageRes.status).toBe(0);
+      const withUsageEvidence = JSON.parse(readFileSync(join(withUsageOut, 'evidence.json'), 'utf8')) as {
+        runs: Array<{ state: string; usage_ok: boolean; usage: { completeness: string; source: string; input_tokens: number; output_tokens: number } }>;
+      };
+      expect(withUsageEvidence.runs).toHaveLength(3);
+      for (const r of withUsageEvidence.runs) {
+        expect(r.state).toBe('done');
+        expect(r.usage_ok).toBe(true);
+        expect(r.usage.completeness).toBe('exact');
+        expect(r.usage.source).toBe('runner_final');
+        expect(r.usage.input_tokens).toBeGreaterThan(0);
+        expect(r.usage.output_tokens).toBeGreaterThan(0);
+      }
+    } finally {
+      rmSync(localRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -56,6 +56,18 @@ const runnerSpecs = {
 const record = { started_at: new Date().toISOString(), dist, out, run_plan: runPlan, account_concurrency: accountConcurrency, host_config: {}, runs: [] };
 const save = () => writeFileSync(join(out, 'evidence.json'), `${JSON.stringify(record, null, 2)}\n`);
 const log = (...parts) => console.log(`[${new Date().toISOString()}]`, ...parts);
+const hasCompleteUsageReceipt = usage => (
+  usage !== null
+  && typeof usage === 'object'
+  && usage.completeness === 'exact'
+  && usage.source === 'runner_final'
+  && typeof usage.input_tokens === 'number'
+  && Number.isFinite(usage.input_tokens)
+  && usage.input_tokens >= 0
+  && typeof usage.output_tokens === 'number'
+  && Number.isFinite(usage.output_tokens)
+  && usage.output_tokens >= 0
+);
 
 async function control(runner, hostConfig) {
   const endpoint = resolveEndpoint(runner, `${runner}-live`, hostConfig);
@@ -323,6 +335,8 @@ try {
     } catch {
       committedFile = null;
     }
+    const usage = resultObj?.usage ?? runObj.usage;
+    const usageOk = hasCompleteUsageReceipt(usage);
     const item = {
       index: s.index,
       runner: s.runner,
@@ -332,7 +346,8 @@ try {
       state_reason: runObj.state_reason,
       model: runObj.model,
       reasoning_effort: runObj.reasoning_effort,
-      usage: resultObj?.usage ?? runObj.usage,
+      usage,
+      usage_ok: usageOk,
       preservation: resultObj?.preservation ?? null,
       head_sha: resultObj?.head_sha ?? null,
       branch: branchRef,
@@ -341,7 +356,10 @@ try {
     };
     record.runs.push(item);
     log(s.runner, s.run_id, '->', item.state, 'usage:', JSON.stringify(item.usage), 'head:', item.head_sha);
-    if (item.state !== 'done' || item.preservation?.state !== 'ok' || !item.head_sha || committedFile === null) {
+    if (!usageOk) {
+      log(s.runner, s.run_id, 'FAIL: missing or incomplete usage receipt');
+    }
+    if (item.state !== 'done' || item.preservation?.state !== 'ok' || !item.head_sha || committedFile === null || !usageOk) {
       failures++;
     }
   }
