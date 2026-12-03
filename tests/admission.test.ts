@@ -457,4 +457,113 @@ describe('Core Runner Admission Registry', () => {
       reopened.close();
     }
   });
+
+  it('tracks dynamic import() with options, template expressions, and multi-line imports, and rejects unresolvable dynamic imports (P33-F02)', () => {
+    const setupIsolated = (name: string, bridgePrefix: string) => {
+      const tmpDist = makeTmpDir(`mac-dyn-${name}-`);
+      cpSync(resolve('dist'), tmpDist, { recursive: true });
+      const runnersDir = join(tmpDist, 'runners');
+      const bridgeFile = join(runnersDir, 'claude.js');
+      const extraFile = join(runnersDir, 'closure-extra.js');
+      const nestedFile = join(runnersDir, 'closure-nested.js');
+      writeFileSync(extraFile, 'export const version = 1;\n');
+      writeFileSync(nestedFile, 'export const nested = 1;\n');
+      writeFileSync(bridgeFile, `${bridgePrefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+      const shaBefore = computeBridgeArtifactSha256('claude', undefined, runnersDir);
+      const reportPath = join(tmpDist, 'report.json');
+      const report = {
+        schema: 'mac.conformance-report/0.2',
+        suite: 'mac.runner',
+        suite_version: '0.2.0',
+        protocol_version: '0.2',
+        subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: shaBefore },
+        profiles: [
+          { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+          { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+        ],
+        cases: [],
+        result: 'pass',
+        finished_at: '2026-12-03T00:00:00.000Z',
+      };
+      writeFileSync(reportPath, JSON.stringify(report));
+      const record = admissionFromConformanceReport(report, { reportPath, runnersDir });
+      expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir }).ok).toBe(true);
+      return { runnersDir, extraFile, nestedFile, shaBefore, record };
+    };
+
+    // 1) Control: plain literal dynamic import
+    // 2) Second-argument dynamic import: import('./closure-extra.js', {}) and import attributes
+    // 3) Template expression dynamic import: `${await import('./closure-extra.js')}`
+    // 4) No-substitution template literal dynamic import: import(`./closure-extra.js`, {})
+    // 5) Export object literal containing dynamic import & multiline named import
+    for (const [label, prefix] of [
+      ['literal-control', "await import('./closure-extra.js');"],
+      ['import-options', "await import('./closure-extra.js', {});"],
+      ['import-with-attrs', "await import('./closure-extra.js', { with: { type: 'javascript' } });"],
+      ['template-expression', "const _probe = `${await import('./closure-extra.js')}`;"],
+      ['template-literal-with-options', 'await import(`./closure-extra.js`, {});'],
+      ['export-object-dynamic', "export const _dynObj = { load: () => import('./closure-extra.js', {}) };"],
+      ['multiline-import', "import {\n  version\n}\nfrom './closure-extra.js';\nvoid version;"],
+    ] as const) {
+      const { runnersDir, extraFile, shaBefore, record } = setupIsolated(label, prefix);
+      writeFileSync(extraFile, 'export const version = 2;\n');
+      const shaAfter = computeBridgeArtifactSha256('claude', undefined, runnersDir);
+      expect(shaAfter, `${label}: artifact hash must change`).not.toBe(shaBefore);
+      expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir }), `${label}: verify must reject`).toMatchObject({
+        ok: false,
+        code: 'runner_admission_hash_mismatch',
+        reason: 'artifact_changed',
+      });
+    }
+
+    // Nested dynamic import in second argument is also tracked
+    const nestedCase = setupIsolated('nested-options', "await import('./closure-extra.js', { dep: await import('./closure-nested.js') });");
+    writeFileSync(nestedCase.nestedFile, 'export const nested = 2;\n');
+    expect(computeBridgeArtifactSha256('claude', undefined, nestedCase.runnersDir)).not.toBe(nestedCase.shaBefore);
+    expect(verifyRunnerAdmission({
+      runner: 'claude',
+      record: nestedCase.record,
+      runnersDir: nestedCase.runnersDir,
+    })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'artifact_changed',
+    });
+
+    // Unresolvable/computed dynamic imports must NOT silently pass
+    for (const [label, prefix] of [
+      ['computed-concat', "await import('./closure-' + 'extra.js');"],
+      ['template-interp-spec', "const name = 'extra'; await import(`./closure-${name}.js`);"],
+      ['variable-spec', "const p = './closure-extra.js'; await import(p);"],
+      ['node-module-create-require', "import { createRequire } from 'node:module'; const req = createRequire(import.meta.url); req('./closure-extra.js');"],
+      ['builtin-module-loader', "const m = process.getBuiltinModule('node:module'); void m;"],
+    ] as const) {
+      const tmpDist = makeTmpDir(`mac-unres-${label}-`);
+      cpSync(resolve('dist'), tmpDist, { recursive: true });
+      const runnersDir = join(tmpDist, 'runners');
+      const bridgeFile = join(runnersDir, 'claude.js');
+      writeFileSync(join(runnersDir, 'closure-extra.js'), 'export const version = 1;\n');
+      writeFileSync(bridgeFile, `${prefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+      expect(() => computeBridgeArtifactSha256('claude', undefined, runnersDir), `${label}: hash must throw`)
+        .toThrow('artifact_boundary_invalid');
+
+      const base = admissionFromCertificationDoc('claude');
+      expect(verifyRunnerAdmission({ runner: 'claude', record: base, runnersDir }), `${label}: verify must reject`).toMatchObject({
+        ok: false,
+        code: 'runner_admission_hash_mismatch',
+        reason: 'artifact_boundary_invalid',
+      });
+    }
+
+    // String/template/comment decoys must not trigger false positives
+    const decoyCase = setupIsolated(
+      'decoy',
+      'const a = "import(\'./nonexistent.js\')"; const b = `await import(unknownVar)`; // import(other)\n',
+    );
+    expect(verifyRunnerAdmission({
+      runner: 'claude',
+      record: decoyCase.record,
+      runnersDir: decoyCase.runnersDir,
+    }).ok).toBe(true);
+  });
 });

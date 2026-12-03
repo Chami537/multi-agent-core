@@ -427,110 +427,30 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
     }
   });
 
-  it.each([
-    { kind: 'missing', expectedReason: 'conformance_report_missing', expectedCodeRe: /runner_unadmitted/ },
-    { kind: 'forged', expectedReason: 'artifact_changed', expectedCodeRe: /runner_admission_hash_mismatch/ },
-    { kind: 'expired', expectedReason: 'admission_expired', expectedCodeRe: /runner_admission_expired/ },
-    { kind: 'tampered', expectedReason: 'artifact_changed', expectedCodeRe: /runner_admission_hash_mismatch/ },
-    { kind: 'report-no-path', expectedReason: 'conformance_report_missing', expectedCodeRe: /runner_unadmitted/ },
-    { kind: 'report-failed', expectedReason: 'report_failed', expectedCodeRe: /runner_admission_report_failed/ },
-    { kind: 'report-wrong-subject', expectedReason: 'report_identity_mismatch', expectedCodeRe: /runner_admission_identity_mismatch/ },
-    { kind: 'artifact-unrelated', expectedReason: 'artifact_boundary_invalid', expectedCodeRe: /runner_admission_hash_mismatch/ },
-  ] as const)('rejects $kind across all 11 Runtime and HTTP entrypoints (matrix + bypass probes)', async ({ kind, expectedReason, expectedCodeRe }) => {
-    const caseRoot = join(root, `matrix-${kind}`);
-    const ws = join(caseRoot, 'repo');
-    const home = join(caseRoot, 'home');
-    const tmpDist = join(caseRoot, 'dist');
-    const unrelatedDir = join(caseRoot, 'unrelated');
-    mkdirSync(ws, { recursive: true });
-    mkdirSync(home, { recursive: true });
-    mkdirSync(unrelatedDir, { recursive: true });
-    writeFileSync(join(unrelatedDir, 'README'), 'not an executable bridge\n');
-
-    git(ws, 'init', '-q', '-b', 'main');
-    git(ws, 'config', 'user.email', 'probe@example.invalid');
-    git(ws, 'config', 'user.name', 'Probe');
-    writeFileSync(join(ws, 'README.md'), 'x\n');
-    git(ws, 'add', '.');
-    git(ws, 'commit', '-q', '-m', 'init');
-
-    cpSync(resolve('dist'), tmpDist, { recursive: true });
-    symlinkSync(resolve('src'), join(caseRoot, 'src'));
-    symlinkSync(resolve('docs'), join(caseRoot, 'docs'));
-    writeFileSync(join(caseRoot, 'package.json'), '{"type":"module"}');
-
+  async function verifyRejectionAcross11Entrypoints(params: {
+    caseRoot: string;
+    ws: string;
+    home: string;
+    tmpDist: string;
+    keyPrefix: string;
+    expectedReason: string;
+    expectedCodeRe: RegExp;
+    baseRec: import('../../dist/core/admission.js').AdmissionRecord;
+    invalidateCore: (r: Runtime) => void;
+    beforeSeedApi?: () => void;
+    invalidateApi: (r: Runtime) => void;
+  }): Promise<void> {
+    const {
+      caseRoot, ws, home, tmpDist, keyPrefix, expectedReason, expectedCodeRe,
+      baseRec, invalidateCore, beforeSeedApi, invalidateApi,
+    } = params;
     const stub = join(caseRoot, 'native');
     writeFileSync(stub, '#!/bin/sh\nif [ "$1" = --version ]; then echo 2.1.310; exit 0; fi\necho \'{"type":"result"}\'\n', { mode: 0o755 });
     const hostConfig = { claude: { nativeBin: stub, accounts: { 'claude-live': home } } };
     const preserve = async () => ({ state: 'saved' as const, kind: 'final' as const, sha: git(ws, 'rev-parse', 'HEAD'), error: null });
 
-    const tmpAdm = await import(pathToFileURL(join(tmpDist, 'core/admission.js')).href) as typeof import('../../dist/core/admission.js');
     const tmpRtMod = await import(pathToFileURL(join(tmpDist, 'core/runtime.js')).href) as typeof import('../../dist/core/runtime.js');
     const tmpApiMod = await import(pathToFileURL(join(tmpDist, 'api/index.js')).href) as typeof import('../../dist/api/index.js');
-
-    const validArtifactSha = tmpAdm.computeBridgeArtifactSha256('claude');
-    const validReportObj = {
-      schema: 'mac.conformance-report/0.2',
-      suite: 'mac.runner',
-      suite_version: '0.2.0',
-      protocol_version: '0.2',
-      subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: validArtifactSha },
-      profiles: [
-        { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
-        { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
-      ],
-      cases: [],
-      result: 'pass',
-      finished_at: '2026-12-03T00:00:00.000Z',
-    };
-    const validReportPath = join(caseRoot, 'valid-report.json');
-    writeFileSync(validReportPath, JSON.stringify(validReportObj));
-    const baseRec = tmpAdm.admissionFromConformanceReport(validReportObj, { reportPath: validReportPath });
-
-    const invalidate = (r: Runtime, mutateDisk: boolean) => {
-      if (kind === 'missing') {
-        r.removeAdmission('claude');
-        return;
-      }
-      if (kind === 'forged') {
-        r.registerAdmission({ ...baseRec, artifact_sha256: 'f'.repeat(64) });
-        return;
-      }
-      if (kind === 'expired') {
-        r.registerAdmission({ ...baseRec, expires_at: '2000-01-01T00:00:00.000Z' });
-        return;
-      }
-      if (kind === 'tampered') {
-        r.registerAdmission(baseRec);
-        if (mutateDisk) {
-          const typesFile = join(tmpDist, 'core/types.js');
-          writeFileSync(typesFile, `${readFileSync(typesFile, 'utf8')}\n// matrix tamper\n`);
-        }
-        return;
-      }
-      if (kind === 'report-no-path') {
-        r.registerAdmission({ ...baseRec, report_path: null, report_sha256: 'e'.repeat(64) });
-        return;
-      }
-      if (kind === 'report-failed') {
-        const failPath = join(caseRoot, 'failed-report.json');
-        writeFileSync(failPath, JSON.stringify({ ...validReportObj, result: 'fail' }));
-        r.registerAdmission({ ...baseRec, report_path: failPath, report_sha256: tmpAdm.sha256File(failPath) });
-        return;
-      }
-      if (kind === 'report-wrong-subject') {
-        const wrongPath = join(caseRoot, 'wrong-subject.json');
-        writeFileSync(wrongPath, JSON.stringify({
-          ...validReportObj,
-          subject: { ...validReportObj.subject, runner_id: 'other' },
-        }));
-        r.registerAdmission({ ...baseRec, report_path: wrongPath, report_sha256: tmpAdm.sha256File(wrongPath) });
-        return;
-      }
-      if (kind === 'artifact-unrelated') {
-        r.registerAdmission({ ...baseRec, artifact_path: unrelatedDir });
-      }
-    };
 
     const policy = testPolicy();
     policy.classes.forEach(c => {
@@ -553,7 +473,7 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
       coreRt.registerAdmission(baseRec);
       const pending1 = coreRt.create(rtOpts);
       const pending2 = coreRt.create(rtOpts);
-      invalidate(coreRt, true);
+      invalidateCore(coreRt);
 
       // 1. Runtime.create & 2. Runtime.start
       expect(() => coreRt!.create(rtOpts)).toThrow(expectedCodeRe);
@@ -573,11 +493,7 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
       expect(dispatched.segment).toBe(0);
       expect(dispatched.reasonDetail?.reason).toMatch(expectedCodeRe);
 
-      // Restore tmpDist/core/types.js before seeding API fixture if needed
-      if (kind === 'tampered') {
-        cpSync(resolve('dist/core/types.js'), join(tmpDist, 'core/types.js'));
-      }
-
+      beforeSeedApi?.();
       apiRt = new tmpRtMod.Runtime({
         root: join(caseRoot, 'api'),
         preserve,
@@ -607,7 +523,7 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
             Authorization: 'Bearer p',
             'Supervisor-Protocol': '0.3',
             'Content-Type': 'application/json',
-            'Idempotency-Key': `m-${kind}-${++seq}`,
+            'Idempotency-Key': `${keyPrefix}-${++seq}`,
             ...extra,
           },
           ...(body ? { body: JSON.stringify(body) } : {}),
@@ -635,7 +551,7 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
         apiRt!.store.put(r);
       });
 
-      invalidate(apiRt, true);
+      invalidateApi(apiRt);
 
       // 4. HTTP.capabilities
       const capRes = await req('capabilities');
@@ -687,5 +603,199 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
       apiRt?.close();
       coreRt?.close();
     }
+  }
+
+  function setupIsolatedCase(prefix: string) {
+    const caseRoot = join(root, prefix);
+    const ws = join(caseRoot, 'repo');
+    const home = join(caseRoot, 'home');
+    const tmpDist = join(caseRoot, 'dist');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(home, { recursive: true });
+
+    git(ws, 'init', '-q', '-b', 'main');
+    git(ws, 'config', 'user.email', 'probe@example.invalid');
+    git(ws, 'config', 'user.name', 'Probe');
+    writeFileSync(join(ws, 'README.md'), 'x\n');
+    git(ws, 'add', '.');
+    git(ws, 'commit', '-q', '-m', 'init');
+
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    symlinkSync(resolve('src'), join(caseRoot, 'src'));
+    symlinkSync(resolve('docs'), join(caseRoot, 'docs'));
+    writeFileSync(join(caseRoot, 'package.json'), '{"type":"module"}');
+    return { caseRoot, ws, home, tmpDist };
+  }
+
+  it.each([
+    { kind: 'missing', expectedReason: 'conformance_report_missing', expectedCodeRe: /runner_unadmitted/ },
+    { kind: 'forged', expectedReason: 'artifact_changed', expectedCodeRe: /runner_admission_hash_mismatch/ },
+    { kind: 'expired', expectedReason: 'admission_expired', expectedCodeRe: /runner_admission_expired/ },
+    { kind: 'tampered', expectedReason: 'artifact_changed', expectedCodeRe: /runner_admission_hash_mismatch/ },
+    { kind: 'report-no-path', expectedReason: 'conformance_report_missing', expectedCodeRe: /runner_unadmitted/ },
+    { kind: 'report-failed', expectedReason: 'report_failed', expectedCodeRe: /runner_admission_report_failed/ },
+    { kind: 'report-wrong-subject', expectedReason: 'report_identity_mismatch', expectedCodeRe: /runner_admission_identity_mismatch/ },
+    { kind: 'artifact-unrelated', expectedReason: 'artifact_boundary_invalid', expectedCodeRe: /runner_admission_hash_mismatch/ },
+  ] as const)('rejects $kind across all 11 Runtime and HTTP entrypoints (matrix + bypass probes)', async ({ kind, expectedReason, expectedCodeRe }) => {
+    const { caseRoot, ws, home, tmpDist } = setupIsolatedCase(`matrix-${kind}`);
+    const unrelatedDir = join(caseRoot, 'unrelated');
+    mkdirSync(unrelatedDir, { recursive: true });
+    writeFileSync(join(unrelatedDir, 'README'), 'not an executable bridge\n');
+
+    const tmpAdm = await import(pathToFileURL(join(tmpDist, 'core/admission.js')).href) as typeof import('../../dist/core/admission.js');
+    const validArtifactSha = tmpAdm.computeBridgeArtifactSha256('claude');
+    const validReportObj = {
+      schema: 'mac.conformance-report/0.2',
+      suite: 'mac.runner',
+      suite_version: '0.2.0',
+      protocol_version: '0.2',
+      subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: validArtifactSha },
+      profiles: [
+        { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+        { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+      ],
+      cases: [],
+      result: 'pass',
+      finished_at: '2026-12-03T00:00:00.000Z',
+    };
+    const validReportPath = join(caseRoot, 'valid-report.json');
+    writeFileSync(validReportPath, JSON.stringify(validReportObj));
+    const baseRec = tmpAdm.admissionFromConformanceReport(validReportObj, { reportPath: validReportPath });
+
+    const invalidate = (r: Runtime) => {
+      if (kind === 'missing') {
+        r.removeAdmission('claude');
+      } else if (kind === 'forged') {
+        r.registerAdmission({ ...baseRec, artifact_sha256: 'f'.repeat(64) });
+      } else if (kind === 'expired') {
+        r.registerAdmission({ ...baseRec, expires_at: '2000-01-01T00:00:00.000Z' });
+      } else if (kind === 'tampered') {
+        r.registerAdmission(baseRec);
+        const typesFile = join(tmpDist, 'core/types.js');
+        writeFileSync(typesFile, `${readFileSync(typesFile, 'utf8')}\n// matrix tamper\n`);
+      } else if (kind === 'report-no-path') {
+        r.registerAdmission({ ...baseRec, report_path: null, report_sha256: 'e'.repeat(64) });
+      } else if (kind === 'report-failed') {
+        const failPath = join(caseRoot, 'failed-report.json');
+        writeFileSync(failPath, JSON.stringify({ ...validReportObj, result: 'fail' }));
+        r.registerAdmission({ ...baseRec, report_path: failPath, report_sha256: tmpAdm.sha256File(failPath) });
+      } else if (kind === 'report-wrong-subject') {
+        const wrongPath = join(caseRoot, 'wrong-subject.json');
+        writeFileSync(wrongPath, JSON.stringify({
+          ...validReportObj,
+          subject: { ...validReportObj.subject, runner_id: 'other' },
+        }));
+        r.registerAdmission({ ...baseRec, report_path: wrongPath, report_sha256: tmpAdm.sha256File(wrongPath) });
+      } else if (kind === 'artifact-unrelated') {
+        r.registerAdmission({ ...baseRec, artifact_path: unrelatedDir });
+      }
+    };
+
+    await verifyRejectionAcross11Entrypoints({
+      caseRoot,
+      ws,
+      home,
+      tmpDist,
+      keyPrefix: `m-${kind}`,
+      expectedReason,
+      expectedCodeRe,
+      baseRec,
+      invalidateCore: invalidate,
+      beforeSeedApi: kind === 'tampered'
+        ? () => cpSync(resolve('dist/core/types.js'), join(tmpDist, 'core/types.js'))
+        : undefined,
+      invalidateApi: invalidate,
+    });
+  });
+
+  it.each([
+    {
+      kind: 'closure-literal-control',
+      prefix: "await import('./closure-extra.js');\n",
+      computedUnresolvable: false,
+      expectedReason: 'artifact_changed',
+      expectedCodeRe: /runner_admission_hash_mismatch/,
+    },
+    {
+      kind: 'closure-import-options',
+      prefix: "await import('./closure-extra.js', {});\n",
+      computedUnresolvable: false,
+      expectedReason: 'artifact_changed',
+      expectedCodeRe: /runner_admission_hash_mismatch/,
+    },
+    {
+      kind: 'closure-template-expr',
+      prefix: "const _probe = `${await import('./closure-extra.js')}`;\n",
+      computedUnresolvable: false,
+      expectedReason: 'artifact_changed',
+      expectedCodeRe: /runner_admission_hash_mismatch/,
+    },
+    {
+      kind: 'closure-computed-spec',
+      prefix: "await import('./closure-' + 'extra.js');\n",
+      computedUnresolvable: true,
+      expectedReason: 'artifact_boundary_invalid',
+      expectedCodeRe: /runner_admission_hash_mismatch/,
+    },
+  ] as const)('rejects $kind across Runtime and HTTP entrypoints when dynamically imported module changes or cannot be resolved', async ({ kind, prefix, computedUnresolvable, expectedReason, expectedCodeRe }) => {
+    const { caseRoot, ws, home, tmpDist } = setupIsolatedCase(`dyn-${kind}`);
+    const extraPath = join(tmpDist, 'runners/closure-extra.js');
+    const bridgePath = join(tmpDist, 'runners/claude.js');
+    writeFileSync(extraPath, 'export const version = 1;\n');
+    const originalBridge = readFileSync(bridgePath, 'utf8');
+
+    const tmpAdm = await import(pathToFileURL(join(tmpDist, 'core/admission.js')).href) as typeof import('../../dist/core/admission.js');
+    if (computedUnresolvable) {
+      writeFileSync(bridgePath, `${prefix}${originalBridge}`);
+      expect(() => tmpAdm.computeBridgeArtifactSha256('claude')).toThrow('artifact_boundary_invalid');
+      writeFileSync(bridgePath, originalBridge);
+    } else {
+      writeFileSync(bridgePath, `${prefix}${originalBridge}`);
+    }
+
+    const artifactShaBefore = tmpAdm.computeBridgeArtifactSha256('claude');
+    const validReportObj = {
+      schema: 'mac.conformance-report/0.2',
+      suite: 'mac.runner',
+      suite_version: '0.2.0',
+      protocol_version: '0.2',
+      subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: artifactShaBefore },
+      profiles: [
+        { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+        { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+      ],
+      cases: [],
+      result: 'pass',
+      finished_at: '2026-12-03T00:00:00.000Z',
+    };
+    const reportPath = join(caseRoot, 'report.json');
+    writeFileSync(reportPath, JSON.stringify(validReportObj));
+    const baseRec = tmpAdm.admissionFromConformanceReport(validReportObj, { reportPath });
+
+    const mutateAfterAdmission = () => {
+      if (computedUnresolvable) {
+        writeFileSync(bridgePath, `${prefix}${originalBridge}`);
+      } else {
+        writeFileSync(extraPath, 'export const version = 2;\n');
+        expect(tmpAdm.computeBridgeArtifactSha256('claude')).not.toBe(artifactShaBefore);
+      }
+    };
+
+    await verifyRejectionAcross11Entrypoints({
+      caseRoot,
+      ws,
+      home,
+      tmpDist,
+      keyPrefix: `dyn-${kind}`,
+      expectedReason,
+      expectedCodeRe,
+      baseRec,
+      invalidateCore: () => mutateAfterAdmission(),
+      beforeSeedApi: () => {
+        if (computedUnresolvable) writeFileSync(bridgePath, originalBridge);
+        else writeFileSync(extraPath, 'export const version = 1;\n');
+      },
+      invalidateApi: () => mutateAfterAdmission(),
+    });
   });
 });
