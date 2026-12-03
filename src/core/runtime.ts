@@ -56,15 +56,19 @@ export class Runtime {
     for (let i = this.runnerSources.length - 1; i >= 0; i--) { const found = this.runnerSources[i]!.find(c => c.id === id); if (found) return found; }
     throw new Error(`runner_unregistered: runner ${id} has no registered capability entry`);
   }
+  // The account must be one the runner registered: never another account's models and efforts (HTTP: ACCOUNT_UNKNOWN).
+  private accountCapability(runnerCap: RunnerCapability, accountId: string): RunnerCapability['accounts'][number] {
+    const found = runnerCap.accounts.find(a => a.id === accountId);
+    if (!found) throw new Error(`ACCOUNT_UNKNOWN: runner ${runnerCap.id} has no registered account ${accountId}`);
+    return found;
+  }
   private resolveRunnerNativeEffort(runnerId: string, accountId: string, modelId: string, effort: string): string | null {
-    const runnerCap = this.runnerCapability(runnerId);
-    const accountCap = runnerCap.accounts.find(a => a.id === accountId) ?? runnerCap.accounts[0];
-    const modelEntry = accountCap?.models.find(m => m.id === modelId);
+    const modelEntry = this.accountCapability(this.runnerCapability(runnerId), accountId).models.find(m => m.id === modelId);
     return resolveNativeEffort(modelEntry?.efforts, effort);
   }
   // Registration first, then the bridge and its account: nothing here changes the run.
   endpoint(run: Pick<Run, 'runner' | 'account'>): Endpoint {
-    this.runnerCapability(run.runner);
+    this.accountCapability(this.runnerCapability(run.runner), run.account);
     return resolveEndpoint(run.runner, run.account, this.hostConfig);
   }
   private prepareStartHook: ((run: Run, now: number) => { workspace: string; workspaceHead?: string | null } | void) | null = null;
@@ -110,7 +114,9 @@ export class Runtime {
     if (options.role && !['dev', 'design'].includes(options.role)) unsupported(`role:${options.role}`, 'Phase 4');
     const runner = options.runner ?? 'fake';
     const runnerCap = this.runnerCapability(runner);
-    const catalog = (runnerCap.accounts.find(a => a.id === options.account) ?? runnerCap.accounts[0])?.models ?? [];
+    if (options.account !== undefined && !/^[\w-]+$/.test(options.account)) throw new Error('invalid_account');
+    const account = options.account ?? (runner === 'fake' ? 'fake' : runnerCap.accounts[0]?.id ?? 'default');
+    const catalog = this.accountCapability(runnerCap, account).models;
     if (options.model && !catalog.some(m => m.id === options.model)) throw new Error('MODEL_UNAVAILABLE');
     if (!options.model && runner !== 'fake') throw new Error('MODEL_UNAVAILABLE');
     const efforts = effortNames(catalog.find(m => m.id === (options.model ?? 'fake-high'))?.efforts);
@@ -120,14 +126,12 @@ export class Runtime {
     const timeouts: Timeouts = { total_s: null, idle_s: null, waiting_s: null, ...options.timeouts };
     if (Object.entries(timeouts).some(([key, value]) => !['total_s','idle_s','waiting_s'].includes(key) || (value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)))) throw new Error('invalid_timeouts');
     if (options.prompt !== undefined && (typeof options.prompt !== 'string' || Buffer.byteLength(options.prompt) > 900 * 1024)) throw new Error('invalid_prompt');
-    if (options.account !== undefined && !/^[\w-]+$/.test(options.account)) throw new Error('invalid_account');
     if (!existsSync(options.workspace) || !statSync(options.workspace).isDirectory()) throw new Error('invalid_workspace');
     const id = options.id ?? `run_${randomUUID()}`;
     if (!/^[\w-]+$/.test(id)) throw new Error('invalid_run_id');
     if (this.store.db.prepare('SELECT id FROM runs WHERE id=?').get(id)) throw new Error('run_exists');
     const runDir = join(this.root, 'runs', id);
     mkdirSync(runDir, { recursive: true, mode: 0o700 });
-    const account = options.account ?? (runner === 'fake' ? 'fake' : runnerCap.accounts[0]?.id ?? 'default');
     const model = options.model ?? 'fake-high';
     const reasoningEffort = options.reasoningEffort ?? 'default';
     const resolvedNativeEffort = this.resolveRunnerNativeEffort(runner, account, model, reasoningEffort);

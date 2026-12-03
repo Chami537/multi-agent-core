@@ -12,10 +12,11 @@
 - 错误不回退 fake：
   - `runner_unknown`：没有这个 runner 的桥（或 `dist/runners/<runner>.js` 不存在）。
   - `runner_unregistered`：有桥，但没有登记能力条目。
+  - `ACCOUNT_UNKNOWN`：run 的账号不在该 runner 登记的账号里（与 HTTP 的 `ACCOUNT_UNKNOWN` 同口径；不借用其他账号的模型/强度条目）。
   - `account_unconfigured`：真桥的 run 账号没有配置账号目录。
   - `account_home_missing`：配置的账号目录不存在。
 
-  `Runtime.create` 在建单时检查前两类；`Runtime.start` 在改动任何状态之前检查全部四类，失败时 run 保持原状态。
+  `Runtime.create` 在建单时检查前三类；`Runtime.start` 在改动任何状态之前检查全部五类，失败时 run 保持原状态。
   经 HTTP API 建的 run，runner 已由 A1 校验（`RUNNER_UNKNOWN`），其余在 `start` 时报出。
 
 ## 配置来源

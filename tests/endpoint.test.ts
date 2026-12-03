@@ -129,6 +129,23 @@ describe('native endpoint errors', () => {
     expect(() => gone.start(other.id)).toThrow(/^account_home_missing/);
   });
 
+  it('an account the runner did not register is refused at create and at start, even with an account home configured', () => {
+    const cap = entry('claude');
+    // A second registered account with its own catalog: an unregistered id must not borrow either one.
+    cap.accounts.push({ ...structuredClone(cap.accounts[0]!), id: 'claude-b' });
+    const rt = makeRuntime({ runners: [...defaultFakeCapabilities(), cap], hostConfig: { claude: { accounts: { 'claude-a': temp(), 'claude-b': temp(), unregistered: temp() } } } });
+    const launches = capture(rt);
+    expect(() => rt.create({ runner: 'claude', account: 'unregistered', model: 'claude-m', workspace: workspace(rt) }))
+      .toThrow(/^ACCOUNT_UNKNOWN: runner claude has no registered account unregistered/);
+    expect(() => rt.create({ account: 'unregistered', workspace: workspace(rt) })).toThrow(/^ACCOUNT_UNKNOWN: runner fake/);
+    expect(rt.store.list()).toHaveLength(0);
+    const run = rt.create({ runner: 'claude', account: 'claude-b', model: 'claude-m', reasoningEffort: 'low', workspace: workspace(rt) });
+    cap.accounts.pop();
+    expect(() => rt.start(run.id)).toThrow(/^ACCOUNT_UNKNOWN: runner claude has no registered account claude-b/);
+    expect(launches).toHaveLength(0);
+    expect(rt.store.get(run.id)).toMatchObject({ state: 'queued', segment: 0, intent: null, version: run.version });
+  });
+
   it('rejects malformed host configuration and loads MAC_HOST_CONFIG', () => {
     for (const bad of [null, [], { nope: {} }, { codex: { home: '/x' } }, { codex: { nativeBin: 'codex' } }, { codex: { accounts: { a: 'rel' } } },
       { fake: { nativeBin: '/bin/fake' } }, { sim: { bridge: 'nope' } }]) expect(() => parseHostConfig(bad)).toThrow(/^host_config_invalid/);
