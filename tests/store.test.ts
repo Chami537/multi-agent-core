@@ -117,13 +117,27 @@ describe('SQLite event transaction and NDJSON recovery',()=>{
       expect(store.get(r.id).protocolViolation).toBeNull();
       expect(store.get(r.id).candidate?.data.error?.code).toBe('model_unavailable');
     }
-    // -32602 invalid_params -> invalid_request
+    // -32602 invalid_params -> invalid_request + runner_validate_gap
     {
       const {store,r,path}=fixture();
       writeFileSync(path,JSON.stringify({jsonrpc:'2.0',id:3,error:{code:-32602,message:'invalid start'}})+'\n');
       ingest(store,r.id,path);
       expect(store.get(r.id).protocolViolation).toBeNull();
       expect(store.get(r.id).candidate?.data.error?.code).toBe('invalid_request');
+      const alerts=store.eventsSince(0,1000).events.filter(e=>e.type==='alert' && e.run_id===r.id);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.data.kind).toBe('runner_validate_gap');
+    }
+    // -32006 conformance_disabled -> invalid_request + runner_validate_gap
+    {
+      const {store,r,path}=fixture();
+      writeFileSync(path,JSON.stringify({jsonrpc:'2.0',id:3,error:{code:-32006,message:'conformance disabled'}})+'\n');
+      ingest(store,r.id,path);
+      expect(store.get(r.id).protocolViolation).toBeNull();
+      expect(store.get(r.id).candidate?.data.error?.code).toBe('invalid_request');
+      const alerts=store.eventsSince(0,1000).events.filter(e=>e.type==='alert' && e.run_id===r.id);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.data.kind).toBe('runner_validate_gap');
     }
     // -32603 internal_error -> runner_internal
     {

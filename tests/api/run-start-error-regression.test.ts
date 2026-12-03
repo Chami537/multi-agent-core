@@ -285,4 +285,41 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     expect(runtime.store.get(runId).protocolViolation).toContain('unexpected_rpc_frame');
     expect(runtime.store.db.prepare("SELECT kind FROM diagnostics WHERE run_id=? AND kind='protocol_violation'").all(runId)).toHaveLength(1);
   });
+
+  it.each([
+    { name: 'invalid_params (-32602)', rpcError: { code: -32602, message: 'invalid params' } },
+    { name: 'conformance_disabled (-32006)', rpcError: { code: -32006, message: 'conformance disabled' } },
+  ])('emits runner_validate_gap alert when $name maps to invalid_request (P34-03)', async ({ rpcError }) => {
+    const runId = await createRun();
+    const stubScript = `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocol_version: '0.2', runner: { id: 'stub' }, extensions: [] } }) + '\\n');
+        else if (msg.method === 'capabilities') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { features: { cancel: { control_message: false, grace_s: 5 } } } }) + '\\n');
+        else if (msg.method === 'run.start') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: ${JSON.stringify(rpcError)} }) + '\\n');
+      });
+      rl.on('close', () => process.exit(0));
+    `;
+    const stubPath = join(root, `stub-gap-${rpcError.code}.cjs`);
+    writeFileSync(stubPath, stubScript);
+
+    const origLaunch = runtime.host.launch.bind(runtime.host);
+    runtime.host.launch = req => origLaunch({ ...req, command: [process.execPath, stubPath] });
+
+    runtime.start(runId);
+    await waitTerminal(runId);
+
+    const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+    const runBody = await runRes.json() as { state: string; state_reason: { code: string; detail: { rpc_code: number } } };
+    expect(runBody.state).toBe('failed');
+    expect(runBody.state_reason.code).toBe('invalid_request');
+    expect(runBody.state_reason.detail.rpc_code).toBe(rpcError.code);
+
+    const evRes = await fetch(`${baseUrl}/v0/events?since=0&run_id=${runId}`, { headers: hdrs() });
+    const evBody = await evRes.json() as { events: { type: string; data: Record<string, unknown> }[] };
+    const gapAlerts = evBody.events.filter(e => e.type === 'alert' && e.data.kind === 'runner_validate_gap');
+    expect(gapAlerts).toHaveLength(1);
+    expect(gapAlerts[0]!.data.detail).toMatchObject({ rpc_code: rpcError.code });
+  });
 });

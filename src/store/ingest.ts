@@ -19,9 +19,24 @@ function isJsonRpcError(error: unknown): error is JsonRpcErrorPayload {
   return typeof obj.code === 'number' && Number.isInteger(obj.code) && typeof obj.message === 'string';
 }
 
+function emitValidateGapAlert(
+  store: Store,
+  run: Run,
+  message: string,
+  detail: unknown,
+  now: number,
+): void {
+  store.emit('alert', {
+    kind: 'runner_validate_gap',
+    subject: { run_id: run.id },
+    message: sanitizeText(message),
+    detail: detail && typeof detail === 'object' && !Array.isArray(detail) ? sanitizeValue(detail) : null,
+  }, run, now);
+}
+
 function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
-  error: NonNullable<Finished['error']>;
-  validateGapViolations: unknown[] | null;
+  error: NonNullable<Finished['error']> & { message: string; detail: Record<string, unknown> };
+  emitValidateGap: boolean;
 } {
   const dataObj = rpc.data && typeof rpc.data === 'object' && !Array.isArray(rpc.data)
     ? rpc.data as Record<string, unknown>
@@ -33,14 +48,12 @@ function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
 
   let code = 'runner_internal';
   let category = 'runner';
-  let validateGapViolations: unknown[] | null = null;
   let message = rpc.message;
 
   if (rpc.code === -32005) {
     const modelUnknownOnly = rawViolations.length > 0 && rawViolations.every(v => v && typeof v === 'object' && v.rule === 'MODEL_UNKNOWN');
     code = modelUnknownOnly ? 'model_unavailable' : 'invalid_request';
     category = 'request';
-    validateGapViolations = violations;
     if (violations.length > 0) {
       const summary = violations
         .map(v => [v?.rule, v?.message].filter(x => typeof x === 'string' && x.length > 0).join(': '))
@@ -66,7 +79,7 @@ function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
       retryable: false,
       detail,
     },
-    validateGapViolations,
+    emitValidateGap: code === 'invalid_request',
   };
 }
 export interface Cursor { offset: number; lastSeq: number; finished: boolean; finishedOffset: number | null }
@@ -114,7 +127,15 @@ export function ingest(store: Store, runId: string, path: string, now = Date.now
             try { applyEvent(run, e, now, true); } catch (error) { run.protocolViolation = String(error); valid = false; }
             if (valid) {
               if (['session.started', 'model.changed', 'run.finished'].includes(e.type)) reconcileStoredPolicy(store, run, now, e.type === 'run.finished', e.type === 'run.finished' ? e.data as unknown as Finished : undefined);
-              if (e.type === 'run.finished') {recordCandidate(run, e.data as unknown as Finished, now);journalPolicyCandidate(store,run,String(e.data.outcome),now);}
+              if (e.type === 'run.finished') {
+                const fin = e.data as unknown as Finished;
+                recordCandidate(run, fin, now);
+                journalPolicyCandidate(store, run, String(e.data.outcome), now);
+                if (fin.outcome === 'failed' && fin.error?.code === 'invalid_request') {
+                  const errMsg = typeof fin.error.message === 'string' && fin.error.message ? fin.error.message : 'invalid_request';
+                  emitValidateGapAlert(store, run, errMsg, fin.error.detail ?? null, now);
+                }
+              }
             }
           } else reduce(run, e, now);
           if (run.stop !== stopBefore) {
@@ -183,13 +204,8 @@ export function ingest(store: Store, runId: string, path: string, now = Date.now
             }, now, 'runner');
             c.finished = true;
             c.finishedOffset = offset;
-            if (mapped.validateGapViolations !== null) {
-              store.emit('alert', {
-                kind: 'runner_validate_gap',
-                subject: { run_id: run.id },
-                message: mapped.error.message,
-                detail: mapped.error.detail,
-              }, run, now);
+            if (mapped.emitValidateGap) {
+              emitValidateGapAlert(store, run, mapped.error.message, mapped.error.detail, now);
             }
           }
           if (typeof frame.id === 'string' && frame.result?.accepted) {
