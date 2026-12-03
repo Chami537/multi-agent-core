@@ -28,6 +28,7 @@ if (runPlan.length < 3 || new Set(runPlan).size < 2) {
 mkdirSync(out, { recursive: true });
 
 const { Runtime } = await import(join(dist, 'core/runtime.js'));
+const { applyAdmissionRecord, defaultCertifiedAdmissions } = await import(join(dist, 'core/admission.js'));
 const { resolveEndpoint } = await import(join(dist, 'core/endpoint.js'));
 const { safeEnvironment } = await import(join(dist, 'host/manager.js'));
 const { createApiServer } = await import(join(dist, 'api/index.js'));
@@ -102,7 +103,7 @@ async function control(runner, hostConfig) {
   }
 }
 
-function buildCapabilityEntry(runner, { initialize, capabilities, probe }) {
+function buildCapabilityEntry(runner, { initialize, capabilities, probe }, admissionRecord) {
   const now = new Date().toISOString();
   const seen = new Set();
   const f = capabilities.features;
@@ -127,7 +128,7 @@ function buildCapabilityEntry(runner, { initialize, capabilities, probe }) {
     availability: m.availability,
     verified_at: m.verified_at,
   }));
-  return {
+  const cap = {
     id: runner,
     name: initialize.runner.name,
     protocol_version: initialize.protocol_version,
@@ -135,17 +136,17 @@ function buildCapabilityEntry(runner, { initialize, capabilities, probe }) {
     native_version: initialize.runner.native_version,
     admission: {
       status: 'admitted',
-      suite: 'mac.runner',
-      suite_version: '0.2.0',
-      protocol_version: '0.2',
-      report_sha256: '0'.repeat(64),
-      artifact_sha256: '0'.repeat(64),
-      profiles: ['core', 'live'],
+      suite: admissionRecord.suite,
+      suite_version: admissionRecord.suite_version,
+      protocol_version: admissionRecord.protocol_version,
+      report_sha256: admissionRecord.report_sha256,
+      artifact_sha256: admissionRecord.artifact_sha256,
+      profiles: admissionRecord.profiles,
       revalidate_required: false,
       revalidate_deadline: null,
       safety_capabilities: 'active',
       suspended_at: null,
-      admitted_at: now,
+      admitted_at: admissionRecord.admitted_at ?? now,
     },
     health: {
       status: probe.status === 'ok' ? 'healthy' : 'down',
@@ -162,6 +163,7 @@ function buildCapabilityEntry(runner, { initialize, capabilities, probe }) {
       models,
     }],
   };
+  return applyAdmissionRecord(cap, admissionRecord);
 }
 
 const git = (cwd, a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8', timeout: 30_000 }).trim();
@@ -190,6 +192,10 @@ const hostConfigFile = join(out, 'host-config.json');
 writeFileSync(hostConfigFile, `${JSON.stringify(hostConfig, null, 2)}\n`);
 save();
 
+const admissions = defaultCertifiedAdmissions({ runners: uniqueRunners });
+const admissionFile = join(out, 'admissions.json');
+writeFileSync(admissionFile, `${JSON.stringify({ records: admissions }, null, 2)}\n`);
+
 const registered = [];
 const controls = {};
 for (const runner of uniqueRunners) {
@@ -197,7 +203,7 @@ for (const runner of uniqueRunners) {
   const ctl = await control(runner, hostConfig);
   if (ctl.probe.status !== 'ok') throw new Error(`${runner} auth probe failed: ${JSON.stringify(ctl.probe)}`);
   controls[runner] = ctl;
-  registered.push(buildCapabilityEntry(runner, ctl));
+  registered.push(buildCapabilityEntry(runner, ctl, admissions.find(a => a.runner === runner)));
 }
 
 const repo = join(out, 'repo');
@@ -209,7 +215,8 @@ git(repo, ['-c', 'user.name=mac', '-c', 'user.email=mac@localhost', 'commit', '-
 const baseSha = git(repo, ['rev-parse', 'HEAD']);
 
 process.env.MAC_HOST_CONFIG = hostConfigFile;
-const runtime = new Runtime({ root: join(out, 'runtime'), preserve, globalLimit: 6, runners: registered });
+process.env.MAC_ADMISSION_REGISTRY = admissionFile;
+const runtime = new Runtime({ root: join(out, 'runtime'), preserve, globalLimit: 6, runners: registered, enforceAdmission: true });
 const policy = {
   id: 'live-dispatch',
   version: 1,
@@ -229,6 +236,7 @@ const api = createApiServer({
   runtime,
   modelPolicy: policy,
   runners: registered,
+  enforceAdmission: true,
   tokens: [{ token, token_id: 'live-t1', principal: 'live-supervisor', scopes: ['read', 'submit', 'control', 'decide'], projects: ['live'] }],
   projects: [{
     id: 'live',

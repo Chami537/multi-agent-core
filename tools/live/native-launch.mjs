@@ -2,10 +2,9 @@
 // Live evidence that the core launches native bridges by itself (docs/host-config.md). Billable: one minimal
 // autonomous run per runner. Not part of npm test.
 //
-// No harness and no Host.launch substitution: the script only writes host configuration, registers a capability
-// entry per runner, and drives Runtime.create / start / tick. Registration needs a catalog, and the core has no
-// admission registry, so the entry is built from one non-billable control session (initialize, capabilities,
-// probe auth) of the very endpoint the core resolves for that runner (resolveEndpoint).
+// No harness and no Host.launch substitution: the script only writes host configuration and admission registry
+// entries from the 2026-12-02 live certification, registers a capability entry per runner (built from one
+// non-billable control session of resolveEndpoint), and drives Runtime.create / start / tick with enforceAdmission.
 //
 // usage: node tools/live/native-launch.mjs [--out <dir>] [--runners claude,codex,copilot,antigravity] [--dist <dist>]
 // Native binaries are looked up on PATH; MAC_<RUNNER>_BIN overrides (MAC_AGY_BIN for antigravity).
@@ -25,6 +24,7 @@ const selected = (args.runners ?? 'claude,codex,copilot,antigravity').split(',')
 mkdirSync(out, { recursive: true });
 
 const { Runtime } = await import(join(dist, 'core/runtime.js'));
+const { applyAdmissionRecord, defaultCertifiedAdmissions } = await import(join(dist, 'core/admission.js'));
 const { resolveEndpoint } = await import(join(dist, 'core/endpoint.js'));
 const { safeEnvironment } = await import(join(dist, 'host/manager.js'));
 
@@ -75,19 +75,20 @@ async function control(runner, hostConfig) {
     return { endpoint, initialize, capabilities, probe };
   } finally { child.kill(); }
 }
-function entry(runner, { initialize, capabilities, probe }) {
+function entry(runner, { initialize, capabilities, probe }, admissionRecord) {
   const now = new Date().toISOString(), seen = new Set();
   const f = capabilities.features;
   const features = { read_only: { enforceable: f.read_only.enforceable }, usage: { streaming: f.usage.streaming, final_receipt: f.usage.final_receipt, fields: f.usage.fields },
     cancel: f.cancel, interaction: f.interaction, model_reporting: f.model_reporting, effort_reporting: f.effort_reporting, limits: f.limits, forbidden_enforcement: f.forbidden_enforcement };
   const models = capabilities.models.map(m => ({ id: m.id, tier: m.tier, tier_source: 'runner_default', preferred_for_tier: !seen.has(m.tier) && Boolean(seen.add(m.tier)), aliases: m.aliases ?? [],
     efforts: m.efforts.map(e => (typeof e === 'string' ? { effort: e, native: null } : { effort: e.effort, native: e.native ?? null })), default_effort: m.default_effort, availability: m.availability, verified_at: m.verified_at }));
-  return { id: runner, name: initialize.runner.name, protocol_version: initialize.protocol_version, impl_version: initialize.runner.impl_version, native_version: initialize.runner.native_version,
-    admission: { status: 'admitted', suite: 'mac.runner', suite_version: '0.2.0', protocol_version: '0.2', report_sha256: '0'.repeat(64), artifact_sha256: '0'.repeat(64), profiles: ['core', 'live'],
-      revalidate_required: false, revalidate_deadline: null, safety_capabilities: 'active', suspended_at: null, admitted_at: now },
+  const cap = { id: runner, name: initialize.runner.name, protocol_version: initialize.protocol_version, impl_version: initialize.runner.impl_version, native_version: initialize.runner.native_version,
+    admission: { status: 'admitted', suite: admissionRecord.suite, suite_version: admissionRecord.suite_version, protocol_version: admissionRecord.protocol_version, report_sha256: admissionRecord.report_sha256, artifact_sha256: admissionRecord.artifact_sha256, profiles: admissionRecord.profiles,
+      revalidate_required: false, revalidate_deadline: null, safety_capabilities: 'active', suspended_at: null, admitted_at: admissionRecord.admitted_at ?? now },
     health: { status: probe.status === 'ok' ? 'healthy' : 'down', components: probe.components.map(c => ({ id: c.id, status: c.status, checked_at: probe.checked_at, detail: c.detail })) },
     features, accounts: [{ id: `${runner}-live`, status: probe.status === 'ok' ? 'available' : 'auth_down', quota: { state: 'ok', until: null, last_limit_hit_at: null },
       concurrency: { limit: 1, running: 0 }, features_delta: {}, admission: { status: 'admitted', features_sha256: '0'.repeat(64) }, models }] };
+  return applyAdmissionRecord(cap, admissionRecord);
 }
 const git = (cwd, a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8', timeout: 30_000 }).trim();
 const preserve = async (run, kind) => {
@@ -110,10 +111,15 @@ const hostConfigFile = join(out, 'host-config.json');
 writeFileSync(hostConfigFile, `${JSON.stringify(hostConfig, null, 2)}\n`);
 save();
 
+const admissions = defaultCertifiedAdmissions({ runners: selected });
+const admissionFile = join(out, 'admissions.json');
+writeFileSync(admissionFile, `${JSON.stringify({ records: admissions }, null, 2)}\n`);
+
 const registered = [];
-// The runtime reads its host configuration from MAC_HOST_CONFIG, the way a deployment would.
+// The runtime reads its host configuration and admission registry from MAC_HOST_CONFIG / MAC_ADMISSION_REGISTRY.
 process.env.MAC_HOST_CONFIG = hostConfigFile;
-const rt = new Runtime({ root: join(out, 'runtime'), preserve, globalLimit: 1, runners: registered });
+process.env.MAC_ADMISSION_REGISTRY = admissionFile;
+const rt = new Runtime({ root: join(out, 'runtime'), preserve, globalLimit: 1, runners: registered, enforceAdmission: true });
 let failures = 0;
 for (const runner of selected) {
   const item = { runner };
@@ -123,7 +129,7 @@ for (const runner of selected) {
     const ctl = await control(runner, hostConfig);
     item.endpoint = ctl.endpoint.command; item.probe = ctl.probe.status; item.native_version = ctl.initialize.runner.native_version;
     if (ctl.probe.status !== 'ok') throw new Error(`auth probe ${JSON.stringify(ctl.probe)}`);
-    const cap = entry(runner, ctl); registered.push(cap);
+    const cap = entry(runner, ctl, admissions.find(a => a.runner === runner)); registered.push(cap);
     const models = cap.accounts[0].models;
     const model = runners[runner].prefer(models) ?? models[0];
     const effort = model.efforts.find(e => e.effort === 'low')?.effort ?? 'default';

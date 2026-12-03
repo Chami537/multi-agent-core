@@ -381,4 +381,40 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
       if (fileRt) fileRt.close();
     }
   });
+
+  it('rejects PATCH runner switch to unadmitted runner and enforces MAC_ENFORCE_ADMISSION=1 without fake fallback', async () => {
+    await api.stopDispatchLoop();
+    runtime.registerAdmissions(defaultCertifiedAdmissions({ runners: ['claude'] }));
+
+    const createRes = await submitTask('claude');
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json() as { runs: { id: string; version: number }[] };
+    const run = created.runs[0]!;
+
+    const patchRes = await fetch(`${url}/v0/runs/${run.id}`, {
+      method: 'PATCH',
+      headers: { ...headers(), 'If-Match': `"${run.version}"` },
+      body: JSON.stringify({ runner: 'codex', account: 'codex-live', model: 'codex-low' }),
+    });
+    expect(patchRes.status).toBe(422);
+    expect((await patchRes.json() as { error: { violations: { rule: string; reason: string }[] } }).error.violations[0]).toMatchObject({
+      rule: 'RUNNER_UNKNOWN',
+      reason: 'conformance_report_missing',
+    });
+
+    const prevEnforce = process.env.MAC_ENFORCE_ADMISSION;
+    process.env.MAC_ENFORCE_ADMISSION = '1';
+    const envRt = new Runtime({
+      root: join(root, 'rt-env-enforce'),
+      preserve: async () => ({ state: 'saved', kind: 'final', sha: null, error: null }),
+    });
+    try {
+      expect(envRt.admissionEnforced).toBe(true);
+      expect(() => envRt.create({ runner: 'fake', workspace: repo })).toThrow('runner_unadmitted');
+    } finally {
+      if (prevEnforce === undefined) delete process.env.MAC_ENFORCE_ADMISSION;
+      else process.env.MAC_ENFORCE_ADMISSION = prevEnforce;
+      envRt.close();
+    }
+  });
 });
