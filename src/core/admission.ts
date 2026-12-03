@@ -260,19 +260,80 @@ function isWithinDir(parentReal: string, childReal: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
-// Extract static ESM import/export and dynamic import() specifiers outside comments and string/template literals.
-function extractModuleSpecifiers(code: string): string[] {
-  const specifiers: string[] = [];
+type JsToken =
+  | { type: 'ident' | 'string' | 'template_full' | 'template_head' | 'template_middle' | 'template_tail' | 'punct' | 'number' | 'regex'; value: string };
+
+const REGEX_PREV_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
+  'await', 'yield', 'in', 'instanceof', 'of', 'new', 'else', 'do',
+]);
+
+const REGEX_BLOCKING_PUNCT = new Set([')', ']', '++', '--']);
+
+const MULTI_CHAR_PUNCTUATORS = [
+  '>>>=', '===', '!==', '>>>', '<<=', '>>=', '**=', '&&=', '||=', '??=',
+  '...', '=>', '++', '--', '<<', '>>', '<=', '>=', '==', '!=',
+  '&&', '||', '??', '**', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
+];
+
+function decodeEscape(code: string, pos: number): { char: string; next: number } {
+  const n = code.length;
+  if (pos >= n) return { char: '', next: pos };
+  const esc = code[pos]!;
+  if (esc === '\r') {
+    return { char: '', next: code[pos + 1] === '\n' ? pos + 2 : pos + 1 };
+  }
+  if (esc === '\n' || esc === '\u2028' || esc === '\u2029') {
+    return { char: '', next: pos + 1 };
+  }
+  const simple: Record<string, string> = {
+    n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '0': '\0',
+    '\\': '\\', "'": "'", '"': '"', '`': '`',
+  };
+  if (esc in simple && !(esc === '0' && pos + 1 < n && /[0-9]/.test(code[pos + 1]!))) {
+    return { char: simple[esc]!, next: pos + 1 };
+  }
+  if (esc === 'x' && pos + 2 < n) {
+    const hex = code.slice(pos + 1, pos + 3);
+    if (/^[0-9a-fA-F]{2}$/.test(hex)) return { char: String.fromCharCode(parseInt(hex, 16)), next: pos + 3 };
+  }
+  if (esc === 'u') {
+    if (code[pos + 1] === '{') {
+      const end = code.indexOf('}', pos + 2);
+      if (end !== -1) {
+        const hex = code.slice(pos + 2, end);
+        if (/^[0-9a-fA-F]+$/.test(hex)) {
+          const cp = parseInt(hex, 16);
+          if (cp <= 0x10ffff) return { char: String.fromCodePoint(cp), next: end + 1 };
+        }
+      }
+    } else if (pos + 4 < n) {
+      const hex = code.slice(pos + 1, pos + 5);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) return { char: String.fromCharCode(parseInt(hex, 16)), next: pos + 5 };
+    }
+  }
+  return { char: esc, next: pos + 1 };
+}
+
+function tokenizeJs(code: string): JsToken[] {
+  const tokens: JsToken[] = [];
+  const braceStack: ('brace' | 'template')[] = [];
   const n = code.length;
   let i = 0;
 
-  const skipQuoted = (quote: string): string => {
+  if (code.startsWith('#!')) {
+    while (i < n && code[i] !== '\n') i++;
+  }
+
+  const readQuoted = (quote: string): string => {
     let val = '';
     i++; // consume opening quote
     while (i < n) {
       const ch = code[i]!;
       if (ch === '\\') {
-        i += 2;
+        const dec = decodeEscape(code, i + 1);
+        val += dec.char;
+        i = dec.next;
         continue;
       }
       if (ch === quote) {
@@ -285,71 +346,49 @@ function extractModuleSpecifiers(code: string): string[] {
     return val;
   };
 
-  const skipTemplate = (): void => {
-    i++; // consume opening backtick
+  const readTemplateSegment = (isStart: boolean): void => {
+    let val = '';
+    i++; // consume opening ` or closing }
     while (i < n) {
       const ch = code[i]!;
       if (ch === '\\') {
-        i += 2;
+        const dec = decodeEscape(code, i + 1);
+        val += dec.char;
+        i = dec.next;
         continue;
       }
       if (ch === '`') {
         i++;
+        tokens.push({ type: isStart ? 'template_full' : 'template_tail', value: val });
         return;
       }
       if (ch === '$' && code[i + 1] === '{') {
         i += 2;
-        let depth = 1;
-        while (i < n && depth > 0) {
-          const c = code[i]!;
-          if (c === '\'' || c === '"') skipQuoted(c);
-          else if (c === '`') skipTemplate();
-          else if (c === '/' && code[i + 1] === '/') {
-            while (i < n && code[i] !== '\n') i++;
-          } else if (c === '/' && code[i + 1] === '*') {
-            i += 2;
-            while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
-            i += 2;
-          } else {
-            if (c === '{') depth++;
-            else if (c === '}') depth--;
-            i++;
-          }
-        }
-        continue;
+        braceStack.push('template');
+        tokens.push({ type: isStart ? 'template_head' : 'template_middle', value: val });
+        return;
       }
+      val += ch;
       i++;
     }
+    tokens.push({ type: isStart ? 'template_full' : 'template_tail', value: val });
   };
 
-  const skipWhitespaceAndComments = (): void => {
-    while (i < n) {
-      const ch = code[i]!;
-      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
-        i++;
-      } else if (ch === '/' && code[i + 1] === '/') {
-        while (i < n && code[i] !== '\n') i++;
-      } else if (ch === '/' && code[i + 1] === '*') {
-        i += 2;
-        while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
-        i += 2;
-      } else {
-        break;
-      }
-    }
+  const canStartRegex = (): boolean => {
+    const prev = tokens[tokens.length - 1];
+    if (!prev) return true;
+    if (prev.type === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value);
+    if (prev.type === 'punct') return !REGEX_BLOCKING_PUNCT.has(prev.value);
+    return false;
   };
 
-  const isIdentChar = (ch: string | undefined): boolean =>
-    ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+  const isIdentStart = (ch: string): boolean => /[A-Za-z_$\u0080-\uffff]/.test(ch);
+  const isIdentPart = (ch: string): boolean => /[A-Za-z0-9_$\u0080-\uffff]/.test(ch);
 
   while (i < n) {
     const ch = code[i]!;
-    if (ch === '\'' || ch === '"') {
-      skipQuoted(ch);
-      continue;
-    }
-    if (ch === '`') {
-      skipTemplate();
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v') {
+      i++;
       continue;
     }
     if (ch === '/' && code[i + 1] === '/') {
@@ -362,81 +401,294 @@ function extractModuleSpecifiers(code: string): string[] {
       i += 2;
       continue;
     }
-    const isImport = code.startsWith('import', i) && !isIdentChar(code[i - 1]) && !isIdentChar(code[i + 6]);
-    const isExport = code.startsWith('export', i) && !isIdentChar(code[i - 1]) && !isIdentChar(code[i + 6]);
-    if (isImport || isExport) {
-      i += 6;
-      skipWhitespaceAndComments();
-      if (isImport && code[i] === '(') {
-        i++;
-        skipWhitespaceAndComments();
-        const q = code[i];
-        if (q === '\'' || q === '"') {
-          const spec = skipQuoted(q);
-          skipWhitespaceAndComments();
-          if (code[i] === ')') specifiers.push(spec);
-        }
-        continue;
-      }
-      if (isImport && (code[i] === '\'' || code[i] === '"')) {
-        specifiers.push(skipQuoted(code[i]!));
-        continue;
-      }
-      // Scan until statement end or `from '<spec>'`
+    if (ch === '/' && canStartRegex()) {
+      const start = i;
+      i++;
+      let inClass = false;
       while (i < n) {
-        const c = code[i]!;
-        if (c === ';' || c === '\n') {
-          if (c === ';') i++;
-          break;
-        }
-        if (c === '\'' || c === '"') {
-          skipQuoted(c);
-          continue;
-        }
-        if (c === '`') {
-          skipTemplate();
-          continue;
-        }
-        if (c === '/' && code[i + 1] === '/') {
-          while (i < n && code[i] !== '\n') i++;
-          continue;
-        }
-        if (c === '/' && code[i + 1] === '*') {
-          i += 2;
-          while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
+        const rc = code[i]!;
+        if (rc === '\\') {
           i += 2;
           continue;
         }
-        if (c === '{') {
+        if (rc === '[') {
+          inClass = true;
           i++;
-          let depth = 1;
-          while (i < n && depth > 0) {
-            const ic = code[i]!;
-            if (ic === '\'' || ic === '"') skipQuoted(ic);
-            else if (ic === '{') { depth++; i++; }
-            else if (ic === '}') { depth--; i++; }
-            else i++;
-          }
           continue;
         }
-        if (code.startsWith('from', i) && !isIdentChar(code[i - 1]) && !isIdentChar(code[i + 4])) {
-          i += 4;
-          skipWhitespaceAndComments();
-          const q = code[i];
-          if (q === '\'' || q === '"') {
-            specifiers.push(skipQuoted(q));
-          }
+        if (rc === ']') {
+          inClass = false;
+          i++;
+          continue;
+        }
+        if (!inClass && rc === '/') {
+          i++;
           break;
         }
-        if (isExport && (c === '=' || c === '(')) break;
+        if (rc === '\n' || rc === '\r') break;
+        i++;
+      }
+      while (i < n && /[a-zA-Z]/.test(code[i]!)) i++;
+      tokens.push({ type: 'regex', value: code.slice(start, i) });
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      tokens.push({ type: 'string', value: readQuoted(ch) });
+      continue;
+    }
+    if (ch === '`') {
+      readTemplateSegment(true);
+      continue;
+    }
+    if (ch === '{') {
+      braceStack.push('brace');
+      tokens.push({ type: 'punct', value: '{' });
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      const top = braceStack[braceStack.length - 1];
+      if (top === 'template') {
+        braceStack.pop();
+        readTemplateSegment(false);
+      } else {
+        if (top === 'brace') braceStack.pop();
+        tokens.push({ type: 'punct', value: '}' });
         i++;
       }
       continue;
     }
+    if (/[0-9]/.test(ch) || (ch === '.' && i + 1 < n && /[0-9]/.test(code[i + 1]!))) {
+      const start = i;
+      if (ch === '0' && (code[i + 1] === 'x' || code[i + 1] === 'X' || code[i + 1] === 'b' || code[i + 1] === 'B' || code[i + 1] === 'o' || code[i + 1] === 'O')) {
+        i += 2;
+        while (i < n && /[0-9a-fA-F_]/.test(code[i]!)) i++;
+      } else {
+        while (i < n && /[0-9_]/.test(code[i]!)) i++;
+        if (code[i] === '.' && code[i + 1] !== '.') {
+          i++;
+          while (i < n && /[0-9_]/.test(code[i]!)) i++;
+        }
+        if (code[i] === 'e' || code[i] === 'E') {
+          i++;
+          if (code[i] === '+' || code[i] === '-') i++;
+          while (i < n && /[0-9_]/.test(code[i]!)) i++;
+        }
+      }
+      if (code[i] === 'n') i++;
+      tokens.push({ type: 'number', value: code.slice(start, i) });
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < n && isIdentPart(code[i]!)) i++;
+      tokens.push({ type: 'ident', value: code.slice(start, i) });
+      continue;
+    }
+    if (ch === '?' && code[i + 1] === '.' && !(i + 2 < n && /[0-9]/.test(code[i + 2]!))) {
+      tokens.push({ type: 'punct', value: '?.' });
+      i += 2;
+      continue;
+    }
+    const multi = MULTI_CHAR_PUNCTUATORS.find(p => code.startsWith(p, i));
+    if (multi) {
+      tokens.push({ type: 'punct', value: multi });
+      i += multi.length;
+      continue;
+    }
+    tokens.push({ type: 'punct', value: ch });
     i++;
   }
 
-  return specifiers;
+  return tokens;
+}
+
+function findMatchingClose(tokens: readonly JsToken[], openIdx: number): number {
+  const open = tokens[openIdx];
+  if (!open) return -1;
+  const isOpen = (t: JsToken): boolean =>
+    (t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{')) || t.type === 'template_head';
+  const matches = (o: JsToken, c: JsToken): boolean => {
+    if (o.type === 'template_head') return c.type === 'template_tail';
+    if (o.type !== 'punct' || c.type !== 'punct') return false;
+    return (o.value === '(' && c.value === ')') || (o.value === '[' && c.value === ']') || (o.value === '{' && c.value === '}');
+  };
+  const stack: JsToken[] = [open];
+  for (let i = openIdx + 1; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (isOpen(t)) {
+      stack.push(t);
+    } else if ((t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}')) || t.type === 'template_tail') {
+      const top = stack.pop();
+      if (!top || !matches(top, t)) return -1;
+      if (stack.length === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function firstCallArgTokens(tokens: readonly JsToken[], openParenIdx: number, closeParenIdx: number): JsToken[] {
+  let depth = 0;
+  const out: JsToken[] = [];
+  for (let i = openParenIdx + 1; i < closeParenIdx; i++) {
+    const t = tokens[i]!;
+    if ((t.type === 'punct' && (t.value === '(' || t.value === '[' || t.value === '{')) || t.type === 'template_head') {
+      depth++;
+    } else if ((t.type === 'punct' && (t.value === ')' || t.value === ']' || t.value === '}')) || t.type === 'template_tail') {
+      depth--;
+    } else if (depth === 0 && t.type === 'punct' && t.value === ',') {
+      break;
+    }
+    out.push(t);
+  }
+  return out;
+}
+
+function unwrapParens(tokens: readonly JsToken[]): readonly JsToken[] {
+  let slice = tokens;
+  while (
+    slice.length >= 2
+    && slice[0]!.type === 'punct' && slice[0]!.value === '('
+    && slice[slice.length - 1]!.type === 'punct' && slice[slice.length - 1]!.value === ')'
+  ) {
+    if (findMatchingClose(slice, 0) !== slice.length - 1) break;
+    slice = slice.slice(1, -1);
+  }
+  return slice;
+}
+
+// Extract static ESM import/export and dynamic import() specifiers across expressions and template literals,
+// flagging unresolvable dynamic import() or require() calls so they cannot silently bypass closure verification.
+function analyzeModuleDependencies(code: string): { specifiers: string[]; issues: string[] } {
+  const tokens = tokenizeJs(code);
+  const specifiers: string[] = [];
+  const issues: string[] = [];
+
+  const isMemberAccess = (idx: number): boolean =>
+    idx > 0 && tokens[idx - 1]!.type === 'punct' && (tokens[idx - 1]!.value === '.' || tokens[idx - 1]!.value === '?.');
+
+  const inspectCallFirstArg = (kind: 'import' | 'require', openParenIdx: number): void => {
+    const closeIdx = findMatchingClose(tokens, openParenIdx);
+    if (closeIdx === -1) {
+      issues.push(`unterminated dynamic ${kind}()`);
+      return;
+    }
+    const firstArg = firstCallArgTokens(tokens, openParenIdx, closeIdx);
+    const afterIsBlock = tokens[closeIdx + 1]?.type === 'punct' && tokens[closeIdx + 1]!.value === '{';
+    if (firstArg.length === 0) {
+      if (!afterIsBlock) issues.push(`empty dynamic ${kind}()`);
+      return;
+    }
+    if (afterIsBlock) return;
+    const unwrapped = unwrapParens(firstArg);
+    if (unwrapped.length === 1 && (unwrapped[0]!.type === 'string' || unwrapped[0]!.type === 'template_full')) {
+      specifiers.push(unwrapped[0]!.value);
+    } else {
+      issues.push(`unresolvable dynamic ${kind}() specifier`);
+    }
+  };
+
+  for (let k = 0; k < tokens.length; k++) {
+    const t = tokens[k]!;
+    if (t.type !== 'ident') continue;
+
+    if (
+      (t.value === 'getBuiltinModule' || t.value === 'createRequire' || t.value === 'dlopen')
+      && tokens[k + 1]?.type === 'punct' && tokens[k + 1]!.value === '('
+    ) {
+      const prev = tokens[k - 1];
+      if (!(prev?.type === 'ident' && (prev.value === 'function' || prev.value === 'class'))) {
+        const closeIdx = findMatchingClose(tokens, k + 1);
+        if (closeIdx === -1 || !(tokens[closeIdx + 1]?.type === 'punct' && tokens[closeIdx + 1]!.value === '{')) {
+          issues.push(`disallowed dynamic loader call ${t.value}()`);
+        }
+      }
+      continue;
+    }
+
+    if (isMemberAccess(k)) continue;
+
+    if (t.value === 'require') {
+      const prev = tokens[k - 1];
+      if (prev?.type === 'ident' && (prev.value === 'function' || prev.value === 'class')) continue;
+      if (tokens[k + 1]?.type === 'punct' && tokens[k + 1]!.value === '(') {
+        inspectCallFirstArg('require', k + 1);
+      }
+      continue;
+    }
+
+    if (t.value === 'import') {
+      const next = tokens[k + 1];
+      if (!next) continue;
+      if (next.type === 'punct' && (next.value === '.' || next.value === ':')) continue;
+      if (next.type === 'punct' && next.value === '(') {
+        inspectCallFirstArg('import', k + 1);
+        // Advance only past `import(` so any nested import() in remaining arguments is also scanned.
+        k += 1;
+        continue;
+      }
+      if (next.type === 'string') {
+        specifiers.push(next.value);
+        k += 1;
+        continue;
+      }
+      let braceDepth = 0;
+      for (let j = k + 1; j < tokens.length; j++) {
+        const st = tokens[j]!;
+        if (st.type === 'punct' && st.value === '{') {
+          braceDepth++;
+        } else if (st.type === 'punct' && st.value === '}') {
+          braceDepth = Math.max(0, braceDepth - 1);
+        } else if (braceDepth === 0) {
+          if (st.type === 'ident' && st.value === 'from' && tokens[j + 1]?.type === 'string') {
+            specifiers.push(tokens[j + 1]!.value);
+            k = j + 1;
+            break;
+          }
+          if ((st.type === 'punct' && st.value === ';') || (st.type === 'ident' && (st.value === 'import' || st.value === 'export'))) {
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (t.value === 'export') {
+      const next = tokens[k + 1];
+      if (!next || (next.type === 'punct' && next.value === ':')) continue;
+      if (next.type === 'punct' && next.value === '*') {
+        if (tokens[k + 2]?.type === 'ident' && tokens[k + 2]!.value === 'from' && tokens[k + 3]?.type === 'string') {
+          specifiers.push(tokens[k + 3]!.value);
+          k += 3;
+        } else if (
+          tokens[k + 2]?.type === 'ident'
+          && tokens[k + 2]!.value === 'as'
+          && tokens[k + 4]?.type === 'ident'
+          && tokens[k + 4]!.value === 'from'
+          && tokens[k + 5]?.type === 'string'
+        ) {
+          specifiers.push(tokens[k + 5]!.value);
+          k += 5;
+        }
+        continue;
+      }
+      if (next.type === 'punct' && next.value === '{') {
+        const closeBrace = findMatchingClose(tokens, k + 1);
+        if (
+          closeBrace !== -1
+          && tokens[closeBrace + 1]?.type === 'ident'
+          && tokens[closeBrace + 1]!.value === 'from'
+          && tokens[closeBrace + 2]?.type === 'string'
+        ) {
+          specifiers.push(tokens[closeBrace + 2]!.value);
+          k = closeBrace + 2;
+        }
+      }
+    }
+  }
+
+  return { specifiers, issues };
 }
 
 function resolveBridgeArtifactClosure(
@@ -483,7 +735,14 @@ function resolveBridgeArtifactClosure(
     absFiles.push(realFile);
 
     const code = readFileSync(realFile, 'utf8');
-    for (const spec of extractModuleSpecifiers(code)) {
+    const deps = analyzeModuleDependencies(code);
+    if (deps.issues.length > 0) {
+      throw new Error(`artifact_boundary_invalid: ${deps.issues[0]} in ${rel}`);
+    }
+    for (const spec of deps.specifiers) {
+      if (spec === 'node:module') {
+        throw new Error(`artifact_boundary_invalid: disallowed module specifier '${spec}' in ${rel}`);
+      }
       if (spec.startsWith('node:')) continue;
       if (!spec.startsWith('./') && !spec.startsWith('../')) {
         throw new Error(`artifact_boundary_invalid: non-local module specifier '${spec}' in ${rel}`);
