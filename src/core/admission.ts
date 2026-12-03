@@ -260,10 +260,13 @@ function isWithinDir(parentReal: string, childReal: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
+type BraceKind = 'block' | 'fn_expr' | 'object' | 'class_decl' | 'class_expr';
+
 type JsToken = {
   type: 'ident' | 'string' | 'template_full' | 'template_head' | 'template_middle' | 'template_tail' | 'punct' | 'number' | 'regex';
   value: string;
   lineBreakBefore: boolean;
+  braceContext: BraceKind | null;
 };
 
 const EXPR_PREV_KEYWORDS = new Set([
@@ -328,7 +331,7 @@ function tokenizeJs(code: string): JsToken[] {
   const tokens: JsToken[] = [];
   type ScopeFrame =
     | { kind: 'template'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
-    | { kind: 'brace'; braceKind: 'block' | 'expr'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
+    | { kind: 'brace'; braceKind: BraceKind; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
     | { kind: 'bracket'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
     | { kind: 'paren'; parenKind: 'expr' | 'stmt_header' | 'fn_decl_params' | 'fn_expr_params'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null };
   const scopeStack: ScopeFrame[] = [
@@ -348,7 +351,13 @@ function tokenizeJs(code: string): JsToken[] {
     ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
 
   const pushToken = (type: JsToken['type'], value: string): void => {
-    tokens.push({ type, value, lineBreakBefore: sawLineBreak });
+    const top = topFrame();
+    tokens.push({
+      type,
+      value,
+      lineBreakBefore: sawLineBreak,
+      braceContext: top.kind === 'brace' ? top.braceKind : null,
+    });
     sawLineBreak = false;
     lastClosedBraceWasExpr = false;
     lastClosedParenWasStmtHeader = false;
@@ -436,7 +445,7 @@ function tokenizeJs(code: string): JsToken[] {
       }
       if (p.value === ':') {
         const top = topFrame();
-        return checkIdx === lastTernaryColonIdx || (top.kind === 'brace' && top.braceKind === 'expr');
+        return checkIdx === lastTernaryColonIdx || (top.kind === 'brace' && top.braceKind === 'object');
       }
       return true;
     }
@@ -521,13 +530,13 @@ function tokenizeJs(code: string): JsToken[] {
     if (ch === '{') {
       const top = topFrame();
       const prev = tokens[tokens.length - 1];
-      let braceKind: 'block' | 'expr';
+      let braceKind: BraceKind;
       if (prev?.type === 'punct' && prev.value === ')' && lastClosedParenFnKind !== null) {
-        braceKind = lastClosedParenFnKind === 'expr' ? 'expr' : 'block';
+        braceKind = lastClosedParenFnKind === 'expr' ? 'fn_expr' : 'block';
       } else if (top.pendingClass !== null) {
-        braceKind = top.pendingClass === 'expr' ? 'expr' : 'block';
+        braceKind = top.pendingClass === 'expr' ? 'class_expr' : 'class_decl';
       } else {
-        braceKind = isExprPosition(true) ? 'expr' : 'block';
+        braceKind = isExprPosition(true) ? 'object' : 'block';
       }
       top.pendingFn = null;
       top.pendingClass = null;
@@ -545,7 +554,7 @@ function tokenizeJs(code: string): JsToken[] {
         let wasExpr = false;
         if (scopeStack.length > 1 && top.kind === 'brace') {
           scopeStack.pop();
-          wasExpr = top.braceKind === 'expr';
+          wasExpr = top.braceKind === 'object' || top.braceKind === 'class_expr' || top.braceKind === 'fn_expr';
         }
         pushToken('punct', '}');
         lastClosedBraceWasExpr = wasExpr;
@@ -732,19 +741,50 @@ function analyzeModuleDependencies(code: string): { specifiers: string[]; issues
   const isMemberAccess = (idx: number): boolean =>
     idx > 0 && tokens[idx - 1]!.type === 'punct' && (tokens[idx - 1]!.value === '.' || tokens[idx - 1]!.value === '?.');
 
-  const isSameLineMethodBody = (callIdentIdx: number, closeParenIdx: number): boolean => {
+  const isMethodDefinition = (callIdentIdx: number, closeParenIdx: number): boolean => {
     const after = tokens[closeParenIdx + 1];
     if (!after || after.type !== 'punct' || after.value !== '{') return false;
-    if (after.lineBreakBefore) return false;
-    const prev = tokens[callIdentIdx - 1];
-    if (
-      prev?.type === 'ident'
-      && (prev.value === 'await' || prev.value === 'return' || prev.value === 'throw' || prev.value === 'yield'
-        || prev.value === 'typeof' || prev.value === 'void' || prev.value === 'delete' || prev.value === 'new')
-    ) {
-      return false;
+    if (isMemberAccess(callIdentIdx)) return false;
+    const ctx = tokens[callIdentIdx]!.braceContext;
+    if (ctx !== 'object' && ctx !== 'class_decl' && ctx !== 'class_expr') return false;
+    let idx = callIdentIdx - 1;
+    while (idx >= 0) {
+      const t = tokens[idx]!;
+      if (t.type === 'punct' && t.value === '*') {
+        idx--;
+        continue;
+      }
+      if (t.type === 'ident' && (t.value === 'async' || t.value === 'get' || t.value === 'set' || (ctx !== 'object' && t.value === 'static'))) {
+        idx--;
+        continue;
+      }
+      break;
     }
-    return true;
+    const before = idx >= 0 ? tokens[idx] : undefined;
+    if (!before) return false;
+    if (ctx === 'object') {
+      return before.type === 'punct' && (before.value === '{' || before.value === ',');
+    }
+    if (before.type === 'punct' && (before.value === '{' || before.value === ';' || before.value === '}')) {
+      return true;
+    }
+    const firstMethodTok = tokens[idx + 1]!;
+    const canEndClassField =
+      (before.type === 'ident' && !EXPR_PREV_KEYWORDS.has(before.value))
+      || before.type === 'number'
+      || before.type === 'string'
+      || before.type === 'template_full'
+      || before.type === 'template_tail'
+      || before.type === 'regex'
+      || (before.type === 'punct' && (before.value === ')' || before.value === ']' || before.value === '++' || before.value === '--'));
+    return firstMethodTok.lineBreakBefore && canEndClassField;
+  };
+
+  const isFnOrClassDeclName = (identIdx: number): boolean => {
+    const prev = tokens[identIdx - 1];
+    if (prev?.type === 'ident' && (prev.value === 'function' || prev.value === 'class')) return true;
+    return prev?.type === 'punct' && prev.value === '*'
+      && tokens[identIdx - 2]?.type === 'ident' && tokens[identIdx - 2]!.value === 'function';
   };
 
   const inspectCallFirstArg = (kind: 'import' | 'require', callIdentIdx: number, openParenIdx: number): void => {
@@ -754,7 +794,7 @@ function analyzeModuleDependencies(code: string): { specifiers: string[]; issues
       return;
     }
     const firstArg = firstCallArgTokens(tokens, openParenIdx, closeIdx);
-    const afterIsMethodBody = isSameLineMethodBody(callIdentIdx, closeIdx);
+    const afterIsMethodBody = isMethodDefinition(callIdentIdx, closeIdx);
     if (firstArg.length === 0) {
       if (!afterIsMethodBody) issues.push(`empty dynamic ${kind}()`);
       return;
@@ -776,10 +816,9 @@ function analyzeModuleDependencies(code: string): { specifiers: string[]; issues
       (t.value === 'getBuiltinModule' || t.value === 'createRequire' || t.value === 'dlopen')
       && tokens[k + 1]?.type === 'punct' && tokens[k + 1]!.value === '('
     ) {
-      const prev = tokens[k - 1];
-      if (!(prev?.type === 'ident' && (prev.value === 'function' || prev.value === 'class'))) {
+      if (!isFnOrClassDeclName(k)) {
         const closeIdx = findMatchingClose(tokens, k + 1);
-        if (closeIdx === -1 || !isSameLineMethodBody(k, closeIdx)) {
+        if (closeIdx === -1 || !isMethodDefinition(k, closeIdx)) {
           issues.push(`disallowed dynamic loader call ${t.value}()`);
         }
       }
@@ -789,8 +828,7 @@ function analyzeModuleDependencies(code: string): { specifiers: string[]; issues
     if (isMemberAccess(k)) continue;
 
     if (t.value === 'require') {
-      const prev = tokens[k - 1];
-      if (prev?.type === 'ident' && (prev.value === 'function' || prev.value === 'class')) continue;
+      if (isFnOrClassDeclName(k)) continue;
       if (tokens[k + 1]?.type === 'punct' && tokens[k + 1]!.value === '(') {
         inspectCallFirstArg('require', k, k + 1);
       }

@@ -649,6 +649,77 @@ describe('Core Runner Admission Registry', () => {
     }).ok).toBe(true);
   });
 
+  it.each([
+    [
+      'obj-newline-methods',
+      "const _m = {\n  import(x)\n  {\n    return x;\n  },\n  require(x)\n  {\n    return x;\n  },\n  getBuiltinModule(x)\n  {\n    return x;\n  },\n  createRequire(x)\n  {\n    return x;\n  },\n  dlopen(x)\n  {\n    return x;\n  },\n};",
+    ],
+    [
+      'obj-modifiers-comment-crlf-methods',
+      "const _m = {\n  async import(x) /* body */\n  {\n    return x;\n  },\n  *require(x)\r\n  {\n    yield x;\n  },\n  get getBuiltinModule()\n  {\n    return 1;\n  },\n};",
+    ],
+    [
+      'class-decl-newline-methods',
+      "class _MethodHolder {\n  import(x)\n  {\n    return x;\n  }\n  static require(x)\n  {\n    return x;\n  }\n  async getBuiltinModule(x)\n  {\n    return x;\n  }\n}",
+    ],
+    [
+      'class-expr-newline-methods',
+      "const _MethodExpr = class {\n  x = 1\n  import(x)\n  {\n    return x;\n  }\n  static *require(x)\n  {\n    yield x;\n  }\n};",
+    ],
+    [
+      'generator-fn-decl-newline',
+      "function* require(x)\n{\n  yield x;\n}\nasync function* getBuiltinModule(x)\n{\n  yield x;\n}",
+    ],
+  ] as const)('allows legitimate newline method definitions without false rejection: %s (P33-F05)', (label, prefix) => {
+    const tmpDist = makeTmpDir(`mac-nlmethod-${label}-`);
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    const runnersDir = join(tmpDist, 'runners');
+    const bridgeFile = join(runnersDir, 'claude.js');
+    writeFileSync(bridgeFile, `${prefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+    const shaBefore = computeBridgeArtifactSha256('claude', undefined, runnersDir);
+    const reportPath = join(tmpDist, 'report.json');
+    const report = {
+      schema: 'mac.conformance-report/0.2',
+      suite: 'mac.runner',
+      suite_version: '0.2.0',
+      protocol_version: '0.2',
+      subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: shaBefore },
+      profiles: [
+        { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+        { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+      ],
+      cases: [],
+      result: 'pass',
+      finished_at: '2026-12-03T00:00:00.000Z',
+    };
+    writeFileSync(reportPath, JSON.stringify(report));
+    const record = admissionFromConformanceReport(report, { reportPath, runnersDir });
+    expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir }).ok, `${label}: must admit`).toBe(true);
+  });
+
+  it.each([
+    ['method-default-param-dynamic', "const p = './closure-extra.js'; const _m = { import(x = import(p))\n{ return x; } };"],
+    ['method-body-dynamic', "const p = './closure-extra.js'; const _m = { import(x)\n{ return import(p); } };"],
+    ['fn-expr-body-nl-block', "const p = './closure-extra.js'; const _f = function() { import(p)\n{} };"],
+    ['class-static-block-nl-block', "const p = './closure-extra.js'; class _C { static { require(p)\n{} } }"],
+    ['obj-prop-value-dynamic', "const p = './closure-extra.js'; const _m = { a: import(p)\n};"],
+  ] as const)('still rejects real dynamic calls around method/class/fn-expr contexts: %s (P33-F05)', (label, prefix) => {
+    const tmpDist = makeTmpDir(`mac-nlmethod-reject-${label}-`);
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    const runnersDir = join(tmpDist, 'runners');
+    const bridgeFile = join(runnersDir, 'claude.js');
+    writeFileSync(join(runnersDir, 'closure-extra.js'), 'export const version = 1;\n');
+    writeFileSync(bridgeFile, `${prefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+    expect(() => computeBridgeArtifactSha256('claude', undefined, runnersDir), `${label}: hash must throw`)
+      .toThrow('artifact_boundary_invalid');
+    const base = admissionFromCertificationDoc('claude');
+    expect(verifyRunnerAdmission({ runner: 'claude', record: base, runnersDir }), `${label}: verify must reject`).toMatchObject({
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'artifact_boundary_invalid',
+    });
+  });
+
   it('treats / after expression } as division while preserving regex after block } (P33-F04)', () => {
     const setupIsolated = (name: string, bridgePrefix: string) => {
       const tmpDist = makeTmpDir(`mac-bdiv-${name}-`);
