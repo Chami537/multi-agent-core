@@ -4,14 +4,9 @@ const SENSITIVE_KEY_RE =
   /^(?:.*[_-])?(?:token|secret|password|passwd|passphrase|api_?key|authorization|cookie|cookies|credential|credentials|private_?key|session_?key|email)$/i;
 
 const URL_OR_UNIX_ABS_PATH_RE =
-  /\b(?:https?|wss?):\/\/[^\s"'`,;)}\]]+|\bfile:\/\/\/[^\s"'`,;)}\]]+|(?<![A-Za-z0-9_.-/])\/(?:[A-Za-z0-9._~+@%-]+\/)+[A-Za-z0-9._~+@%-]*/gi;
+  /\b(?:https?|wss?):\/\/[^\s"'`,;)}\]>]+|\bfile:\/\/[^\s"'`,;)}\]>]+|(?<![\p{L}\p{N}_.-])~\/[^\s"'`,;)}\]>]+|(?<![\p{L}\p{N}_.-/~])\/[^/\s"'`,;)}\]>][^\s"'`,;)}\]>]*/giu;
 
-const KNOWN_SINGLE_ROOT_RE =
-  /(?<![A-Za-z0-9_.-/])\/(?:home|Users|tmp|var|opt|etc|usr|root|mnt|srv|private)\b(?![A-Za-z0-9_.-/])/g;
-
-const TILDE_PATH_RE = /(?<![A-Za-z0-9_.-])~\/[A-Za-z0-9._~+@%/-]+/g;
-
-const WINDOWS_ABS_PATH_RE = /\b[A-Za-z]:[\\/][^\s"'`,;)}\]]+/g;
+const WINDOWS_ABS_PATH_RE = /\b[A-Za-z]:[\\/][^\s"'`,;)}\]>]*/g;
 
 /** Sanitize protocol-exposed text by redacting credentials and host absolute paths (Supervisor §16.3). */
 export function sanitizeText(text: string): string {
@@ -28,10 +23,7 @@ export function sanitizeText(text: string): string {
     return '[REDACTED_PATH]';
   });
 
-  return out
-    .replace(KNOWN_SINGLE_ROOT_RE, '[REDACTED_PATH]')
-    .replace(TILDE_PATH_RE, '[REDACTED_PATH]')
-    .replace(WINDOWS_ABS_PATH_RE, '[REDACTED_PATH]');
+  return out.replace(WINDOWS_ABS_PATH_RE, '[REDACTED_PATH]');
 }
 
 /** Recursively sanitize structured error details for non-admin protocol responses (Supervisor §16.3). */

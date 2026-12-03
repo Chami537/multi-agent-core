@@ -250,6 +250,79 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     expect(runBody.state_reason.detail.data.note).toBe('Bearer [REDACTED]');
   });
 
+  it.each([
+    {
+      name: 'single-segment root (/workspace)',
+      path: '/workspace',
+      extra: { note: 'cwd=/workspace mode=read_only/advisory' },
+      expectedNote: 'cwd=[REDACTED_PATH] mode=read_only/advisory',
+    },
+    {
+      name: 'non-ASCII path (/home/测试/项目)',
+      path: '/home/测试/项目',
+      extra: { note: 'tilde ~/测试/项目 and file:///home/测试/项目' },
+      expectedNote: 'tilde [REDACTED_PATH] and [REDACTED_PATH]',
+    },
+    {
+      name: 'deep ASCII path (/home/private-user/work/project)',
+      path: '/home/private-user/work/project',
+      extra: { note: 'remote https://api.openai.com/v1/responses ok' },
+      expectedNote: 'remote https://api.openai.com/v1/responses ok',
+    },
+  ])('sanitizes $name across state_reason message and detail for non-admin responses (P34-01)', async ({ path, extra, expectedNote }) => {
+    const runId = await createRun();
+    const rpcError = {
+      code: -32603,
+      message: `cannot launch in ${path}`,
+      data: {
+        workspace: path,
+        ...extra,
+      },
+    };
+    const stubScript = `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocol_version: '0.2', runner: { id: 'stub' }, extensions: [] } }) + '\\n');
+        else if (msg.method === 'capabilities') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { features: { cancel: { control_message: false, grace_s: 5 } } } }) + '\\n');
+        else if (msg.method === 'run.start') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: ${JSON.stringify(rpcError)} }) + '\\n');
+      });
+      rl.on('close', () => process.exit(0));
+    `;
+    const stubPath = join(root, `stub-path-${Math.random().toString(36).slice(2)}.cjs`);
+    writeFileSync(stubPath, stubScript);
+
+    const origLaunch = runtime.host.launch.bind(runtime.host);
+    runtime.host.launch = req => origLaunch({ ...req, command: [process.execPath, stubPath] });
+
+    runtime.start(runId);
+    await waitTerminal(runId);
+
+    const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+    expect(runRes.status).toBe(200);
+    const runBody = await runRes.json() as {
+      state: string;
+      state_reason: {
+        code: string;
+        message: string;
+        detail: {
+          rpc_code: number;
+          rpc_message: string;
+          data: { workspace: string; note: string };
+        };
+      };
+    };
+    expect(runBody.state).toBe('failed');
+    expect(runBody.state_reason.code).toBe('runner_internal');
+    expect(runBody.state_reason.message).toBe('cannot launch in [REDACTED_PATH]');
+    expect(runBody.state_reason.detail.rpc_message).toBe('cannot launch in [REDACTED_PATH]');
+    expect(runBody.state_reason.detail.data.workspace).toBe('[REDACTED_PATH]');
+    expect(runBody.state_reason.detail.data.note).toBe(expectedNote);
+    const serialized = JSON.stringify(runBody.state_reason);
+    expect(serialized).not.toContain(path);
+    expect(serialized).not.toContain('测试');
+  });
+
   it('rejects id=3 JSON-RPC response containing both result and error as protocol_violation (P34-04)', async () => {
     const runId = await createRun();
     const stubScript = `
