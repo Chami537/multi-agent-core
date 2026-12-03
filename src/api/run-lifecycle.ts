@@ -44,14 +44,14 @@ export function configureRunLifecycle(params: {
   runtime.setPrepareDispatchHook((run,now)=> {
     const meta=getRunMeta(run.id);if(!meta) return true;
     const task=store.db.prepare('SELECT payload FROM api_tasks WHERE id=?').get(run.taskId) as {payload:string};
-    const before=JSON.stringify([run.account,run.model,run.reasoningEffort,meta.placement]);
+    const before=JSON.stringify([run.account,run.model,run.reasoningEffort,run.inputMode,meta.placement]);
     const available=chooseDispatchTarget(run,meta,projectMap.get(run.projectId)!,JSON.parse(task.payload).level,params.runners,store);
-    if (before===JSON.stringify([run.account,run.model,run.reasoningEffort,meta.placement]) && ((available && run.state!=='held') || (!available && run.state==='held'))) return available;
+    if (before===JSON.stringify([run.account,run.model,run.reasoningEffort,run.inputMode,meta.placement]) && ((available && run.state!=='held') || (!available && run.state==='held'))) return available;
     store.transaction(()=> {
       const from=run.state;
       if(!available && run.state!=='held') move(run,'held','no_legal_target','T6',now);
       if(available && run.state==='held') move(run,'queued',null,'T7',now);
-      if(before!==JSON.stringify([run.account,run.model,run.reasoningEffort,meta.placement])) {
+      if(before!==JSON.stringify([run.account,run.model,run.reasoningEffort,run.inputMode,meta.placement])) {
         run.version++;store.emit('run.updated',{version:run.version,changes:{placement:meta.placement}},run,now);
       }
       store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta),run.id);

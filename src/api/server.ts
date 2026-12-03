@@ -2,7 +2,7 @@ import { planRehome, commitRehome } from './rehome.js';
 import { usageReport } from './usage.js';
 import type { BatchRun } from './review-policy.js';
 import { batchRequestValid, beginBatch, recoverBatches } from './batch-adjust.js';
-import { chooseDispatchTarget, specFromRun } from './dispatch.js';
+import { chooseDispatchTarget, inputModeFor, specFromRun } from './dispatch.js';
 import { policyJournal } from './model-policy.js';
 import { syncPausedApproval } from './approvals.js';
 import { loadModelPolicy, type ModelPolicyInput } from '../core/model-policy.js';
@@ -220,9 +220,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       waiting_s: rawTimeouts.waiting_s !== undefined ? (rawTimeouts.waiting_s as number | null) : (project.defaults.timeouts.waiting_s ?? null),
     };
 
-    const inputMode = resolved.interaction === 'interactive'
-      ? (resolved.runner.features.interaction.input === 'stdin' ? 'stdin' : 'resume')
-      : 'none';
+    const inputMode = inputModeFor(resolved);
     const readOnlyDegraded = primary.degraded.some(d => d.capability === 'read_only');
     const enforcedForbidden = Object.entries(primary.forbidden_guarantee)
       .filter(([, levels]) => levels.includes('enforced'))

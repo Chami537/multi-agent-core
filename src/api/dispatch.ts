@@ -35,8 +35,12 @@ export function chooseDispatchTarget(run: Run, meta: RunMetadata, project: Proje
   }
   return false;
 }
+/** How an interactive run takes input follows the runner it is placed on (stdin vs resume), never the primary's. */
+export function inputModeFor(resolved: ResolvedRunTarget): Run['inputMode'] {
+  return resolved.interaction==='interactive'?(resolved.runner.features.interaction.input==='stdin'?'stdin':'resume'):'none';
+}
 function setTarget(run: Run, meta: RunMetadata, resolved: ResolvedRunTarget, c: ResolvedRunTarget['candidates'][number], fallbackIndex: number|null): void {
-  run.runner=c.runner;run.account=c.account;run.model=c.model;run.reasoningEffort=c.reasoning_effort;run.resolvedNativeEffort=c.resolved_native;run.modelAliases=[...c.aliases];
+  run.runner=c.runner;run.inputMode=inputModeFor(resolved);run.account=c.account;run.model=c.model;run.reasoningEffort=c.reasoning_effort;run.resolvedNativeEffort=c.resolved_native;run.modelAliases=[...c.aliases];
   run.readOnly=resolved.read_only&&!c.degraded.some(d=>d.capability==='read_only');run.forbidden=Object.entries(c.forbidden_guarantee).filter(([,v])=>v.includes('enforced')).map(([k])=>k);
   meta.placement.runner=c.runner;meta.placement.account=c.account;meta.placement.active_fallback_index=fallbackIndex;
   meta.model_record.resolved=c.model;meta.model_record.tier=c.tier;meta.effort_record.resolved_native=c.resolved_native;
