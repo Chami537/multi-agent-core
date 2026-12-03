@@ -49,11 +49,23 @@ export class Runtime {
   private readonly timing: Timing;
   private readonly runnerSources: (readonly RunnerCapability[])[];
   private readonly hostConfig: HostConfig;
+  private projectLimits: Readonly<Record<string, number>> = {};
+  private serverGlobalLimit: number | null = null;
   // Later sources win; an array is kept by reference, so later changes to it are seen.
   registerRunners(runners: readonly RunnerCapability[]): void { this.runnerSources.push(runners); }
+  get configuredGlobalLimit(): number | undefined { return this.options.globalLimit; }
+  setSchedulerLimits(limits: { globalLimit?: number; projectLimits?: Readonly<Record<string, number>> }): void {
+    if (limits.globalLimit !== undefined) this.serverGlobalLimit = limits.globalLimit;
+    if (limits.projectLimits !== undefined) this.projectLimits = { ...limits.projectLimits };
+  }
+  private findRunnerCapability(id: string): RunnerCapability | undefined {
+    for (let i = this.runnerSources.length - 1; i >= 0; i--) { const found = this.runnerSources[i]!.find(c => c.id === id); if (found) return found; }
+    return undefined;
+  }
   private runnerCapability(id: string): RunnerCapability {
     bridgeOf(id, this.hostConfig);
-    for (let i = this.runnerSources.length - 1; i >= 0; i--) { const found = this.runnerSources[i]!.find(c => c.id === id); if (found) return found; }
+    const found = this.findRunnerCapability(id);
+    if (found) return found;
     throw new Error(`runner_unregistered: runner ${id} has no registered capability entry`);
   }
   // The account must be one the runner registered: never another account's models and efforts (HTTP: ACCOUNT_UNKNOWN).
@@ -146,17 +158,38 @@ export class Runtime {
     return run;
   }
   private snapshot(): Snapshot {
+    const globalLimit = this.options.globalLimit ?? this.serverGlobalLimit ?? 1;
     const accounts: Snapshot['accounts'] & Record<string, { limit: number; healthy: boolean; frozenUntil: number | null }> = {};
     const runs = this.store.list().sort((a,b)=>(b.priority??50)-(a.priority??50)).map(run => {
       const facts = run.segment ? this.host.facts(run.runDir, run.segment) : null;
-      accounts[run.account] = { limit: this.options.globalLimit ?? 1, healthy: true, frozenUntil: null };
-      return { id: run.id, state: run.state, inputMode: run.inputMode, reservation: run.reservation, projectId: run.projectId, account: run.account,
+      const accountKey = `${run.runner}\0${run.account}`;
+      if (!Object.hasOwn(accounts, accountKey)) {
+        const runnerCap = this.findRunnerCapability(run.runner);
+        const accountCap = runnerCap?.accounts.find(a => a.id === run.account);
+        if (runnerCap && accountCap) {
+          const rawLimit = accountCap.concurrency?.limit;
+          const limit = typeof rawLimit === 'number' && Number.isSafeInteger(rawLimit) && rawLimit >= 0 ? rawLimit : globalLimit;
+          const untilMs = accountCap.quota?.until ? Date.parse(accountCap.quota.until) : NaN;
+          accounts[accountKey] = {
+            limit,
+            healthy: runnerCap.health.status !== 'down'
+              && runnerCap.admission.status === 'admitted'
+              && accountCap.admission.status === 'admitted'
+              && accountCap.status === 'available'
+              && accountCap.quota.state !== 'exhausted',
+            frozenUntil: Number.isFinite(untilMs) ? untilMs : null,
+          };
+        } else {
+          accounts[accountKey] = { limit: globalLimit, healthy: true, frozenUntil: null };
+        }
+      }
+      return { id: run.id, state: run.state, inputMode: run.inputMode, reservation: run.reservation, projectId: run.projectId, account: accountKey,
         intent: run.intent, intentConfirmed: run.intent?.status === 'spawned', shimAlive: facts?.shimAlive ?? false, groupAlive: facts?.groupAlive ?? false,
         pendingMessages: run.messages.filter(m => m.state === 'pending').length, lease: 'none' as const,
         budgetRemaining: run.maxSteps === null || (run.usage.steps ?? 0) < run.maxSteps,
         deadlines: this.deadlines(run), finalizing: run.finalizing, stopping: !!run.stop };
     });
-    return { runs, globalLimit: this.options.globalLimit ?? 1, projectLimits: {}, accounts };
+    return { runs, globalLimit, projectLimits: this.projectLimits, accounts };
   }
   private deadlines(run: Run): { total: number | null; idle: number | null; waiting: number | null } {
     const { clocks: c, timeouts: t } = run;

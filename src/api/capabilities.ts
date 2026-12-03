@@ -52,7 +52,8 @@ export function buildCapabilitiesPayload(params: {
     if (r.reservation) {
       running++;
       projectRunning[r.projectId] = (projectRunning[r.projectId] ?? 0) + 1;
-      accountRunning[r.account] = (accountRunning[r.account] ?? 0) + 1;
+      const accountKey = `${r.runner}\0${r.account}`;
+      accountRunning[accountKey] = (accountRunning[accountKey] ?? 0) + 1;
     }
     if (r.state === 'queued') queued++;
     else if (r.state === 'blocked') blocked++;
@@ -68,7 +69,7 @@ export function buildCapabilitiesPayload(params: {
         .filter(a => a.admission.status === 'admitted')
         .map(a => ({
           ...a,
-          concurrency: { ...a.concurrency, running: accountRunning[a.id] ?? a.concurrency.running },
+          concurrency: { ...a.concurrency, running: accountRunning[`${r.id}\0${a.id}`] ?? a.concurrency.running },
           models: a.models.map(m => ({ ...m, efforts: effortNames(m.efforts) })),
         })),
     }));
