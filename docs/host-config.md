@@ -68,3 +68,10 @@
 带模型策略上下文的 run 每段仍写 `caps-<段>.json`（`{effort, native}` 口径）。只有 fake 接受 `--caps <文件>`；
 真桥的参数解析不认 `--caps` 与 `--resume`（遇到即 exit 64），目录由桥向原生 CLI 查询，续接由 `run.start.resume` 表达，
 所以核心不给真桥传这两个参数。
+
+## live 验证
+
+`node tools/live/native-launch.mjs [--runners claude,codex,copilot,antigravity] [--out <目录>]`（计费，不进 `npm test`）：
+写宿主配置文件并经 `MAC_HOST_CONFIG` 交给 Runtime，对每家用核心解析出的端点开一次控制会话（不计费）取目录登记能力条目，
+再只经 `Runtime.create/start/tick` 跑一单最小真实 run（建 `hello.txt`）。copilot、antigravity 的账号目录是 `<out>/accounts/<runner>`，
+其中的 `.copilot`、`.config/gh`、`.cache/copilot` 或 `.gemini` 链到真实目录。证据写在 `<out>/evidence.json`。
