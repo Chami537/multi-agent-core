@@ -85,6 +85,62 @@ describe('SQLite event transaction and NDJSON recovery',()=>{
     expect(!!store.get(r.id).protocolViolation).toBe(violation);
     if(!violation)expect(store.get(r.id).candidate?.data.outcome).toBe('completed');
   });
+  it('maps well-formed JSON-RPC errors on run.start (id=3) to bridge errors without protocol_violation',()=>{
+    // -32005 EFFORT_UNSUPPORTED -> invalid_request + runner_validate_gap alert
+    {
+      const {store,r,path}=fixture();
+      const initOk=JSON.stringify({jsonrpc:'2.0',id:1,result:{protocol_version:'0.2'}})+'\n';
+      const capsOk=JSON.stringify({jsonrpc:'2.0',id:2,result:{models:[]}})+'\n';
+      const startErr=JSON.stringify({jsonrpc:'2.0',id:3,error:{code:-32005,message:'rejected',data:{violations:[{rule:'EFFORT_UNSUPPORTED',path:'reasoning_effort.native',message:'effort low maps to native low'}]}}})+'\n';
+      writeFileSync(path,initOk+capsOk+startErr);
+      ingest(store,r.id,path);
+      const updated=store.get(r.id);
+      expect(updated.protocolViolation).toBeNull();
+      expect(store.db.prepare("SELECT * FROM diagnostics WHERE run_id=? AND kind='protocol_violation'").all(r.id)).toHaveLength(0);
+      expect(updated.candidate?.data.outcome).toBe('failed');
+      expect(updated.candidate?.data.work_started).toBe(false);
+      expect(updated.candidate?.data.error).toMatchObject({
+        code:'invalid_request',
+        category:'request',
+        detail:{rpc_code:-32005,violations:[{rule:'EFFORT_UNSUPPORTED'}]},
+      });
+      const alerts=store.eventsSince(0,1000).events.filter(e=>e.type==='alert' && e.run_id===r.id);
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.data.kind).toBe('runner_validate_gap');
+    }
+    // -32005 MODEL_UNKNOWN -> model_unavailable
+    {
+      const {store,r,path}=fixture();
+      const startErr=JSON.stringify({jsonrpc:'2.0',id:3,error:{code:-32005,message:'rejected',data:{violations:[{rule:'MODEL_UNKNOWN',path:'model.id',message:'unknown model'}]}}})+'\n';
+      writeFileSync(path,startErr);
+      ingest(store,r.id,path);
+      expect(store.get(r.id).protocolViolation).toBeNull();
+      expect(store.get(r.id).candidate?.data.error?.code).toBe('model_unavailable');
+    }
+    // -32602 invalid_params -> invalid_request
+    {
+      const {store,r,path}=fixture();
+      writeFileSync(path,JSON.stringify({jsonrpc:'2.0',id:3,error:{code:-32602,message:'invalid start'}})+'\n');
+      ingest(store,r.id,path);
+      expect(store.get(r.id).protocolViolation).toBeNull();
+      expect(store.get(r.id).candidate?.data.error?.code).toBe('invalid_request');
+    }
+    // -32603 internal_error -> runner_internal
+    {
+      const {store,r,path}=fixture();
+      writeFileSync(path,JSON.stringify({jsonrpc:'2.0',id:3,error:{code:-32603,message:'bridge crash'}})+'\n');
+      ingest(store,r.id,path);
+      expect(store.get(r.id).protocolViolation).toBeNull();
+      expect(store.get(r.id).candidate?.data.error?.code).toBe('runner_internal');
+    }
+    // Malformed error object on id=3 still triggers protocol_violation
+    {
+      const {store,r,path}=fixture();
+      writeFileSync(path,JSON.stringify({jsonrpc:'2.0',id:3,error:'not-an-object'})+'\n');
+      ingest(store,r.id,path);
+      expect(store.get(r.id).protocolViolation).toContain('unexpected_rpc_frame');
+    }
+  });
   it('repairs a partial tail only after writer lock is free AND producer/group are gone',()=>{
     const {dir,path}=fixture(); const text=start(); writeFileSync(path,text+'partial秘密');
     const producer={shim:{pid:999_999_999,start:'0',boot:bootId()},pgid:null,boot:bootId()};

@@ -101,6 +101,61 @@ export function serializeRunResult(run: Run, meta: RunMetadata): Record<string, 
   };
 }
 
+const REASON_META: Record<string, { category: string; source: string; retryable: boolean }> = {
+  completed: { category: 'completed', source: 'runner', retryable: false },
+  awaiting_input: { category: 'completed', source: 'runner', retryable: false },
+  deliverable_invalid: { category: 'agent', source: 'framework', retryable: false },
+  quota_exhausted: { category: 'environment', source: 'runner', retryable: true },
+  rate_limited: { category: 'environment', source: 'runner', retryable: true },
+  auth_failed: { category: 'environment', source: 'runner', retryable: true },
+  gateway_unavailable: { category: 'environment', source: 'runner', retryable: true },
+  upstream_unavailable: { category: 'environment', source: 'runner', retryable: true },
+  service_unavailable: { category: 'environment', source: 'runner', retryable: true },
+  region_restricted: { category: 'environment', source: 'runner', retryable: false },
+  host_restart: { category: 'environment', source: 'framework', retryable: true },
+  recovery_failed: { category: 'environment', source: 'framework', retryable: true },
+  launch_failed: { category: 'environment', source: 'framework', retryable: false },
+  preservation_failed: { category: 'framework', source: 'framework', retryable: false },
+  workspace_error: { category: 'framework', source: 'framework', retryable: false },
+  precondition_stale: { category: 'supervisor', source: 'framework', retryable: false },
+  timeout_total: { category: 'guard', source: 'framework', retryable: true },
+  timeout_idle: { category: 'guard', source: 'framework', retryable: true },
+  timeout_waiting: { category: 'guard', source: 'framework', retryable: true },
+  memory_limit: { category: 'guard', source: 'framework', retryable: false },
+  budget_exceeded: { category: 'guard', source: 'framework', retryable: false },
+  model_policy_breach: { category: 'guard', source: 'framework', retryable: false },
+  step_limit_reached: { category: 'guard', source: 'runner', retryable: false },
+  model_unavailable: { category: 'capability', source: 'runner', retryable: false },
+  invalid_request: { category: 'capability', source: 'runner', retryable: false },
+  context_overflow: { category: 'agent', source: 'runner', retryable: false },
+  permission_blocked: { category: 'agent', source: 'runner', retryable: false },
+  runner_internal: { category: 'runner', source: 'runner', retryable: false },
+  protocol_violation: { category: 'runner', source: 'framework', retryable: false },
+  supervisor_cancel: { category: 'supervisor', source: 'supervisor', retryable: false },
+  supervisor_pause: { category: 'supervisor', source: 'supervisor', retryable: false },
+  superseded: { category: 'supervisor', source: 'framework', retryable: false },
+};
+
+function serializeStateReason(run: Run): Record<string, unknown> | null {
+  if (!run.reason) return null;
+  const base = run.reason === 'runner_crash'
+    ? { category: 'environment', source: run.candidate?.source === 'runner' ? 'runner' : 'framework', retryable: true }
+    : (REASON_META[run.reason] ?? { category: 'framework', source: 'framework', retryable: false });
+  const err = run.candidate?.data.error;
+  const errMatches = err && (err.code ?? 'runner_internal') === run.reason;
+  const message = errMatches && typeof err.message === 'string' && err.message ? err.message : run.reason;
+  const detail = errMatches && err.detail && typeof err.detail === 'object' && !Array.isArray(err.detail) ? err.detail : null;
+  return {
+    code: run.reason,
+    category: base.category,
+    source: base.source,
+    message,
+    retryable: base.retryable,
+    retry_after_s: null,
+    detail,
+  };
+}
+
 export function serializeRun(run: Run, meta: RunMetadata, release: ReleaseState | null): Record<string, unknown> {
   const { model_record, effort_record } = buildModelAndEffortRecords(run, meta);
 
@@ -114,17 +169,7 @@ export function serializeRun(run: Run, meta: RunMetadata, release: ReleaseState 
     title: meta.title,
     instructions: meta.instructions,
     state: run.state,
-    state_reason: run.reason
-      ? {
-          code: run.reason,
-          category: run.reason === 'model_policy_breach' ? 'guard' : 'framework',
-          source: 'framework',
-          message: run.reason,
-          retryable: false,
-          retry_after_s: null,
-          detail: null,
-        }
-      : null,
+    state_reason: serializeStateReason(run),
     state_changed_at: meta.created_at,
     occupies_slot: run.reservation,
     waiting_on: null,

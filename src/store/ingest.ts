@@ -1,15 +1,72 @@
 import { reconcileStoredPolicy, journalPolicyCandidate } from './model-policy.js';
 import { recordCandidate } from '../core/lifecycle.js';
-import type { Finished } from '../core/types.js';
+import { emptyUsage, type Finished, type Run, type RunnerEvent } from '../core/types.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { buildModelAndEffortRecords } from '../core/model-records.js';
 import type { RunMetadata } from '../api/types.js';
 import { applyEvent } from '../core/reducer.js';
-import type { Run, RunnerEvent } from '../core/types.js';
 import { Store } from './database.js';
 
 class ProtocolError extends Error {}
+
+interface JsonRpcErrorPayload { code: number; message: string; data?: unknown }
+
+function isJsonRpcError(error: unknown): error is JsonRpcErrorPayload {
+  if (!error || typeof error !== 'object' || Array.isArray(error)) return false;
+  const obj = error as Record<string, unknown>;
+  return typeof obj.code === 'number' && Number.isInteger(obj.code) && typeof obj.message === 'string';
+}
+
+function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
+  error: NonNullable<Finished['error']>;
+  validateGapViolations: unknown[] | null;
+} {
+  const dataObj = rpc.data && typeof rpc.data === 'object' && !Array.isArray(rpc.data)
+    ? rpc.data as Record<string, unknown>
+    : null;
+  const violations = dataObj && Array.isArray(dataObj.violations)
+    ? dataObj.violations as { rule?: unknown; path?: unknown; message?: unknown }[]
+    : [];
+
+  let code = 'runner_internal';
+  let category = 'runner';
+  let validateGapViolations: unknown[] | null = null;
+  let message = rpc.message;
+
+  if (rpc.code === -32005) {
+    const modelUnknownOnly = violations.length > 0 && violations.every(v => v && typeof v === 'object' && v.rule === 'MODEL_UNKNOWN');
+    code = modelUnknownOnly ? 'model_unavailable' : 'invalid_request';
+    category = 'request';
+    validateGapViolations = violations;
+    if (violations.length > 0) {
+      const summary = violations
+        .map(v => [v?.rule, v?.message].filter(x => typeof x === 'string' && x.length > 0).join(': '))
+        .filter(Boolean)
+        .join('; ');
+      if (summary) message = summary;
+    }
+  } else if (rpc.code === -32602 || rpc.code === -32006) {
+    code = 'invalid_request';
+    category = 'request';
+  }
+
+  const detail: Record<string, unknown> = { rpc_code: rpc.code, rpc_message: rpc.message };
+  if (violations.length > 0) detail.violations = violations;
+  else if (rpc.data !== undefined && rpc.data !== null) detail.data = rpc.data;
+
+  return {
+    error: {
+      code,
+      category,
+      scope: code === 'model_unavailable' ? 'account' : 'run',
+      message,
+      retryable: false,
+      detail,
+    },
+    validateGapViolations,
+  };
+}
 export interface Cursor { offset: number; lastSeq: number; finished: boolean; finishedOffset: number | null }
 export function cursor(store: Store, runId: string, segment: number): Cursor {
   const r = store.db.prepare('SELECT * FROM cursors WHERE run_id=? AND segment=?').get(runId, segment);
@@ -98,8 +155,37 @@ export function ingest(store: Store, runId: string, path: string, now = Date.now
           count++;
         } else {
           // The shim's initial capabilities request is id 2; refusal keeps SIGTERM fallback.
+          // run.start is id 3; a well-formed JSON-RPC error before session.started is a runner start rejection, not a protocol violation.
           const capabilitiesError = frame.id === 2 && c.lastSeq === 0;
-          if (!('id' in frame) || (frame.error && !capabilitiesError) || (c.finishedOffset !== null && offset > c.finishedOffset)) throw new ProtocolError('unexpected_rpc_frame');
+          const runStartError = frame.id === 3 && c.lastSeq === 0 && !c.finished && !run.candidate && isJsonRpcError(frame.error);
+          if (!('id' in frame) || (frame.error && !capabilitiesError && !runStartError) || (c.finishedOffset !== null && offset > c.finishedOffset)) throw new ProtocolError('unexpected_rpc_frame');
+          if (runStartError) {
+            const mapped = mapRunStartRpcError(frame.error as JsonRpcErrorPayload);
+            recordCandidate(run, {
+              outcome: 'failed',
+              error: mapped.error,
+              work_started: false,
+              final_message: null,
+              usage: run.segmentUsage[run.segment] ?? emptyUsage(),
+              model: {},
+              reasoning_effort: {},
+              steps: null,
+              turns: null,
+              resume_token: null,
+              native_session_id: null,
+              native_exit: null,
+            }, now, 'runner');
+            c.finished = true;
+            c.finishedOffset = offset;
+            if (mapped.validateGapViolations !== null) {
+              store.emit('alert', {
+                kind: 'runner_validate_gap',
+                subject: { run_id: run.id },
+                message: mapped.error.message,
+                detail: mapped.error.detail,
+              }, run, now);
+            }
+          }
           if (typeof frame.id === 'string' && frame.result?.accepted) {
             const command = store.db.prepare('SELECT params,method FROM commands WHERE run_id=? AND segment=? AND command_id=?').get(run.id,run.segment,frame.id);
             if (command) {
