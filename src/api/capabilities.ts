@@ -1,5 +1,7 @@
 import { effortNames } from '../core/launch.js';
+import { applyAdmissionRecord } from '../core/admission.js';
 import type { ModelPolicy } from '../core/model-policy.js';
+import type { RunnerAdmissionVerifier } from './validation.js';
 import type { Store } from '../store/database.js';
 import { canonicalJson, sha256Hex } from './protocol.js';
 import {
@@ -38,6 +40,7 @@ export function buildCapabilitiesPayload(params: {
   projectLimits: Record<string, number>;
   globalLimit: number;
   now?: number;
+  admissionCheck?: RunnerAdmissionVerifier | undefined;
 }): { payload: Record<string, unknown>; etag: string } {
   const runs = params.store.list();
   let running = 0;
@@ -61,8 +64,24 @@ export function buildCapabilitiesPayload(params: {
     else if (r.state === 'paused') paused++;
   }
 
+  const dynamicUnadmitted: UnadmittedEntry[] = [...params.unadmitted];
+  const seenUnadmitted = new Set(dynamicUnadmitted.map(u => `${u.runner}\0${u.account ?? ''}`));
+
   const runners = params.runners
     .filter(r => r.accounts.some(a => a.admission.status === 'admitted'))
+    .flatMap(r => {
+      if (!params.admissionCheck) return [r];
+      const check = params.admissionCheck(r.id, r);
+      if (!check.ok) {
+        const key = `${r.id}\0`;
+        if (!seenUnadmitted.has(key)) {
+          seenUnadmitted.add(key);
+          dynamicUnadmitted.push({ runner: r.id, account: null, reason: check.reason });
+        }
+        return [];
+      }
+      return [applyAdmissionRecord(r, check.record)];
+    })
     .map(r => ({
       ...r,
       accounts: r.accounts
@@ -86,7 +105,7 @@ export function buildCapabilitiesPayload(params: {
     vocabulary: VOCABULARY,
     model_policy: params.modelPolicy,
     runners,
-    unadmitted: params.unadmitted,
+    unadmitted: dynamicUnadmitted,
   };
   const etag = `"${sha256Hex(canonicalJson(stableForEtag)).slice(0, 16)}"`;
 
@@ -105,7 +124,7 @@ export function buildCapabilitiesPayload(params: {
       paused,
     },
     runners,
-    unadmitted: params.unadmitted,
+    unadmitted: dynamicUnadmitted,
   };
 
   return { payload, etag };

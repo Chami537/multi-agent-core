@@ -1,3 +1,4 @@
+import type { AdmissionRegistryInput } from '../core/admission.js';
 import type { ModelPolicyInput, PolicyOverride, TaskClass } from '../core/model-policy.js';
 import type { ModelPolicyRecord } from '../core/model-policy-admission.js';
 import type { Runtime } from '../core/runtime.js';
@@ -189,6 +190,8 @@ export interface ServerConfig {
   projects: ProjectConfig[];
   runners: RunnerCapability[];
   unadmitted?: UnadmittedEntry[];
+  admissionRegistry?: AdmissionRegistryInput;
+  enforceAdmission?: boolean;
   runBranchPrefix?: string;
   idempotencyWindowMs?: number;
   host?: string;

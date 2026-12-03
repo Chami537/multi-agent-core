@@ -6,7 +6,7 @@ import { EFFORT_LADDER, TIERS, type ModelPolicy } from '../core/model-policy.js'
 import type { IdempotencyManager, IdempotencyScope } from './idempotency.js';
 import { chooseDispatchTarget, specFromRun } from './dispatch.js';
 import { validateSelection, decisionJournal } from './model-policy.js';
-import { validateRunSpec } from './validation.js';
+import { validateRunSpec, type RunnerAdmissionVerifier } from './validation.js';
 import type { ProjectConfig, RunMetadata, RunnerCapability, TaskRecord } from './types.js';
 
 export interface BatchRequest {
@@ -16,7 +16,7 @@ export interface BatchRequest {
 interface Plan {
   scope:IdempotencyScope;request:BatchRequest;by:string;projects:string[];targets:{id:string;version:number}[];results:Record<string,unknown>[];
 }
-export interface BatchContext {store:Store;runners:RunnerCapability[];projectMap:Map<string,ProjectConfig>;policy:()=>ModelPolicy;idempotency:IdempotencyManager}
+export interface BatchContext {store:Store;runners:RunnerCapability[];projectMap:Map<string,ProjectConfig>;policy:()=>ModelPolicy;idempotency:IdempotencyManager;admissionCheck?:RunnerAdmissionVerifier|undefined}
 const eligibleStates=['queued','blocked','held','paused'];
 export function batchRequestValid(body:Record<string,unknown>): body is unknown & BatchRequest & Record<string,unknown> {
   const f=body.filter,a=body.adjust;
@@ -48,11 +48,11 @@ function item(ctx:BatchContext,plan:Plan,target:Plan['targets'][number],commit:b
   const from={model:String(spec.model),reasoning_effort:String(spec.reasoning_effort)};
   // Unclassified targets must report the policy error even if adjustment cannot be computed.
   if(!meta.model_policy?.task_class) {
-    const validation=validateSelection({spec,pathPrefix:'',policy:ctx.policy(),store,by:plan.by,decide:false,previous:meta.model_policy,operation:'batch_adjust',waiversExplicit:false,taskLevel:task.level,project,runners:ctx.runners});
+    const validation=validateSelection({spec,pathPrefix:'',policy:ctx.policy(),store,by:plan.by,decide:false,previous:meta.model_policy,operation:'batch_adjust',waiversExplicit:false,taskLevel:task.level,project,runners:ctx.runners,admissionCheck:ctx.admissionCheck});
     return skip('validation_failed',{violations:validation.violations});
   }
   if(spec.reasoning_effort==='default') return skip('not_adjustable');
-  const before=validateRunSpec({spec,pathPrefix:'',taskLevel:task.level,project,runners:ctx.runners});
+  const before=validateRunSpec({spec,pathPrefix:'',taskLevel:task.level,project,runners:ctx.runners,admissionCheck:ctx.admissionCheck});
   if(!before.resolved) return skip('validation_failed',{violations:before.violations});
   let model=from.model,effort=from.reasoning_effort;
   const account=before.resolved.runner.accounts.find(a=>a.id===meta.placement.account) ?? before.resolved.runner.accounts.find(a=>a.id===before.resolved!.candidates[0]!.account)!;
@@ -76,13 +76,13 @@ function item(ctx:BatchContext,plan:Plan,target:Plan['targets'][number],commit:b
     if(!next) return skip(body.adjust.effort_delta<0?'at_floor':'at_ceiling');effort=next;
   }
   Object.assign(spec,{model,reasoning_effort:effort,tier_rationale:body.tier_rationale});
-  const check=validateSelection({spec,pathPrefix:'',policy:ctx.policy(),store,by:plan.by,decide:false,previous:meta.model_policy,operation:'batch_adjust',waiversExplicit:false,taskLevel:task.level,project,runners:ctx.runners});
+  const check=validateSelection({spec,pathPrefix:'',policy:ctx.policy(),store,by:plan.by,decide:false,previous:meta.model_policy,operation:'batch_adjust',waiversExplicit:false,taskLevel:task.level,project,runners:ctx.runners,admissionCheck:ctx.admissionCheck});
   for(const v of check.violations) if(v.path==='model'||v.path==='reasoning_effort') v.path=`${v.path}.requested`;
   if(check.violations.length) return skip('validation_failed',{violations:check.violations});
   if(commit) {
     meta.model_policy=check.modelPolicy!;meta.model_record.requested=model;meta.effort_record.requested=effort;meta.tier_rationale=body.tier_rationale;
     const fromState=run.state;
-    const available=chooseDispatchTarget(run,meta,project,task.level,ctx.runners,store);
+    const available=chooseDispatchTarget(run,meta,project,task.level,ctx.runners,store,ctx.admissionCheck);
     if(run.state!=='paused') {
       const to=meta.depends_on.some(id=>store.get(id).state!=='done')?'blocked':available?'queued':'held';
       if(to!==run.state) move(run,to,to==='blocked'?'dependency_pending':to==='held'?'no_legal_target':null,undefined);

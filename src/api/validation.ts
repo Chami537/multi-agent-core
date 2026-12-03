@@ -1,4 +1,5 @@
 import { effortNames, resolveNativeEffort } from '../core/launch.js';
+import type { AdmissionCheckResult } from '../core/admission.js';
 import { TASK_CLASSES, OVERRIDE_BOUNDS } from '../core/model-policy.js';
 import { effectiveFeatures } from './capabilities.js';
 import {
@@ -326,12 +327,15 @@ export interface ResolvedRunTarget {
   interaction: 'autonomous' | 'interactive';
 }
 
+export type RunnerAdmissionVerifier = (runnerId: string, runnerCap?: RunnerCapability) => AdmissionCheckResult;
+
 export function validateRunSpec(params: {
   spec: Record<string, unknown>;
   pathPrefix: string;
   taskLevel: Level;
   project: ProjectConfig;
   runners: RunnerCapability[];
+  admissionCheck?: RunnerAdmissionVerifier | undefined;
 }): {
   violations: Violation[];
   warnings: WarningItem[];
@@ -433,8 +437,34 @@ export function validateRunSpec(params: {
 
   const runner = runners.find(r => r.id === runnerId && r.admission.status === 'admitted' && r.accounts.some(a => a.admission.status === 'admitted'));
   if (!runner) {
+    if (params.admissionCheck) {
+      const adm = params.admissionCheck(runnerId);
+      if (!adm.ok) {
+        violations.push({
+          rule: 'RUNNER_UNKNOWN',
+          kind: 'capability',
+          path: `${pathPrefix}.runner`,
+          message: adm.message,
+          reason: adm.reason,
+        });
+        return { violations, warnings, resolved: null };
+      }
+    }
     violations.push({ rule: 'RUNNER_UNKNOWN', kind: 'capability', path: `${pathPrefix}.runner`, message: `Runner '${runnerId}' not found or not admitted` });
     return { violations, warnings, resolved: null };
+  }
+  if (params.admissionCheck) {
+    const adm = params.admissionCheck(runnerId, runner);
+    if (!adm.ok) {
+      violations.push({
+        rule: 'RUNNER_UNKNOWN',
+        kind: 'capability',
+        path: `${pathPrefix}.runner`,
+        message: adm.message,
+        reason: adm.reason,
+      });
+      return { violations, warnings, resolved: null };
+    }
   }
 
   let candidateAccounts: AccountCapability[] = runner.accounts.filter(a => a.admission.status === 'admitted');

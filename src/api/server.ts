@@ -67,6 +67,7 @@ import {
   versionedFields,
   validateRunSpecTypes,
   validateTaskLevel,
+  type RunnerAdmissionVerifier,
 } from './validation.js';
 import { configureRunLifecycle, recoverStartPreparations, verifyRulingSubject } from './run-lifecycle.js';
 import {
@@ -152,6 +153,17 @@ export function createApiServer(config: ServerConfig): ApiServer {
   const store = runtime.store;
   // The runtime launches only registered runners; this array stays live (tests and reloads mutate it in place).
   runtime.registerRunners(config.runners);
+  if (config.admissionRegistry !== undefined) {
+    runtime.registerAdmissions(config.admissionRegistry);
+  }
+  const enforceAdmission = config.enforceAdmission
+    ?? (config.admissionRegistry !== undefined || runtime.admissionEnforced);
+  if (config.enforceAdmission !== undefined || config.admissionRegistry !== undefined) {
+    runtime.setAdmissionEnforcement(enforceAdmission);
+  }
+  const admissionCheck: RunnerAdmissionVerifier | undefined = enforceAdmission
+    ? (runnerId, runnerCap) => runtime.verifyAdmission(runnerId, Date.now(), runnerCap)
+    : undefined;
   const effectiveGlobalLimit = config.globalLimit ?? runtime.configuredGlobalLimit ?? 6;
   const configuredProjectLimits = Object.fromEntries(config.projects.map(p => [p.id, p.limits.concurrency]));
   runtime.setSchedulerLimits({ globalLimit: effectiveGlobalLimit, projectLimits: configuredProjectLimits });
@@ -211,6 +223,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       taskLevel,
       project,
       runners: config.runners,
+      admissionCheck,
     });
     const resolved = check.resolved!;
     const primary = resolved.candidates[0]!;
@@ -349,12 +362,12 @@ export function createApiServer(config: ServerConfig): ApiServer {
       client_ref: typeof spec.client_ref === 'string' ? spec.client_ref : null,
     };
 
-    if (!chooseDispatchTarget(run,meta,project,taskLevel,config.runners,store)) {run.state='held';run.reason='no_legal_target';}
+    if (!chooseDispatchTarget(run,meta,project,taskLevel,config.runners,store,admissionCheck)) {run.state='held';run.reason='no_legal_target';}
     if(meta.depends_on.some(id=>!store.db.prepare('SELECT id FROM runs WHERE id=?').get(id)||store.get(id).state!=='done')) {run.state='blocked';run.reason='dependency_pending';}
     return { run, meta, warnings: check.warnings };
   };
 
-  configureRunLifecycle({ runtime, store, projectMap, getRunMeta, runners:config.runners, onInterrupted(run,meta,now) {
+  configureRunLifecycle({ runtime, store, projectMap, getRunMeta, runners:config.runners, admissionCheck, onInterrupted(run,meta,now) {
     if(meta.on_interrupt!=='auto_continue' || run.preservation.state==='failed' || !['runner_crash','host_restart','recovery_failed','auth_failed','gateway_unavailable','quota_exhausted','upstream_unavailable'].includes(run.reason??'')) return;
     if(store.db.prepare('SELECT run_id FROM api_auto_continues WHERE run_id=?').get(run.id)) return;
     store.db.prepare('INSERT INTO api_auto_continues(run_id) VALUES (?)').run(run.id);
@@ -367,7 +380,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
     const spec=specFromRun(meta,run);
     const sha=run.preservation.sha??run.workspaceHead??meta.base.sha;
     spec.base=sha?{kind:'commit',sha}:{kind:meta.base.kind,...(meta.base.ref?{ref:meta.base.ref}:{})};
-    const check=validateSelection({spec,pathPrefix:'overrides',policy:modelPolicy,store,by:'framework',decide:false,previous:meta.model_policy,operation:'auto_continue',waiversExplicit:false,classPath:'overrides.task_class',taskLevel:task.level,project,runners:config.runners});
+    const check=validateSelection({spec,pathPrefix:'overrides',policy:modelPolicy,store,by:'framework',decide:false,previous:meta.model_policy,operation:'auto_continue',waiversExplicit:false,classPath:'overrides.task_class',taskLevel:task.level,project,runners:config.runners,admissionCheck});
     if(check.violations.length) {
       store.emit('alert',{kind:'model_policy_auto_continue_blocked',subject:{run_id:run.id},detail:{source_run_id:run.id,task_class:meta.model_policy?.task_class??null,policy:{id:modelPolicy.id,version:modelPolicy.version},violations:check.violations}},run,now);
       policyJournal(store,meta,'auto_continue_blocked',{task_class:meta.model_policy?.task_class??null,policy:{id:modelPolicy.id,version:modelPolicy.version,sha256:modelPolicy.sha256},violations:check.violations},now);return;
@@ -572,6 +585,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         projectLimits,
         globalLimit: effectiveGlobalLimit,
         modelPolicy,
+        admissionCheck,
       });
       const ifNoneMatch = req.headers['if-none-match'];
       if (ifNoneMatch === etag) {
@@ -711,6 +725,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           taskLevel: level,
           project,
           runners: config.runners,
+          admissionCheck,
         });
         violations.push(...resRun.violations);
         warnings.push(...resRun.warnings);
@@ -846,7 +861,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       await withIdempotency(true,async scope=> {
         if(!batchRequestValid(bodyObj)) return {status:400,body:{error:{code:'invalid_request',message:'Invalid batch-adjust request',retryable:false,retry_after_s:null,request_id:requestId}}};
         if(bodyObj.filter.project_id&&!tokens.allowsProject(principal,bodyObj.filter.project_id)) return {status:403,body:{error:{code:'project_not_authorized',message:'Project not authorized',retryable:false,retry_after_s:null,request_id:requestId}}};
-        const body=beginBatch({store,runners:config.runners,projectMap,policy:()=>modelPolicy,idempotency},scope,bodyObj,principal.principal,principal.projects);
+        const body=beginBatch({store,runners:config.runners,projectMap,policy:()=>modelPolicy,idempotency,admissionCheck},scope,bodyObj,principal.principal,principal.projects);
         return {status:200,body,alreadyCommittedInTx:true,projectId:bodyObj.filter.project_id??null};
       });return;
     }
@@ -976,6 +991,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
                 taskLevel: bodyObj.level as Level,
                 project,
                 runners: config.runners,
+                admissionCheck,
               });
               violations.push(...resRun.violations);
               warnings.push(...resRun.warnings);
@@ -1270,7 +1286,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
             violations.push({ rule: 'SCHEMA_INVALID', kind: 'schema', path: `runs[${i}]`, message: 'RunSpec must be an object' });
             return;
           }
-          const resRun = validateSelection({ batchRuns:batchDescriptors(runsInput), policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), spec: r as Record<string, unknown>, pathPrefix: `runs[${i}]`, taskLevel: task.level, project, runners: config.runners });
+          const resRun = validateSelection({ batchRuns:batchDescriptors(runsInput), policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), spec: r as Record<string, unknown>, pathPrefix: `runs[${i}]`, taskLevel: task.level, project, runners: config.runners, admissionCheck });
           violations.push(...resRun.violations);
           warnings.push(...resRun.warnings);
         });
@@ -1816,6 +1832,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
         taskLevel,
         project,
         runners: config.runners,
+        admissionCheck,
       });
       if (check.violations.length > 0) {
         const schema=check.violations.some(v=>v.rule==='SCHEMA_INVALID');
@@ -1883,7 +1900,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       const serialized = store.transaction(() => {
         const from=run.state;
         const ready=meta.depends_on.every(id=>store.get(id).state==='done');
-        const available=chooseDispatchTarget(run,meta,project,taskLevel,config.runners,store);
+        const available=chooseDispatchTarget(run,meta,project,taskLevel,config.runners,store,admissionCheck);
         const to=ready?(available?'queued':'held'):'blocked';
         if(to!==run.state) {move(run,to,to==='blocked'?'dependency_pending':to==='held'?'no_legal_target':null);stateEvent(store,run,from,Date.now());}
         store.put(run);
@@ -2263,7 +2280,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
           waivers: overrides.waivers ?? meta.waivers,
           budget: overrides.budget ?? null,
         };
-        const check = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, inputFields:overrides,waiversExplicit:'waivers' in overrides, operation: 'continue', classPath: 'overrides.task_class', overridePath: 'overrides.policy_override', spec: newSpec, pathPrefix: 'overrides', taskLevel: task.level, project, runners: config.runners });
+        const check = validateSelection({ policy: modelPolicy, store, by: principal.principal, decide: principal.scopes.includes('decide'), previous: meta.model_policy, inputFields:overrides,waiversExplicit:'waivers' in overrides, operation: 'continue', classPath: 'overrides.task_class', overridePath: 'overrides.policy_override', spec: newSpec, pathPrefix: 'overrides', taskLevel: task.level, project, runners: config.runners, admissionCheck });
         if (check.violations.length > 0) {
           const schema=check.violations.some(v=>v.rule==='SCHEMA_INVALID');
           return { status: schema?400:422, body: { error: { code: schema?'invalid_request':'validation_failed', message: 'Validation failed on continue', retryable: false, retry_after_s: null, request_id: requestId, ...(schema?{details:{violations:check.violations.filter(v=>!v.rule.startsWith('MODEL_POLICY_'))}}:{violations:check.violations}) } }, projectId: meta.project_id };
@@ -2505,7 +2522,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       return true;
     },
     async listen(port = config.port ?? 0, host = config.host ?? '127.0.0.1') {
-      recoverBatches({store,runners:config.runners,projectMap,policy:()=>modelPolicy,idempotency});
+      recoverBatches({store,runners:config.runners,projectMap,policy:()=>modelPolicy,idempotency,admissionCheck});
       await recoverStartPreparations(runtime);
       await recoverWorktreeReleases({ store, projectMap });
       return new Promise((resolvePromise, rejectPromise) => {

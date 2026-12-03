@@ -1,5 +1,6 @@
 import { effortName, normalizeEffortEntries } from '../core/launch.js';
 import { chooseDispatchTarget } from './dispatch.js';
+import type { RunnerAdmissionVerifier } from './validation.js';
 import { move } from '../core/lifecycle.js';
 import { stateEvent } from '../store/ingest.js';
 import { syncPausedApproval } from './approvals.js';
@@ -38,6 +39,7 @@ export function configureRunLifecycle(params: {
   store: Store;
   projectMap: Map<string, ProjectConfig>;
   getRunMeta: (id: string) => RunMetadata | null;
+  admissionCheck?: RunnerAdmissionVerifier | undefined;
   onInterrupted?: (run: Run, meta: RunMetadata, now: number) => void;
 }): void {
   const { runtime, store, projectMap, getRunMeta } = params;
@@ -45,7 +47,22 @@ export function configureRunLifecycle(params: {
     const meta=getRunMeta(run.id);if(!meta) return true;
     const task=store.db.prepare('SELECT payload FROM api_tasks WHERE id=?').get(run.taskId) as {payload:string};
     const before=JSON.stringify([run.account,run.model,run.reasoningEffort,run.inputMode,meta.placement]);
-    const available=chooseDispatchTarget(run,meta,projectMap.get(run.projectId)!,JSON.parse(task.payload).level,params.runners,store);
+    const available=chooseDispatchTarget(run,meta,projectMap.get(run.projectId)!,JSON.parse(task.payload).level,params.runners,store,params.admissionCheck);
+    if (!available && params.admissionCheck) {
+      const placements = [meta.placement.runner, ...meta.placement.fallbacks.map(f => String((f as { runner?: unknown }).runner ?? ''))];
+      const anyAdmitted = placements.some(rId => Boolean(rId) && params.admissionCheck!(rId, params.runners.find(r => r.id === rId)).ok);
+      if (!anyAdmitted) {
+        if (run.state === 'held') {
+          store.transaction(() => {
+            const from = run.state;
+            move(run, 'queued', null, 'T7', now);
+            store.put(run);
+            stateEvent(store, run, from, now);
+          });
+        }
+        return true;
+      }
+    }
     if (before===JSON.stringify([run.account,run.model,run.reasoningEffort,run.inputMode,meta.placement]) && ((available && run.state!=='held') || (!available && run.state==='held'))) return available;
     store.transaction(()=> {
       const from=run.state;
@@ -185,7 +202,7 @@ export function configureRunLifecycle(params: {
       }
       const depStates=dm.depends_on.map(id=>id===run.id?run.state:store.get(id).state);
       const task=store.db.prepare('SELECT payload FROM api_tasks WHERE id=?').get(dm.task_id) as {payload:string};
-      const available=chooseDispatchTarget(dependent,dm,projectMap.get(dm.project_id)!,JSON.parse(task.payload).level,params.runners,store);
+      const available=chooseDispatchTarget(dependent,dm,projectMap.get(dm.project_id)!,JSON.parse(task.payload).level,params.runners,store,params.admissionCheck);
       const to=depStates.every(s=>s==='done')?(available?'queued':'held'):'blocked';
       if(to!==dependent.state) move(dependent,to,to==='blocked'?'dependency_failed':to==='held'?'no_legal_target':null,undefined,now);
       else if(oldMeta!==JSON.stringify(dm))dependent.version++;
