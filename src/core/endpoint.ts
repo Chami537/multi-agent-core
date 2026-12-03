@@ -22,6 +22,13 @@ const bridges: Readonly<Record<string, BridgeContract>> = {
   antigravity: { nativeBinFlag: '--agy-bin', caps: false, resumeFlag: false, needsAccount: true },
 };
 export const launchableRunners: readonly string[] = Object.keys(bridges);
+// Own properties only: a runner, bridge or account id such as `constructor` or `__proto__` must not reach Object.prototype.
+function own<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+function define<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, { value, enumerable: true, writable: true, configurable: true });
+}
 
 export interface RunnerHostConfig {
   // Launch this runner id on another runner's bridge (e.g. a simulated runner on `fake`). Explicit, never implied.
@@ -44,10 +51,10 @@ export function parseHostConfig(value: unknown): HostConfig {
     const e = entry as Record<string, unknown>;
     for (const key of Object.keys(e)) if (!['bridge', 'nativeBin', 'path', 'accounts'].includes(key)) invalid(`${runner}.${key} is not a host setting`);
     const out: RunnerHostConfig = {};
-    if (e.bridge !== undefined && (typeof e.bridge !== 'string' || !bridges[e.bridge])) invalid(`${runner}.bridge must be one of ${launchableRunners.join(', ')}`);
+    if (e.bridge !== undefined && (typeof e.bridge !== 'string' || !own(bridges, e.bridge))) invalid(`${runner}.bridge must be one of ${launchableRunners.join(', ')}`);
     if (e.bridge !== undefined) out.bridge = e.bridge as string;
-    else if (!bridges[runner]) invalid(`unknown runner ${runner} (no bridge; set ${runner}.bridge)`);
-    const contract = bridges[out.bridge ?? runner]!;
+    else if (!own(bridges, runner)) invalid(`unknown runner ${runner} (no bridge; set ${runner}.bridge)`);
+    const contract = own(bridges, out.bridge ?? runner)!;
     if (e.nativeBin !== undefined) {
       if (typeof e.nativeBin !== 'string' || !isAbsolute(e.nativeBin)) invalid(`${runner}.nativeBin must be an absolute path`);
       if (!contract.nativeBinFlag) invalid(`${runner} has no native binary`);
@@ -64,10 +71,10 @@ export function parseHostConfig(value: unknown): HostConfig {
       for (const [account, home] of Object.entries(e.accounts)) {
         if (!/^[\w-]+$/.test(account)) invalid(`${runner}.accounts has an invalid account id ${account}`);
         if (typeof home !== 'string' || !isAbsolute(home)) invalid(`${runner}.accounts.${account} must be an absolute path`);
-        out.accounts[account] = home;
+        define(out.accounts, account, home);
       }
     }
-    config[runner] = out;
+    define(config, runner, out);
   }
   return config;
 }
@@ -91,15 +98,15 @@ export function bridgeScript(runner: string): string { return fileURLToPath(new 
 
 // The bridge a runner id launches: its own, or the one host configuration names for it.
 export function bridgeOf(runner: string, config: HostConfig): string {
-  const bridge = config[runner]?.bridge ?? runner;
-  if (!bridges[bridge]) throw new Error(`runner_unknown: no bridge for runner ${runner} (launchable: ${launchableRunners.join(', ')})`);
+  const bridge = own(config, runner)?.bridge ?? runner;
+  if (!own(bridges, bridge)) throw new Error(`runner_unknown: no bridge for runner ${runner} (launchable: ${launchableRunners.join(', ')})`);
   return bridge;
 }
 export function resolveEndpoint(runner: string, account: string, config: HostConfig): Endpoint {
-  const bridge = bridgeOf(runner, config), contract = bridges[bridge]!;
+  const bridge = bridgeOf(runner, config), contract = own(bridges, bridge)!;
   const script = bridgeScript(bridge);
   if (!existsSync(script)) throw new Error(`runner_unknown: bridge ${script} is missing (build dist first)`);
-  const host = config[runner] ?? {}, home = host.accounts?.[account];
+  const host = own(config, runner) ?? {}, home = own(host.accounts, account);
   const env: Record<string, string> = {};
   if (home !== undefined) {
     if (!existsSync(home) || !statSync(home).isDirectory()) throw new Error(`account_home_missing: ${runner} account ${account} home ${home} is not a directory`);

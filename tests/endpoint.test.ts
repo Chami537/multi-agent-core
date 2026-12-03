@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultFakeCapabilities } from '../dist/api/capabilities.js';
-import { launchArgs, loadHostConfig, parseHostConfig, resolveEndpoint } from '../dist/core/endpoint.js';
+import { bridgeOf, launchArgs, loadHostConfig, parseHostConfig, resolveEndpoint } from '../dist/core/endpoint.js';
 import { safeEnvironment } from '../dist/host/manager.js';
 import type { Runtime } from '../dist/core/runtime.js';
 import type { ShimRequest } from '../dist/host/shim-types.js';
@@ -152,5 +152,25 @@ describe('native endpoint errors', () => {
     vi.stubEnv('MAC_HOST_CONFIG', file);
     expect(() => makeRuntime({ runners: [entry('claude')] })).toThrow(/^host_config_invalid: claude\.path/);
     expect(parseHostConfig({ claude: { path: '/opt/node/bin:/usr/bin:/bin' } })).toEqual({ claude: { path: '/opt/node/bin:/usr/bin:/bin' } });
+  });
+
+  it('only registered bridge names count: Object.prototype members are refused at load and at create', () => {
+    const names = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__'];
+    for (const name of names) {
+      expect(() => parseHostConfig({ sim: { bridge: name } }), name).toThrow(/^host_config_invalid: sim\.bridge must be one of/);
+      // JSON.parse keeps "__proto__" as an own key, exactly as a MAC_HOST_CONFIG file would.
+      expect(() => parseHostConfig(JSON.parse(`{"${name}": {}}`)), name).toThrow(/^host_config_invalid: unknown runner/);
+      expect(() => bridgeOf(name, {}), name).toThrow(/^runner_unknown/);
+      const rt = makeRuntime();
+      expect(() => rt.create({ runner: name, workspace: workspace(rt) }), name).toThrow(/^runner_unknown/);
+      expect(rt.store.list()).toHaveLength(0);
+    }
+    // A "__proto__" runner or account entry is an own entry, never the config's prototype.
+    const config = parseHostConfig(JSON.parse('{"__proto__": {"bridge": "fake"}, "codex": {"accounts": {"__proto__": "/srv/a"}}}'));
+    expect(Object.getPrototypeOf(config)).toBe(Object.prototype);
+    expect(Object.keys(config)).toEqual(['__proto__', 'codex']);
+    expect(bridgeOf('claude', config)).toBe('claude');
+    expect(Object.keys(config.codex!.accounts!)).toEqual(['__proto__']);
+    expect(() => resolveEndpoint('codex', 'constructor', config)).toThrow(/^account_unconfigured: codex account constructor/);
   });
 });
