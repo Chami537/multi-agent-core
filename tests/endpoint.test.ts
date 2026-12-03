@@ -142,4 +142,15 @@ describe('native endpoint errors', () => {
     vi.stubEnv('MAC_HOST_CONFIG', join(dir, 'missing.json'));
     expect(() => makeRuntime()).toThrow(/^host_config_invalid/);
   });
+
+  it('rejects a PATH with an empty or relative entry at load, so the workspace cannot supply the native CLI', () => {
+    for (const path of ['', '.', '.:/usr/bin:/bin', './bin:/usr/bin:/bin', 'bin:/usr/bin', ':/usr/bin:/bin', '/usr/bin::/bin', '/usr/bin:/bin:']) {
+      expect(() => parseHostConfig({ claude: { path } }), JSON.stringify(path)).toThrow(/^host_config_invalid: claude\.path must list absolute directories only/);
+    }
+    const dir = temp(), file = join(dir, 'host.json');
+    writeFileSync(file, JSON.stringify({ claude: { path: '.:/usr/bin:/bin', accounts: { 'claude-a': dir } } }));
+    vi.stubEnv('MAC_HOST_CONFIG', file);
+    expect(() => makeRuntime({ runners: [entry('claude')] })).toThrow(/^host_config_invalid: claude\.path/);
+    expect(parseHostConfig({ claude: { path: '/opt/node/bin:/usr/bin:/bin' } })).toEqual({ claude: { path: '/opt/node/bin:/usr/bin:/bin' } });
+  });
 });

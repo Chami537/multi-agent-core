@@ -39,9 +39,9 @@
 | `accounts.<账号>` | 绝对路径，作为该账号的 `MAC_ACCOUNT_HOME`；`MAC_ACCOUNT_ID` 为账号 id。真桥必填 |
 | `nativeBin` | 原生 CLI 的绝对路径，经桥自己的参数传入（`--claude-bin`、`--codex-bin`、`--copilot-bin`、`--agy-bin`）；缺省时桥在 `PATH` 上找 |
 | `bridge` | 让该 runner id 用另一家的桥拉起（如模拟 runner 用 `fake`）。只在显式配置时生效；无桥的 runner id 必须配它，否则配置无效 |
-| `path` | 桥及其原生进程的 `PATH`。真桥缺省为 `<核心所用 node 的目录>:/usr/bin:/bin`：codex、copilot 是 `#!/usr/bin/env node` 脚本 |
+| `path` | 桥及其原生进程的 `PATH`，每一项都须是绝对目录（空项、`.` 等相对项会按工作区解析，拒绝）。真桥缺省为 `<核心所用 node 的目录>:/usr/bin:/bin`：codex、copilot 是 `#!/usr/bin/env node` 脚本 |
 
-未知 runner、未知键、相对路径都会让配置加载失败（`host_config_invalid`）。
+未知 runner、未知键、相对路径（含 `path` 中的空项与相对项）都会让配置加载失败（`host_config_invalid`）。
 
 各桥如何用 `MAC_ACCOUNT_HOME`（以 `src/runners/*-map.ts` 的 `nativeEnv` 为准）：
 

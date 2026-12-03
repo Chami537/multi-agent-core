@@ -54,7 +54,8 @@ export function parseHostConfig(value: unknown): HostConfig {
       out.nativeBin = e.nativeBin;
     }
     if (e.path !== undefined) {
-      if (typeof e.path !== 'string' || !e.path) invalid(`${runner}.path must be a non-empty string`);
+      // An empty or relative entry resolves against the bridge's cwd, the workspace: its content could replace the native CLI.
+      if (typeof e.path !== 'string' || !e.path.split(':').every(isAbsolute)) invalid(`${runner}.path must list absolute directories only`);
       out.path = e.path;
     }
     if (e.accounts !== undefined) {
