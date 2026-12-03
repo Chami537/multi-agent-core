@@ -232,6 +232,30 @@ describe('Core Runner Admission Registry', () => {
     // runners/ subdirectory alone excludes core/types.js and host/* dependencies
     expect(() => computeBridgeArtifactSha256('claude', runnersDir, runnersDir)).toThrow('artifact_boundary_invalid');
 
+    // P33-F03: admissionFromCertificationDoc must NOT re-bless a changed bridge with 2026-12-02 certification
+    const claudeFile = join(runnersDir, 'claude.js');
+    const origClaude = readFileSync(claudeFile, 'utf8');
+    writeFileSync(claudeFile, `${origClaude}\n// changed bridge version without recertification\n`);
+    expect(() => admissionFromCertificationDoc('claude', { runnersDir })).toThrow('artifact_changed');
+
+    const newArtifactSha = computeBridgeArtifactSha256('claude', undefined, runnersDir);
+    expect(verifyRunnerAdmission({
+      runner: 'claude',
+      record: { ...base, artifact_sha256: newArtifactSha },
+      runnersDir,
+      now,
+    })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_identity_mismatch',
+      reason: 'report_identity_mismatch',
+    });
+    writeFileSync(claudeFile, origClaude);
+
+    // Modified certification doc must also be rejected
+    const fakeDoc = join(unrelatedDir, 'runner-certification.md');
+    writeFileSync(fakeDoc, '# Forged certification\n');
+    expect(() => admissionFromCertificationDoc('claude', { reportPath: fakeDoc })).toThrow('report_hash_mismatch');
+
     const wrongSuite = verifyRunnerAdmission({
       runner: 'claude',
       record: { ...base, suite_version: '0.1.0' },

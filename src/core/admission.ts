@@ -59,6 +59,8 @@ export interface LiveCertificationSpec {
   suite: string;
   suite_version: string;
   protocol_version: string;
+  report_sha256: string;
+  artifact_sha256: string;
   profiles: string[];
   admitted_at: string;
 }
@@ -66,6 +68,7 @@ export interface LiveCertificationSpec {
 export const DEFAULT_SUITE = 'mac.runner';
 export const DEFAULT_SUITE_VERSION = '0.2.0';
 export const DEFAULT_PROTOCOL_VERSION = '0.2';
+export const CERTIFIED_LIVE_DOC_SHA256 = '7443e1ad870e15209420b7b781f414786df1591e57b03986cf0c0660509a1739';
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const ZERO_SHA256 = '0'.repeat(64);
 const SLUG_RE = /^[\w-]+$/;
@@ -115,6 +118,8 @@ export const BRIDGE_ARTIFACT_FILES: Readonly<Record<string, readonly string[]>> 
 };
 
 // Live smoke certifications recorded in docs/runner-certification.md (2026-12-02, baseline main=776b28d).
+// Both report_sha256 and artifact_sha256 are pinned to the certified 2026-12-02 artifacts so modified bridges
+// cannot inherit the historical certification without re-running the conformance suite (§16.6).
 export const CERTIFIED_LIVE_RUNNERS_2026_12_02: readonly LiveCertificationSpec[] = [
   {
     runner: 'claude',
@@ -122,6 +127,8 @@ export const CERTIFIED_LIVE_RUNNERS_2026_12_02: readonly LiveCertificationSpec[]
     suite: DEFAULT_SUITE,
     suite_version: DEFAULT_SUITE_VERSION,
     protocol_version: DEFAULT_PROTOCOL_VERSION,
+    report_sha256: CERTIFIED_LIVE_DOC_SHA256,
+    artifact_sha256: 'db79d5af67a0a13d387d55add9e2ded3d08202ff893da1576b82633849600787',
     profiles: ['core', 'live'],
     admitted_at: '2026-12-02T23:51:09.000Z',
   },
@@ -131,6 +138,8 @@ export const CERTIFIED_LIVE_RUNNERS_2026_12_02: readonly LiveCertificationSpec[]
     suite: DEFAULT_SUITE,
     suite_version: DEFAULT_SUITE_VERSION,
     protocol_version: DEFAULT_PROTOCOL_VERSION,
+    report_sha256: CERTIFIED_LIVE_DOC_SHA256,
+    artifact_sha256: '68b119cfbb8ed5ae00be2d465bfb025212a1255a67f2f11dc36e91d534a45000',
     profiles: ['core', 'live'],
     admitted_at: '2026-12-02T23:51:09.000Z',
   },
@@ -140,6 +149,8 @@ export const CERTIFIED_LIVE_RUNNERS_2026_12_02: readonly LiveCertificationSpec[]
     suite: DEFAULT_SUITE,
     suite_version: DEFAULT_SUITE_VERSION,
     protocol_version: DEFAULT_PROTOCOL_VERSION,
+    report_sha256: CERTIFIED_LIVE_DOC_SHA256,
+    artifact_sha256: '55f43e2db8af29307edd95bde9b4242394b99aa37eaea11eca1878ed32d9683f',
     profiles: ['core', 'live'],
     admitted_at: '2026-12-02T23:51:09.000Z',
   },
@@ -149,6 +160,8 @@ export const CERTIFIED_LIVE_RUNNERS_2026_12_02: readonly LiveCertificationSpec[]
     suite: DEFAULT_SUITE,
     suite_version: DEFAULT_SUITE_VERSION,
     protocol_version: DEFAULT_PROTOCOL_VERSION,
+    report_sha256: CERTIFIED_LIVE_DOC_SHA256,
+    artifact_sha256: '8a754a24a31711b0fed07980be625a96beeff79cf3cc6ef7c7e7d094224da131',
     profiles: ['core', 'live'],
     admitted_at: '2026-12-02T23:51:09.000Z',
   },
@@ -717,6 +730,7 @@ export function admissionFromConformanceReport(
 }
 
 // Build an admission record for one of the 2026-12-02 live-certified runners from docs/runner-certification.md.
+// Refuses to re-bless modified artifacts or modified certification documents with the 2026-12-02 certification.
 export function admissionFromCertificationDoc(
   runner: string,
   options: {
@@ -735,15 +749,25 @@ export function admissionFromCertificationDoc(
     throw new Error(`conformance_report_missing: certification document missing at ${reportPath}`);
   }
   const reportSha = sha256File(reportPath);
-  const artifactSha = computeBridgeArtifactSha256(runner, options.artifactPath, options.runnersDir);
+  if (reportSha !== spec.report_sha256) {
+    throw new Error(
+      `report_hash_mismatch: certification document at ${reportPath} (${reportSha}) does not match 2026-12-02 certification (${spec.report_sha256})`,
+    );
+  }
+  const actualArtifactSha = computeBridgeArtifactSha256(runner, options.artifactPath, options.runnersDir);
+  if (actualArtifactSha !== spec.artifact_sha256) {
+    throw new Error(
+      `artifact_changed: runner '${runner}' artifact (${actualArtifactSha}) changed since 2026-12-02 certification (${spec.artifact_sha256}); run conformance suite for a new report`,
+    );
+  }
   return parseAdmissionRecord({
     runner: spec.runner,
     bridge_version: spec.bridge_version,
     suite: spec.suite,
     suite_version: spec.suite_version,
     protocol_version: spec.protocol_version,
-    report_sha256: reportSha,
-    artifact_sha256: artifactSha,
+    report_sha256: spec.report_sha256,
+    artifact_sha256: spec.artifact_sha256,
     profiles: spec.profiles,
     admitted_at: spec.admitted_at,
     expires_at: options.expiresAt ?? null,
@@ -943,6 +967,24 @@ export function verifyRunnerAdmission(params: {
         code: 'runner_admission_hash_mismatch',
         reason: 'report_hash_mismatch',
         message: `Runner '${runner}' report_sha256 mismatch (expected ${actualReportSha}, registered ${record.report_sha256})`,
+      };
+    }
+  }
+
+  if (record.source === '2026-12-02-live') {
+    const spec = CERTIFIED_LIVE_RUNNERS_2026_12_02.find(s => s.runner === runner);
+    if (
+      !spec
+      || record.report_sha256 !== spec.report_sha256
+      || record.artifact_sha256 !== spec.artifact_sha256
+      || record.admitted_at !== spec.admitted_at
+      || record.bridge_version !== spec.bridge_version
+    ) {
+      return {
+        ok: false,
+        code: 'runner_admission_identity_mismatch',
+        reason: 'report_identity_mismatch',
+        message: `Runner '${runner}' does not match pinned 2026-12-02 live certification`,
       };
     }
   }
