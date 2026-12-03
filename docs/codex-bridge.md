@@ -182,7 +182,7 @@ MAC_CODEX_LIVE=1 [MAC_CODEX_BIN=<codex>] [MAC_CODEX_LIVE_HOME=<账号 CODEX_HOME
 
 ## 已知限制
 
-- 运行时（`src/core/runtime.ts`）仍固定拉起 fake runner；把 codex 登记项接入调度不在本单范围内。
+- （已解除）运行时按 run 的 runner 原生拉起 `dist/runners/codex.js`；账号目录与原生二进制来自宿主配置，见 [host-config.md](host-config.md)。
 - 模型与强度的生效值无法回报（见上）。rollout 文件中的 `turn_context` 只回显请求；服务端改路由到其他模型时 exec 流里是否有信号，没有录到。
 - exec 形态的限额错误没有录到，`quota_local_time_only` 的文本取自历史实证（app-server 形态）。
 - 不支持 stdin 交互模式（`codex app-server` 可以做到，但那是另一套协议）。

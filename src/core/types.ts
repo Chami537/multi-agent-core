@@ -43,7 +43,9 @@ export interface Run {
   modelPolicyEndedSegment?: number;
   modelPolicyContext?: PolicyExecutionContext;
   modelPolicyAlerts?: string[];
-  id: string; projectId: string; taskId: string; account: string; runner: 'fake';
+  id: string; projectId: string; taskId: string; account: string;
+  // A registered runner id; the core launches dist/runners/<runner>.js (src/core/endpoint.ts).
+  runner: string;
   state: State; reason: string | null; version: number; inputMode: InputMode;
   role: Role; model: string; reasoningEffort: string; reservation: boolean;
   segment: number; launchAttempts: number; intent: LaunchIntent | null;

@@ -2,14 +2,15 @@ import { reconcileStoredPolicy } from '../store/model-policy.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { defaultFakeCapabilities } from '../api/capabilities.js';
+import type { RunnerCapability } from '../api/types.js';
 import { Store } from '../store/database.js';
 import { ingest, stateEvent } from '../store/ingest.js';
 import { Host, safeEnvironment } from '../host/manager.js';
 import { bootId, tryLock, durableJson } from '../host/process.js';
 import { workspaceState } from '../host/workspace.js';
-import { environmentFailure, normalizeEffortEntries, noWorkProduced, resolveNativeEffort } from './launch.js';
+import { effortNames, environmentFailure, normalizeEffortEntries, noWorkProduced, resolveNativeEffort } from './launch.js';
+import { bridgeOf, launchArgs, loadHostConfig, parseHostConfig, resolveEndpoint, type Endpoint, type HostConfig } from './endpoint.js';
 import { repairTail } from '../host/logs.js';
 import { decide, type Snapshot } from './decide.js';
 import { candidateOutcome, cleanupAction, defaultTiming, finalize, move, recordCandidate, requestStop, type Timing } from './lifecycle.js';
@@ -21,9 +22,13 @@ import { emptyUsage, type Finished, type InputMode, type Preservation, type Role
 export type Preserver = (run: Readonly<Run>, kind: 'wip' | 'final') => Promise<Preservation>;
 export interface RuntimeOptions {
   root: string; preserve: Preserver; globalLimit?: number; timing?: Timing; boot?: string;
+  // Registered runner capability entries; defaults to the fake runner. createApiServer adds its own (registerRunners).
+  runners?: readonly RunnerCapability[];
+  // Native account homes and binaries (docs/host-config.md); defaults to the MAC_HOST_CONFIG file, if any.
+  hostConfig?: HostConfig;
 }
 export interface CreateRun {
-  id?: string; projectId?: string; taskId?: string; account?: string; workspace: string; prompt?: string;
+  id?: string; projectId?: string; taskId?: string; runner?: string; account?: string; workspace: string; prompt?: string;
   inputMode?: InputMode; role?: Role; model?: string; reasoningEffort?: string;
   // Internal fake harness limit; D1 does not expose public Supervisor budget fields.
   fakeMaxSteps?: number | null;
@@ -31,12 +36,6 @@ export interface CreateRun {
   readOnly?: boolean;
   forbidden?: string[];
   modelAliases?: string[];
-}
-function resolveRunnerNativeEffort(runnerId: string, accountId: string, modelId: string, effort: string): string | null {
-  const runnerCap = defaultFakeCapabilities().find(c => c.id === runnerId);
-  const accountCap = runnerCap?.accounts.find(a => a.id === accountId) ?? runnerCap?.accounts[0];
-  const modelEntry = accountCap?.models.find(m => m.id === modelId);
-  return resolveNativeEffort(modelEntry?.efforts, effort);
 }
 export class Runtime {
   readonly store: Store;
@@ -48,6 +47,26 @@ export class Runtime {
   private ticking = false;
   private closed = false;
   private readonly timing: Timing;
+  private readonly runnerSources: (readonly RunnerCapability[])[];
+  private readonly hostConfig: HostConfig;
+  // Later sources win; an array is kept by reference, so later changes to it are seen.
+  registerRunners(runners: readonly RunnerCapability[]): void { this.runnerSources.push(runners); }
+  private runnerCapability(id: string): RunnerCapability {
+    bridgeOf(id, this.hostConfig);
+    for (let i = this.runnerSources.length - 1; i >= 0; i--) { const found = this.runnerSources[i]!.find(c => c.id === id); if (found) return found; }
+    throw new Error(`runner_unregistered: runner ${id} has no registered capability entry`);
+  }
+  private resolveRunnerNativeEffort(runnerId: string, accountId: string, modelId: string, effort: string): string | null {
+    const runnerCap = this.runnerCapability(runnerId);
+    const accountCap = runnerCap.accounts.find(a => a.id === accountId) ?? runnerCap.accounts[0];
+    const modelEntry = accountCap?.models.find(m => m.id === modelId);
+    return resolveNativeEffort(modelEntry?.efforts, effort);
+  }
+  // Registration first, then the bridge and its account: nothing here changes the run.
+  endpoint(run: Pick<Run, 'runner' | 'account'>): Endpoint {
+    this.runnerCapability(run.runner);
+    return resolveEndpoint(run.runner, run.account, this.hostConfig);
+  }
   private prepareStartHook: ((run: Run, now: number) => { workspace: string; workspaceHead?: string | null } | void) | null = null;
   setPrepareStart(hook: (run: Run, now: number) => { workspace: string; workspaceHead?: string | null } | void): void {
     this.prepareStartHook = hook;
@@ -79,16 +98,23 @@ export class Runtime {
     const release = tryLock(join(this.root, 'instance.lock')); if (!release) throw new Error('instance_locked');
     this.release = release; this.timing = options.timing ?? defaultTiming;
     try {
+      this.runnerSources = [options.runners ?? defaultFakeCapabilities()];
+      this.hostConfig = options.hostConfig ? parseHostConfig(options.hostConfig) : loadHostConfig();
       this.store = new Store(join(this.root, 'state.sqlite'));
       const info = this.store.beginEpoch(options.boot ?? bootId()); this.epoch = info.epoch; this.hostRestart = info.hostRestart;
     } catch (error) { release(); throw error; }
   }
   create(options: CreateRun): Run {
-    const allowed = ['id','projectId','taskId','account','workspace','prompt','inputMode','role','model','reasoningEffort','fakeMaxSteps','timeouts','readOnly','forbidden','modelAliases'];
+    const allowed = ['id','projectId','taskId','runner','account','workspace','prompt','inputMode','role','model','reasoningEffort','fakeMaxSteps','timeouts','readOnly','forbidden','modelAliases'];
     for (const key of Object.keys(options)) if (!allowed.includes(key)) unsupported(key, ['budget', 'max_steps'].includes(key) ? 'Phase 3' : 'D2 or later');
     if (options.role && !['dev', 'design'].includes(options.role)) unsupported(`role:${options.role}`, 'Phase 4');
-    if (options.model && options.model !== 'fake-high') throw new Error('MODEL_UNAVAILABLE');
-    if (options.reasoningEffort && !['default','low','medium','high'].includes(options.reasoningEffort)) throw new Error('EFFORT_UNSUPPORTED');
+    const runner = options.runner ?? 'fake';
+    const runnerCap = this.runnerCapability(runner);
+    const catalog = (runnerCap.accounts.find(a => a.id === options.account) ?? runnerCap.accounts[0])?.models ?? [];
+    if (options.model && !catalog.some(m => m.id === options.model)) throw new Error('MODEL_UNAVAILABLE');
+    if (!options.model && runner !== 'fake') throw new Error('MODEL_UNAVAILABLE');
+    const efforts = effortNames(catalog.find(m => m.id === (options.model ?? 'fake-high'))?.efforts);
+    if (options.reasoningEffort && !efforts.includes(options.reasoningEffort)) throw new Error('EFFORT_UNSUPPORTED');
     if (options.inputMode !== undefined && !['none','stdin','resume'].includes(options.inputMode)) throw new Error('invalid_input_mode');
     if (options.fakeMaxSteps != null && (!Number.isSafeInteger(options.fakeMaxSteps) || options.fakeMaxSteps < 0)) throw new Error('invalid_step_limit');
     const timeouts: Timeouts = { total_s: null, idle_s: null, waiting_s: null, ...options.timeouts };
@@ -101,11 +127,10 @@ export class Runtime {
     if (this.store.db.prepare('SELECT id FROM runs WHERE id=?').get(id)) throw new Error('run_exists');
     const runDir = join(this.root, 'runs', id);
     mkdirSync(runDir, { recursive: true, mode: 0o700 });
-    const runner = 'fake' as const;
-    const account = options.account ?? 'fake';
+    const account = options.account ?? (runner === 'fake' ? 'fake' : runnerCap.accounts[0]?.id ?? 'default');
     const model = options.model ?? 'fake-high';
     const reasoningEffort = options.reasoningEffort ?? 'default';
-    const resolvedNativeEffort = resolveRunnerNativeEffort(runner, account, model, reasoningEffort);
+    const resolvedNativeEffort = this.resolveRunnerNativeEffort(runner, account, model, reasoningEffort);
     const run: Run = { id, projectId: options.projectId ?? 'default', taskId: options.taskId ?? 'default', account, runner,
       state: 'queued', reason: null, version: 1, inputMode: options.inputMode ?? 'none', role: options.role ?? 'dev', model, reasoningEffort, resolvedNativeEffort,
       reservation: false, segment: 0, launchAttempts: 0, intent: null, finalizing: false, stop: null, candidate: null,
@@ -144,6 +169,7 @@ export class Runtime {
     if (r.state === 'waiting' && r.inputMode === 'stdin') { this.deliverStdin(r, now); return; }
     if (!['queued','leasing','waiting'].includes(r.state)) throw new Error('invalid_start_state');
     const isResume = r.state === 'waiting';
+    const endpoint = this.endpoint(r);
     if (!isResume && r.segment === 0 && this.prepareStartHook) {
       const prep = this.prepareStartHook(r, now);
       if (prep?.workspace) r.workspace = resolve(prep.workspace);
@@ -164,7 +190,7 @@ export class Runtime {
         ? resolveNativeEffort(modelEntry?.efforts, r.reasoningEffort)
         : (r.resolvedNativeEffort !== undefined
           ? r.resolvedNativeEffort
-          : resolveRunnerNativeEffort(r.runner, r.account, r.model, r.reasoningEffort));
+          : this.resolveRunnerNativeEffort(r.runner, r.account, r.model, r.reasoningEffort));
       r.startResolution = { model: r.model, nativeEffort: resolvedNative };
       r.outputDrained = false; r.groupEmpty = false; r.preservation = { state: 'not_required', kind: null, error: null, sha: null };
       if (isResume && message) message.state = 'delivered';
@@ -180,15 +206,14 @@ export class Runtime {
       limits: { max_steps: r.maxSteps === null ? null : r.maxSteps - r.previousSteps, total_s: r.timeouts.total_s === null ? null : Math.max(0, r.timeouts.total_s - r.clocks.totalMs / 1000), idle_s: r.timeouts.idle_s }, forbidden: r.forbidden ?? [],
       resume: isResume && message && r.resumeToken ? { token: r.resumeToken, input: { input_id: message.id, text: message.text }, usage_baseline: previousNativeCumulative === null ? null : structuredClone(previousNativeCumulative) } : null,
       raw_dir: null, conformance: null };
-    const fakeArgs: string[] = [];
+    let capsPath: string | null = null;
     if (r.modelPolicyContext) {
-      const capsPath = join(r.runDir, `caps-${r.segment}.json`);
+      capsPath = join(r.runDir, `caps-${r.segment}.json`);
       durableJson(capsPath, { models: r.modelPolicyContext.catalog.map(m => ({ ...m, efforts: normalizeEffortEntries(m.efforts) })) });
-      fakeArgs.push('--caps', capsPath);
     }
     this.host.launch({ runDir: r.runDir, segment: r.segment, token: r.intent!.launchToken,
-      command: [process.execPath, fileURLToPath(new URL('../runners/fake.js', import.meta.url)), ...(r.inputMode === 'resume' ? ['--resume'] : []), ...fakeArgs],
-      cwd: r.workspace, env: { ...safeEnvironment(r.workspace, home, artifacts, scratch), MAC_RUN_ID: id }, start });
+      command: [...endpoint.command, ...launchArgs(endpoint, r.inputMode === 'resume', capsPath)],
+      cwd: r.workspace, env: { ...safeEnvironment(r.workspace, home, artifacts, scratch), ...endpoint.env, MAC_RUN_ID: id }, start });
   }
   message(id: string, messageId: string, text: string): void {
     this.store.transaction(() => {

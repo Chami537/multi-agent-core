@@ -148,6 +148,8 @@ export interface ApiServer {
 export function createApiServer(config: ServerConfig): ApiServer {
   const { runtime } = config;
   const store = runtime.store;
+  // The runtime launches only registered runners; this array stays live (tests and reloads mutate it in place).
+  runtime.registerRunners(config.runners);
   let modelPolicy = loadModelPolicy(config.modelPolicy, config.runners.map(r => r.id));
   const tokens = new TokenRegistry(config.tokens);
   ensureApiSchema(store.db);
@@ -232,7 +234,7 @@ export function createApiServer(config: ServerConfig): ApiServer {
       projectId: project.id,
       taskId,
       account: primary.account,
-      runner: 'fake',
+      runner: primary.runner,
       state: 'queued',
       reason: null,
       version: 1,

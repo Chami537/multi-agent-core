@@ -97,6 +97,8 @@ describe('Catalog-driven native effort resolution and validation', () => {
     rt = new Runtime({
       root: join(root, 'rt'),
       globalLimit: 4,
+      // Catalog shapes of other runners, executed by the fake bridge: declared, never a silent fallback.
+      hostConfig: { codex: { bridge: 'fake' }, alt: { bridge: 'fake' } },
       preserve: async (run, kind) => {
         try {
           execFileSync('git', ['-C', run.workspace, 'add', '.']);

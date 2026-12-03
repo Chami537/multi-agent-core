@@ -79,7 +79,7 @@ describe('Phase 1 D2A Rework-1 Regressions', () => {
     initGitRepo(repoSite);
     initGitRepo(repoOther);
 
-    runtime = new Runtime({ root: join(root, 'rt'), preserve: markerPreserver, timing: { exitMs: 120, killMs: 70, graceMs: 70 } });
+    runtime = new Runtime({ root: join(root, 'rt'), hostConfig: { 'fake-ro': { bridge: 'fake' } }, preserve: markerPreserver, timing: { exitMs: 120, killMs: 70, graceMs: 70 } });
     const caps = defaultFakeCapabilities();
     const aliasRunner = structuredClone(caps[0]!);
     aliasRunner.id = 'fake-ro';
