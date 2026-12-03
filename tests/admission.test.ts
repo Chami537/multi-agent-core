@@ -648,4 +648,89 @@ describe('Core Runner Admission Registry', () => {
       runnersDir: methodDecoy.runnersDir,
     }).ok).toBe(true);
   });
+
+  it('treats / after expression } as division while preserving regex after block } (P33-F04)', () => {
+    const setupIsolated = (name: string, bridgePrefix: string) => {
+      const tmpDist = makeTmpDir(`mac-bdiv-${name}-`);
+      cpSync(resolve('dist'), tmpDist, { recursive: true });
+      const runnersDir = join(tmpDist, 'runners');
+      const bridgeFile = join(runnersDir, 'claude.js');
+      const extraFile = join(runnersDir, 'closure-extra.js');
+      writeFileSync(extraFile, 'export const version = 1;\n');
+      writeFileSync(bridgeFile, `${bridgePrefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+      const shaBefore = computeBridgeArtifactSha256('claude', undefined, runnersDir);
+      const reportPath = join(tmpDist, 'report.json');
+      const report = {
+        schema: 'mac.conformance-report/0.2',
+        suite: 'mac.runner',
+        suite_version: '0.2.0',
+        protocol_version: '0.2',
+        subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: shaBefore },
+        profiles: [
+          { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+          { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+        ],
+        cases: [],
+        result: 'pass',
+        finished_at: '2026-12-03T00:00:00.000Z',
+      };
+      writeFileSync(reportPath, JSON.stringify(report));
+      const record = admissionFromConformanceReport(report, { reportPath, runnersDir });
+      expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir }).ok).toBe(true);
+      return { runnersDir, extraFile, shaBefore, record };
+    };
+
+    // Valid dynamic import following object expression division must be tracked in closure
+    const tracked = setupIsolated('obj-div-literal', "const _q = {} / (await import('./closure-extra.js'), 1) / 2;");
+    writeFileSync(tracked.extraFile, 'export const version = 2;\n');
+    expect(computeBridgeArtifactSha256('claude', undefined, tracked.runnersDir)).not.toBe(tracked.shaBefore);
+    expect(verifyRunnerAdmission({
+      runner: 'claude',
+      record: tracked.record,
+      runnersDir: tracked.runnersDir,
+    })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'artifact_changed',
+    });
+
+    // Unresolvable dynamic imports after } / division or after block } /regex/ must all be rejected
+    for (const [label, prefix] of [
+      ['obj-div-computed', "const p = './closure-extra.js'; const _q = {} / (await import(p), 1) / 2;"],
+      ['obj-props-div-computed', "const p = './closure-extra.js'; const _q = { a: 1 } / (await import(p), 1) / 2;"],
+      ['fn-expr-div-computed', "const p = './closure-extra.js'; const _q = function() {} / (await import(p), 1) / 2;"],
+      ['class-expr-div-computed', "const p = './closure-extra.js'; const _q = class {} / (await import(p), 1) / 2;"],
+      ['ternary-obj-div-computed', "const p = './closure-extra.js'; const _q = true ? 1 : {} / (await import(p), 1) / 2;"],
+      ['if-block-regex-quote', "if (false) {} /'/.test(\"'\"); const p = './closure-extra.js'; await import(p);"],
+      ['fn-decl-regex-quote', "function _fn() {} /'/.test(\"'\"); const p = './closure-extra.js'; await import(p);"],
+      ['if-stmt-regex-quote', "if (true) /'/.test(\"'\"); const p = './closure-extra.js'; await import(p);"],
+      ['arrow-block-regex-quote', "const _arrow = () => {}\n/'/.test(\"'\"); const p = './closure-extra.js'; await import(p);"],
+    ] as const) {
+      const tmpDist = makeTmpDir(`mac-bdiv-unres-${label}-`);
+      cpSync(resolve('dist'), tmpDist, { recursive: true });
+      const runnersDir = join(tmpDist, 'runners');
+      const bridgeFile = join(runnersDir, 'claude.js');
+      writeFileSync(join(runnersDir, 'closure-extra.js'), 'export const version = 1;\n');
+      writeFileSync(bridgeFile, `${prefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+      expect(() => computeBridgeArtifactSha256('claude', undefined, runnersDir), `${label}: hash must throw`)
+        .toThrow('artifact_boundary_invalid');
+      const base = admissionFromCertificationDoc('claude');
+      expect(verifyRunnerAdmission({ runner: 'claude', record: base, runnersDir }), `${label}: verify must reject`).toMatchObject({
+        ok: false,
+        code: 'runner_admission_hash_mismatch',
+        reason: 'artifact_boundary_invalid',
+      });
+    }
+
+    // Legitimate division after {} and regex after block {} remain allowed
+    const decoy = setupIsolated(
+      'brace-div-and-block-regex-decoy',
+      "const _q = {} / 2;\nif (false) {} /import\\(p\\)/.test('x');",
+    );
+    expect(verifyRunnerAdmission({
+      runner: 'claude',
+      record: decoy.record,
+      runnersDir: decoy.runnersDir,
+    }).ok).toBe(true);
+  });
 });

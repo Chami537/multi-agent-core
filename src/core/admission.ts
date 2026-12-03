@@ -266,10 +266,16 @@ type JsToken = {
   lineBreakBefore: boolean;
 };
 
-const REGEX_PREV_KEYWORDS = new Set([
-  'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
-  'await', 'yield', 'in', 'instanceof', 'of', 'new', 'else', 'do',
+const EXPR_PREV_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'delete', 'void', 'typeof',
+  'await', 'yield', 'in', 'instanceof', 'of', 'new',
 ]);
+
+const REGEX_PREV_KEYWORDS = new Set([
+  ...EXPR_PREV_KEYWORDS, 'default', 'else', 'do',
+]);
+
+const STMT_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 const REGEX_BLOCKING_PUNCT = new Set([')', ']', '++', '--']);
 
@@ -320,10 +326,23 @@ function decodeEscape(code: string, pos: number): { char: string; next: number }
 
 function tokenizeJs(code: string): JsToken[] {
   const tokens: JsToken[] = [];
-  const braceStack: ('brace' | 'template')[] = [];
+  type ScopeFrame =
+    | { kind: 'template'; ternaryCount: number }
+    | { kind: 'brace'; braceKind: 'block' | 'expr'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
+    | { kind: 'bracket'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
+    | { kind: 'paren'; parenKind: 'expr' | 'stmt_header' | 'fn_decl_params' | 'fn_expr_params'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null };
+  const scopeStack: ScopeFrame[] = [
+    { kind: 'brace', braceKind: 'block', ternaryCount: 0, pendingFn: null, pendingClass: null },
+  ];
   const n = code.length;
   let i = 0;
   let sawLineBreak = false;
+  let lastClosedBraceWasExpr = false;
+  let lastClosedParenWasStmtHeader = false;
+  let lastClosedParenFnKind: 'decl' | 'expr' | null = null;
+  let lastTernaryColonIdx = -1;
+
+  const topFrame = (): ScopeFrame => scopeStack[scopeStack.length - 1]!;
 
   const isLineTerminator = (ch: string): boolean =>
     ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
@@ -331,6 +350,9 @@ function tokenizeJs(code: string): JsToken[] {
   const pushToken = (type: JsToken['type'], value: string): void => {
     tokens.push({ type, value, lineBreakBefore: sawLineBreak });
     sawLineBreak = false;
+    lastClosedBraceWasExpr = false;
+    lastClosedParenWasStmtHeader = false;
+    lastClosedParenFnKind = null;
   };
 
   if (code.startsWith('#!')) {
@@ -376,7 +398,7 @@ function tokenizeJs(code: string): JsToken[] {
       }
       if (ch === '$' && code[i + 1] === '{') {
         i += 2;
-        braceStack.push('template');
+        scopeStack.push({ kind: 'template', ternaryCount: 0 });
         pushToken(isStart ? 'template_head' : 'template_middle', val);
         return;
       }
@@ -386,11 +408,49 @@ function tokenizeJs(code: string): JsToken[] {
     pushToken(isStart ? 'template_full' : 'template_tail', val);
   };
 
+  const isMemberNameAt = (idx: number): boolean => {
+    const before = tokens[idx - 1];
+    return before?.type === 'punct' && (before.value === '.' || before.value === '?.');
+  };
+
+  const isExprPosition = (forBrace: boolean): boolean => {
+    let checkIdx = tokens.length - 1;
+    const prev = tokens[checkIdx];
+    if (!prev) return false;
+    if (!forBrace && prev.type === 'ident' && prev.value === 'async' && !isMemberNameAt(checkIdx)) {
+      checkIdx--;
+    }
+    const p = tokens[checkIdx];
+    if (!p) return false;
+    if (p.type === 'ident') {
+      if (isMemberNameAt(checkIdx)) return false;
+      if (p.value === 'default' && tokens[checkIdx - 1]?.type === 'ident' && tokens[checkIdx - 1]!.value === 'export') {
+        return forBrace;
+      }
+      return EXPR_PREV_KEYWORDS.has(p.value);
+    }
+    if (p.type === 'punct') {
+      if (p.value === '=>' || p.value === ';' || p.value === '}' || p.value === '{' || p.value === ')' || p.value === '++' || p.value === '--') {
+        return false;
+      }
+      if (p.value === ':') {
+        const top = topFrame();
+        return checkIdx === lastTernaryColonIdx || (top.kind === 'brace' && top.braceKind === 'expr');
+      }
+      return true;
+    }
+    return false;
+  };
+
   const canStartRegex = (): boolean => {
     const prev = tokens[tokens.length - 1];
     if (!prev) return true;
     if (prev.type === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value);
-    if (prev.type === 'punct') return !REGEX_BLOCKING_PUNCT.has(prev.value);
+    if (prev.type === 'punct') {
+      if (prev.value === '}') return !lastClosedBraceWasExpr;
+      if (prev.value === ')') return lastClosedParenWasStmtHeader;
+      return !REGEX_BLOCKING_PUNCT.has(prev.value);
+    }
     return false;
   };
 
@@ -457,21 +517,84 @@ function tokenizeJs(code: string): JsToken[] {
       continue;
     }
     if (ch === '{') {
-      braceStack.push('brace');
+      const top = topFrame();
+      const prev = tokens[tokens.length - 1];
+      let braceKind: 'block' | 'expr';
+      if (prev?.type === 'punct' && prev.value === ')' && lastClosedParenFnKind !== null) {
+        braceKind = lastClosedParenFnKind === 'expr' ? 'expr' : 'block';
+      } else if (top.kind !== 'template' && top.pendingClass !== null) {
+        braceKind = top.pendingClass === 'expr' ? 'expr' : 'block';
+      } else {
+        braceKind = isExprPosition(true) ? 'expr' : 'block';
+      }
+      if (top.kind !== 'template') {
+        top.pendingFn = null;
+        top.pendingClass = null;
+      }
+      scopeStack.push({ kind: 'brace', braceKind, ternaryCount: 0, pendingFn: null, pendingClass: null });
       pushToken('punct', '{');
       i++;
       continue;
     }
     if (ch === '}') {
-      const top = braceStack[braceStack.length - 1];
-      if (top === 'template') {
-        braceStack.pop();
+      const top = topFrame();
+      if (top.kind === 'template') {
+        scopeStack.pop();
         readTemplateSegment(false);
       } else {
-        if (top === 'brace') braceStack.pop();
+        let wasExpr = false;
+        if (scopeStack.length > 1 && top.kind === 'brace') {
+          scopeStack.pop();
+          wasExpr = top.braceKind === 'expr';
+        }
         pushToken('punct', '}');
+        lastClosedBraceWasExpr = wasExpr;
         i++;
       }
+      continue;
+    }
+    if (ch === '(') {
+      const top = topFrame();
+      const prev = tokens[tokens.length - 1];
+      let parenKind: 'expr' | 'stmt_header' | 'fn_decl_params' | 'fn_expr_params' = 'expr';
+      if (top.kind !== 'template' && top.pendingFn !== null) {
+        parenKind = top.pendingFn === 'expr' ? 'fn_expr_params' : 'fn_decl_params';
+        top.pendingFn = null;
+      } else if (prev?.type === 'ident' && !isMemberNameAt(tokens.length - 1) && STMT_HEADER_KEYWORDS.has(prev.value)) {
+        parenKind = 'stmt_header';
+      }
+      scopeStack.push({ kind: 'paren', parenKind, ternaryCount: 0, pendingFn: null, pendingClass: null });
+      pushToken('punct', '(');
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      const top = topFrame();
+      let wasStmtHeader = false;
+      let fnKind: 'decl' | 'expr' | null = null;
+      if (scopeStack.length > 1 && top.kind === 'paren') {
+        scopeStack.pop();
+        wasStmtHeader = top.parenKind === 'stmt_header';
+        fnKind = top.parenKind === 'fn_expr_params' ? 'expr' : top.parenKind === 'fn_decl_params' ? 'decl' : null;
+      }
+      pushToken('punct', ')');
+      lastClosedParenWasStmtHeader = wasStmtHeader;
+      lastClosedParenFnKind = fnKind;
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      scopeStack.push({ kind: 'bracket', ternaryCount: 0, pendingFn: null, pendingClass: null });
+      pushToken('punct', '[');
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      if (scopeStack.length > 1 && topFrame().kind === 'bracket') {
+        scopeStack.pop();
+      }
+      pushToken('punct', ']');
+      i++;
       continue;
     }
     if (/[0-9]/.test(ch) || (ch === '.' && i + 1 < n && /[0-9]/.test(code[i + 1]!))) {
@@ -499,7 +622,18 @@ function tokenizeJs(code: string): JsToken[] {
       const start = i;
       i++;
       while (i < n && isIdentPart(code[i]!)) i++;
-      pushToken('ident', code.slice(start, i));
+      const word = code.slice(start, i);
+      const prev = tokens[tokens.length - 1];
+      const isMember = prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.');
+      const top = topFrame();
+      if (!isMember && top.kind !== 'template') {
+        if (word === 'function') {
+          top.pendingFn = isExprPosition(false) ? 'expr' : 'decl';
+        } else if (word === 'class') {
+          top.pendingClass = isExprPosition(false) ? 'expr' : 'decl';
+        }
+      }
+      pushToken('ident', word);
       continue;
     }
     if (ch === '?' && code[i + 1] === '.' && !(i + 2 < n && /[0-9]/.test(code[i + 2]!))) {
@@ -512,6 +646,22 @@ function tokenizeJs(code: string): JsToken[] {
       pushToken('punct', multi);
       i += multi.length;
       continue;
+    }
+    if (ch === '?') {
+      topFrame().ternaryCount++;
+    } else if (ch === ':') {
+      const top = topFrame();
+      if (top.ternaryCount > 0) {
+        top.ternaryCount--;
+        lastTernaryColonIdx = tokens.length;
+      }
+    } else if (ch === ';') {
+      const top = topFrame();
+      top.ternaryCount = 0;
+      if (top.kind !== 'template') {
+        top.pendingFn = null;
+        top.pendingClass = null;
+      }
     }
     pushToken('punct', ch);
     i++;

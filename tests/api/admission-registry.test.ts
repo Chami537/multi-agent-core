@@ -751,6 +751,20 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
       expectedReason: 'artifact_boundary_invalid',
       expectedCodeRe: /runner_admission_hash_mismatch/,
     },
+    {
+      kind: 'closure-brace-div-literal',
+      prefix: "const q = {} / (await import('./closure-extra.js'), 1) / 2;\n",
+      computedUnresolvable: false,
+      expectedReason: 'artifact_changed',
+      expectedCodeRe: /runner_admission_hash_mismatch/,
+    },
+    {
+      kind: 'closure-brace-div-computed',
+      prefix: "const p = './closure-extra.js';\nconst q = {} / (await import(p), 1) / 2;\n",
+      computedUnresolvable: true,
+      expectedReason: 'artifact_boundary_invalid',
+      expectedCodeRe: /runner_admission_hash_mismatch/,
+    },
   ] as const)('rejects $kind across Runtime and HTTP entrypoints when dynamically imported module changes or cannot be resolved', async ({ kind, prefix, computedUnresolvable, expectedReason, expectedCodeRe }) => {
     const { caseRoot, ws, home, tmpDist } = setupIsolatedCase(`dyn-${kind}`);
     const extraPath = join(tmpDist, 'runners/closure-extra.js');
