@@ -426,4 +426,266 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
       envRt.close();
     }
   });
+
+  it.each([
+    { kind: 'missing', expectedReason: 'conformance_report_missing', expectedCodeRe: /runner_unadmitted/ },
+    { kind: 'forged', expectedReason: 'artifact_changed', expectedCodeRe: /runner_admission_hash_mismatch/ },
+    { kind: 'expired', expectedReason: 'admission_expired', expectedCodeRe: /runner_admission_expired/ },
+    { kind: 'tampered', expectedReason: 'artifact_changed', expectedCodeRe: /runner_admission_hash_mismatch/ },
+    { kind: 'report-no-path', expectedReason: 'conformance_report_missing', expectedCodeRe: /runner_unadmitted/ },
+    { kind: 'report-failed', expectedReason: 'report_failed', expectedCodeRe: /runner_admission_report_failed/ },
+    { kind: 'report-wrong-subject', expectedReason: 'report_identity_mismatch', expectedCodeRe: /runner_admission_identity_mismatch/ },
+    { kind: 'artifact-unrelated', expectedReason: 'artifact_boundary_invalid', expectedCodeRe: /runner_admission_hash_mismatch/ },
+  ] as const)('rejects $kind across all 11 Runtime and HTTP entrypoints (matrix + bypass probes)', async ({ kind, expectedReason, expectedCodeRe }) => {
+    const caseRoot = join(root, `matrix-${kind}`);
+    const ws = join(caseRoot, 'repo');
+    const home = join(caseRoot, 'home');
+    const tmpDist = join(caseRoot, 'dist');
+    const unrelatedDir = join(caseRoot, 'unrelated');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(unrelatedDir, { recursive: true });
+    writeFileSync(join(unrelatedDir, 'README'), 'not an executable bridge\n');
+
+    git(ws, 'init', '-q', '-b', 'main');
+    git(ws, 'config', 'user.email', 'probe@example.invalid');
+    git(ws, 'config', 'user.name', 'Probe');
+    writeFileSync(join(ws, 'README.md'), 'x\n');
+    git(ws, 'add', '.');
+    git(ws, 'commit', '-q', '-m', 'init');
+
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    symlinkSync(resolve('src'), join(caseRoot, 'src'));
+    symlinkSync(resolve('docs'), join(caseRoot, 'docs'));
+    writeFileSync(join(caseRoot, 'package.json'), '{"type":"module"}');
+
+    const stub = join(caseRoot, 'native');
+    writeFileSync(stub, '#!/bin/sh\nif [ "$1" = --version ]; then echo 2.1.310; exit 0; fi\necho \'{"type":"result"}\'\n', { mode: 0o755 });
+    const hostConfig = { claude: { nativeBin: stub, accounts: { 'claude-live': home } } };
+    const preserve = async () => ({ state: 'saved' as const, kind: 'final' as const, sha: git(ws, 'rev-parse', 'HEAD'), error: null });
+
+    const tmpAdm = await import(pathToFileURL(join(tmpDist, 'core/admission.js')).href) as typeof import('../../dist/core/admission.js');
+    const tmpRtMod = await import(pathToFileURL(join(tmpDist, 'core/runtime.js')).href) as typeof import('../../dist/core/runtime.js');
+    const tmpApiMod = await import(pathToFileURL(join(tmpDist, 'api/index.js')).href) as typeof import('../../dist/api/index.js');
+
+    const validArtifactSha = tmpAdm.computeBridgeArtifactSha256('claude');
+    const validReportObj = {
+      schema: 'mac.conformance-report/0.2',
+      suite: 'mac.runner',
+      suite_version: '0.2.0',
+      protocol_version: '0.2',
+      subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: validArtifactSha },
+      profiles: [
+        { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+        { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+      ],
+      cases: [],
+      result: 'pass',
+      finished_at: '2026-12-03T00:00:00.000Z',
+    };
+    const validReportPath = join(caseRoot, 'valid-report.json');
+    writeFileSync(validReportPath, JSON.stringify(validReportObj));
+    const baseRec = tmpAdm.admissionFromConformanceReport(validReportObj, { reportPath: validReportPath });
+
+    const invalidate = (r: Runtime, mutateDisk: boolean) => {
+      if (kind === 'missing') {
+        r.removeAdmission('claude');
+        return;
+      }
+      if (kind === 'forged') {
+        r.registerAdmission({ ...baseRec, artifact_sha256: 'f'.repeat(64) });
+        return;
+      }
+      if (kind === 'expired') {
+        r.registerAdmission({ ...baseRec, expires_at: '2000-01-01T00:00:00.000Z' });
+        return;
+      }
+      if (kind === 'tampered') {
+        r.registerAdmission(baseRec);
+        if (mutateDisk) {
+          const typesFile = join(tmpDist, 'core/types.js');
+          writeFileSync(typesFile, `${readFileSync(typesFile, 'utf8')}\n// matrix tamper\n`);
+        }
+        return;
+      }
+      if (kind === 'report-no-path') {
+        r.registerAdmission({ ...baseRec, report_path: null, report_sha256: 'e'.repeat(64) });
+        return;
+      }
+      if (kind === 'report-failed') {
+        const failPath = join(caseRoot, 'failed-report.json');
+        writeFileSync(failPath, JSON.stringify({ ...validReportObj, result: 'fail' }));
+        r.registerAdmission({ ...baseRec, report_path: failPath, report_sha256: tmpAdm.sha256File(failPath) });
+        return;
+      }
+      if (kind === 'report-wrong-subject') {
+        const wrongPath = join(caseRoot, 'wrong-subject.json');
+        writeFileSync(wrongPath, JSON.stringify({
+          ...validReportObj,
+          subject: { ...validReportObj.subject, runner_id: 'other' },
+        }));
+        r.registerAdmission({ ...baseRec, report_path: wrongPath, report_sha256: tmpAdm.sha256File(wrongPath) });
+        return;
+      }
+      if (kind === 'artifact-unrelated') {
+        r.registerAdmission({ ...baseRec, artifact_path: unrelatedDir });
+      }
+    };
+
+    const policy = testPolicy();
+    policy.classes.forEach(c => {
+      c.tier.floor = 'low';
+      c.effort.floor = 'low';
+    });
+
+    let coreRt: Runtime | null = null;
+    let apiRt: Runtime | null = null;
+    let caseApi: ApiServer | null = null;
+    try {
+      const rtOpts = { runner: 'claude', account: 'claude-live', model: 'claude-low', reasoningEffort: 'low', workspace: ws };
+      coreRt = new tmpRtMod.Runtime({
+        root: join(caseRoot, 'core'),
+        preserve,
+        enforceAdmission: true,
+        runners: buildRunnerCaps(['claude']),
+        hostConfig,
+      });
+      coreRt.registerAdmission(baseRec);
+      const pending1 = coreRt.create(rtOpts);
+      const pending2 = coreRt.create(rtOpts);
+      invalidate(coreRt, true);
+
+      // 1. Runtime.create & 2. Runtime.start
+      expect(() => coreRt!.create(rtOpts)).toThrow(expectedCodeRe);
+      expect(() => coreRt!.start(pending1.id)).toThrow(expectedCodeRe);
+
+      // Cancel pending1 in store so dispatchOnce targets pending2 cleanly
+      coreRt.store.transaction(() => {
+        const r = coreRt!.store.get(pending1.id);
+        r.state = 'cancelled';
+        coreRt!.store.put(r);
+      });
+
+      // 3. Runtime.dispatchOnce
+      await coreRt.dispatchOnce();
+      const dispatched = coreRt.store.get(pending2.id);
+      expect(dispatched.state).toBe('failed');
+      expect(dispatched.segment).toBe(0);
+      expect(dispatched.reasonDetail?.reason).toMatch(expectedCodeRe);
+
+      // Restore tmpDist/core/types.js before seeding API fixture if needed
+      if (kind === 'tampered') {
+        cpSync(resolve('dist/core/types.js'), join(tmpDist, 'core/types.js'));
+      }
+
+      apiRt = new tmpRtMod.Runtime({
+        root: join(caseRoot, 'api'),
+        preserve,
+        enforceAdmission: true,
+        hostConfig,
+      });
+      apiRt.registerAdmission(baseRec);
+      caseApi = tmpApiMod.createApiServer({
+        runtime: apiRt,
+        modelPolicy: policy,
+        runners: buildRunnerCaps(['claude']),
+        enforceAdmission: true,
+        tokens: [{ token: 'p', token_id: 'p', principal: 'sup', scopes: ['read', 'submit', 'control', 'decide'], projects: ['p'] }],
+        projects: [{
+          id: 'p', name: 'P', default_branch: 'main', workspace_path: ws, max_level: 'L3', forbidden: [],
+          limits: { concurrency: 4 }, defaults: { timeouts: { total_s: 60, idle_s: 30 }, reclaim_after_s: 3600 },
+        }],
+      });
+      const { url: caseUrl } = await caseApi.listen(0, '127.0.0.1');
+      await caseApi.stopDispatchLoop();
+
+      let seq = 0;
+      const req = async (path: string, method = 'GET', body?: unknown, extra: Record<string, string> = {}) => {
+        const res = await fetch(`${caseUrl}/v0/${path}`, {
+          method,
+          headers: {
+            Authorization: 'Bearer p',
+            'Supervisor-Protocol': '0.3',
+            'Content-Type': 'application/json',
+            'Idempotency-Key': `m-${kind}-${++seq}`,
+            ...extra,
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+        return { status: res.status, body: await res.json() as Record<string, unknown> };
+      };
+
+      const spec = {
+        role: 'dev', title: 'run', runner: 'claude', account: 'claude-live',
+        model: 'claude-low', reasoning_effort: 'low', task_class: 'mechanical',
+        tier_rationale: 'probe', instructions: 'ok',
+      };
+      const seed = await req('tasks', 'POST', {
+        project_id: 'p', title: 'probe', goal: 'probe', level: 'L2',
+        runs: [spec, { ...spec, title: 'for-continue' }, { ...spec, title: 'for-dispatch' }],
+      });
+      expect(seed.status).toBe(201);
+      const seedBody = seed.body as { task: { id: string }; runs: { id: string; version: number }[] };
+      const [patchRun, continueRun, dispatchRun] = seedBody.runs;
+      apiRt.store.transaction(() => {
+        const r = apiRt!.store.get(continueRun!.id);
+        r.state = 'failed';
+        r.reason = 'runner_internal';
+        r.workspaceHead = git(ws, 'rev-parse', 'HEAD');
+        apiRt!.store.put(r);
+      });
+
+      invalidate(apiRt, true);
+
+      // 4. HTTP.capabilities
+      const capRes = await req('capabilities');
+      expect(capRes.status).toBe(200);
+      expect(capRes.body.runners).toEqual([]);
+      expect((capRes.body.unadmitted as { runner: string; reason: string }[])[0]).toMatchObject({
+        runner: 'claude',
+        reason: expectedReason,
+      });
+
+      // 5. HTTP.validate
+      const valRes = await req('runs/validate', 'POST', { project_id: 'p', level: 'L2', runs: [spec] });
+      expect(valRes.status).toBe(200);
+      expect(valRes.body.ok).toBe(false);
+      expect((valRes.body.violations as { reason: string }[])[0]?.reason).toBe(expectedReason);
+
+      // 6. HTTP.tasks, 7. HTTP.append, 8. HTTP.continue, 9. HTTP.PATCH
+      for (const [path, method, body, extra] of [
+        ['tasks', 'POST', { project_id: 'p', title: 'probe', goal: 'probe', level: 'L2', runs: [spec] }, {}],
+        [`tasks/${seedBody.task.id}/runs`, 'POST', { runs: [spec] }, {}],
+        [`runs/${continueRun!.id}/continue`, 'POST', { mode: 'rework', overrides: { model: 'claude-low' } }, {}],
+        [`runs/${patchRun!.id}`, 'PATCH', { model: 'claude-mid' }, { 'If-Match': `"${patchRun!.version}"` }],
+      ] as const) {
+        const res = await req(path, method, body, extra);
+        expect(res.status).toBe(422);
+        const err = res.body.error as { violations: { reason: string }[] };
+        expect(err.violations[0]?.reason).toBe(expectedReason);
+      }
+
+      // 10. HTTP.batch
+      const batchRes = await req('runs/batch-adjust', 'POST', {
+        filter: { task_id: seedBody.task.id },
+        adjust: { tier_delta: 1 },
+        tier_rationale: 'probe',
+        dry_run: false,
+      });
+      expect(batchRes.status).toBe(200);
+      const batchResults = batchRes.body.results as { reason: string; violations?: { reason: string }[] }[];
+      expect(batchResults.some(r => r.reason === 'validation_failed' && r.violations?.[0]?.reason === expectedReason)).toBe(true);
+
+      // 11. HTTP.dispatchLoop (dispatchOnce on the seeded run)
+      await apiRt.dispatchOnce();
+      const apiDispatched = apiRt.store.get(dispatchRun!.id);
+      expect(apiDispatched.state).toBe('failed');
+      expect(apiDispatched.segment).toBe(0);
+      expect(apiDispatched.reasonDetail?.reason).toMatch(expectedCodeRe);
+    } finally {
+      if (caseApi) await caseApi.close();
+      apiRt?.close();
+      coreRt?.close();
+    }
+  });
 });
