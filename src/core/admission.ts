@@ -791,7 +791,8 @@ function analyzeModuleDependencies(code: string): { specifiers: string[]; issues
   const issues: string[] = [];
 
   const isMemberAccess = (idx: number): boolean =>
-    idx > 0 && tokens[idx - 1]!.type === 'punct' && (tokens[idx - 1]!.value === '.' || tokens[idx - 1]!.value === '?.');
+    idx > 0 && tokens[idx - 1]!.type === 'punct'
+    && (tokens[idx - 1]!.value === '.' || tokens[idx - 1]!.value === '?.' || tokens[idx - 1]!.value === '#');
 
   const isMethodDefinition = (callIdentIdx: number, closeParenIdx: number): boolean => {
     const after = tokens[closeParenIdx + 1];
@@ -799,37 +800,56 @@ function analyzeModuleDependencies(code: string): { specifiers: string[]; issues
     if (isMemberAccess(callIdentIdx)) return false;
     const ctx = tokens[callIdentIdx]!.braceContext;
     if (ctx !== 'object' && ctx !== 'class_decl' && ctx !== 'class_expr') return false;
-    let idx = callIdentIdx - 1;
-    while (idx >= 0) {
-      const t = tokens[idx]!;
-      if (t.type === 'punct' && t.value === '*') {
-        idx--;
-        continue;
+
+    const isClassElementBoundary = (startIdx: number, allowAsi: boolean): boolean => {
+      const before = startIdx > 0 ? tokens[startIdx - 1] : undefined;
+      if (!before) return false;
+      if (ctx === 'object') {
+        return before.type === 'punct' && (before.value === '{' || before.value === ',');
       }
-      if (t.type === 'ident' && (t.value === 'async' || t.value === 'get' || t.value === 'set' || (ctx !== 'object' && t.value === 'static'))) {
-        idx--;
-        continue;
+      if (before.type === 'punct' && (before.value === '{' || before.value === ';' || before.value === '}')) {
+        return true;
       }
-      break;
+      if (!allowAsi) return false;
+      const firstMethodTok = tokens[startIdx]!;
+      const canEndClassField =
+        (before.type === 'ident' && (!EXPR_PREV_KEYWORDS.has(before.value) || isMemberAccess(startIdx - 1)))
+        || before.type === 'number'
+        || before.type === 'string'
+        || before.type === 'template_full'
+        || before.type === 'template_tail'
+        || before.type === 'regex'
+        || (before.type === 'punct' && (before.value === ')' || before.value === ']' || before.value === '++' || before.value === '--'));
+      return firstMethodTok.lineBreakBefore && canEndClassField;
+    };
+
+    const isMod = (idx: number, name: string): boolean =>
+      idx >= 0 && tokens[idx]!.type === 'ident' && tokens[idx]!.value === name && !isMemberAccess(idx);
+
+    const withOptionalStatic = (startIdx: number, allowAsi: boolean): boolean =>
+      isClassElementBoundary(startIdx, allowAsi)
+      || (ctx !== 'object' && isMod(startIdx - 1, 'static') && isClassElementBoundary(startIdx - 1, true));
+
+    // Generator prefix `*` cannot start a class element via ASI (it parses as multiplication).
+    if (callIdentIdx > 0 && tokens[callIdentIdx - 1]!.type === 'punct' && tokens[callIdentIdx - 1]!.value === '*') {
+      const starIdx = callIdentIdx - 1;
+      if (isClassElementBoundary(starIdx, false)) return true;
+      if (isMod(starIdx - 1, 'async') && !tokens[starIdx]!.lineBreakBefore && withOptionalStatic(starIdx - 1, true)) {
+        return true;
+      }
+      return ctx !== 'object' && isMod(starIdx - 1, 'static') && isClassElementBoundary(starIdx - 1, true);
     }
-    const before = idx >= 0 ? tokens[idx] : undefined;
-    if (!before) return false;
-    if (ctx === 'object') {
-      return before.type === 'punct' && (before.value === '{' || before.value === ',');
-    }
-    if (before.type === 'punct' && (before.value === '{' || before.value === ';' || before.value === '}')) {
+
+    // Check unprefixed method boundary before peeling `async`/`get`/`set`/`static` so a prior class field
+    // value ending in one of those identifiers (e.g. `x = async\n import(x) {}`) does not cross `=` or `.`.
+    if (isClassElementBoundary(callIdentIdx, true)) return true;
+    if (isMod(callIdentIdx - 1, 'async') && !tokens[callIdentIdx]!.lineBreakBefore && withOptionalStatic(callIdentIdx - 1, true)) {
       return true;
     }
-    const firstMethodTok = tokens[idx + 1]!;
-    const canEndClassField =
-      (before.type === 'ident' && !EXPR_PREV_KEYWORDS.has(before.value))
-      || before.type === 'number'
-      || before.type === 'string'
-      || before.type === 'template_full'
-      || before.type === 'template_tail'
-      || before.type === 'regex'
-      || (before.type === 'punct' && (before.value === ')' || before.value === ']' || before.value === '++' || before.value === '--'));
-    return firstMethodTok.lineBreakBefore && canEndClassField;
+    if ((isMod(callIdentIdx - 1, 'get') || isMod(callIdentIdx - 1, 'set')) && withOptionalStatic(callIdentIdx - 1, true)) {
+      return true;
+    }
+    return ctx !== 'object' && isMod(callIdentIdx - 1, 'static') && isClassElementBoundary(callIdentIdx - 1, true);
   };
 
   const isFnOrClassDeclName = (identIdx: number): boolean => {
