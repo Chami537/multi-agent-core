@@ -502,4 +502,46 @@ printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"
       rmSync(localRoot, { recursive: true, force: true });
     }
   });
+
+  it('sets state_reason.detail.reason=dirty_repo_root when in_place start fails on dirty repo (P32-R02)', async () => {
+    writeFileSync(join(repo, 'dirty-untracked.txt'), 'dirty\n');
+
+    const res = await fetch(`${url}/v0/tasks`, {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({
+        project_id: 'p',
+        title: 'Dirty in_place probe',
+        goal: 'Fail cleanly with dirty_repo_root detail',
+        level: 'L3',
+        runs: [{
+          workspace: 'in_place',
+          role: 'dev',
+          title: 'dirty-in-place',
+          runner: 'fake',
+          model: '@high',
+          reasoning_effort: 'medium',
+          task_class: 'standard',
+          tier_rationale: 'probe',
+          instructions: prompt({ schema: 'mac.fake-scenario/0.2', steps: [{ op: 'complete' }] }),
+        }],
+      }),
+    });
+    expect(res.status).toBe(201);
+    const runId = ((await res.json()) as { runs: { id: string }[] }).runs[0]!.id;
+
+    await until(() => runtime.store.get(runId).state === 'failed', 8_000);
+    const runBody = await getRun(runId);
+    expect(runBody.state).toBe('failed');
+    expect(runBody.segments).toBe(0);
+    expect(runBody.state_reason).toMatchObject({
+      code: 'workspace_error',
+      category: 'framework',
+      source: 'framework',
+      retryable: false,
+      detail: { reason: 'dirty_repo_root' },
+    });
+    expect(git(repo, 'status', '--porcelain')).toBe('?? dirty-untracked.txt');
+    expect(git(repo, 'symbolic-ref', '--short', 'HEAD')).toBe('main');
+  });
 });

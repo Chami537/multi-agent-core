@@ -46,7 +46,7 @@ export interface Run {
   id: string; projectId: string; taskId: string; account: string;
   // A registered runner id; the core launches dist/runners/<runner>.js (src/core/endpoint.ts).
   runner: string;
-  state: State; reason: string | null; version: number; inputMode: InputMode;
+  state: State; reason: string | null; reasonDetail?: Record<string, unknown> | null; version: number; inputMode: InputMode;
   role: Role; model: string; reasoningEffort: string; reservation: boolean;
   segment: number; launchAttempts: number; intent: LaunchIntent | null;
   finalizing: boolean; stop: StopRequest | null; candidate: Candidate | null;

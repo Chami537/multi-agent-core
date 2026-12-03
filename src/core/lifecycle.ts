@@ -13,7 +13,7 @@ export function move(run: Run, to: State, reason: string | null, transition?: st
   run.clocks.runningSince = to === 'running' ? now : null;
   run.clocks.idleSince = to === 'running' ? now : null;
   run.clocks.waitingSince = to === 'waiting' ? now : null;
-  run.state = to; run.reason = reason; run.version++; run.reservation = occupiesSlot(run);
+  run.state = to; run.reason = reason; delete run.reasonDetail; run.version++; run.reservation = occupiesSlot(run);
 }
 export function requestStop(run: Run, kind: StopKind, now: number, preserveWip = false, reason: string | null = null): 'accepted' | 'queued' {
   if (['done', 'failed', 'cancelled', 'interrupted'].includes(run.state)) throw new InvalidState('terminal');

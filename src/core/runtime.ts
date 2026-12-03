@@ -494,7 +494,8 @@ export class Runtime {
     if (msg === 'capacity_or_state_unavailable' || msg === 'in_place_lease_conflict') return false;
     const r = this.store.get(runId);
     if (!['queued', 'leasing'].includes(r.state) && !(r.state === 'waiting' && r.inputMode === 'resume')) return false;
-    const reason = msg.startsWith('in_place_workspace_dirty') || msg.includes('worktree') || msg.includes('base')
+    const isDirtyRepoRoot = msg.startsWith('in_place_workspace_dirty');
+    const reason = isDirtyRepoRoot || msg.includes('worktree') || msg.includes('base')
       ? 'workspace_error'
       : 'launch_failed';
     this.store.transaction(() => {
@@ -505,6 +506,7 @@ export class Runtime {
       latest.groupEmpty = true;
       latest.finalizing = false;
       move(latest, 'failed', reason, 'T13', now);
+      if (isDirtyRepoRoot) latest.reasonDetail = { reason: 'dirty_repo_root' };
       if (latest.intent) latest.intent.status = 'ended';
       this.store.diagnostic(latest.id, 'dispatch_start_failed', { message: msg });
       this.store.put(latest);

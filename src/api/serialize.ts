@@ -145,7 +145,8 @@ function serializeStateReason(run: Run): Record<string, unknown> | null {
   const err = run.candidate?.data.error;
   const errMatches = err && (err.code ?? 'runner_internal') === run.reason;
   const rawMessage = errMatches && typeof err.message === 'string' && err.message ? err.message : run.reason;
-  const rawDetail = errMatches && err.detail && typeof err.detail === 'object' && !Array.isArray(err.detail) ? err.detail : null;
+  const rawDetail = (errMatches && err.detail && typeof err.detail === 'object' && !Array.isArray(err.detail) ? err.detail : null)
+    ?? (run.reasonDetail && typeof run.reasonDetail === 'object' && !Array.isArray(run.reasonDetail) ? run.reasonDetail : null);
   return {
     code: run.reason,
     category: base.category,
