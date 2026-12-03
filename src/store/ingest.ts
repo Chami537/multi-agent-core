@@ -1,3 +1,4 @@
+import { sanitizeText, sanitizeValue } from '../core/sanitize.js';
 import { reconcileStoredPolicy, journalPolicyCandidate } from './model-policy.js';
 import { recordCandidate } from '../core/lifecycle.js';
 import { emptyUsage, type Finished, type Run, type RunnerEvent } from '../core/types.js';
@@ -25,9 +26,10 @@ function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
   const dataObj = rpc.data && typeof rpc.data === 'object' && !Array.isArray(rpc.data)
     ? rpc.data as Record<string, unknown>
     : null;
-  const violations = dataObj && Array.isArray(dataObj.violations)
+  const rawViolations = dataObj && Array.isArray(dataObj.violations)
     ? dataObj.violations as { rule?: unknown; path?: unknown; message?: unknown }[]
     : [];
+  const violations = rawViolations.map(v => sanitizeValue(v)) as { rule?: unknown; path?: unknown; message?: unknown }[];
 
   let code = 'runner_internal';
   let category = 'runner';
@@ -35,7 +37,7 @@ function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
   let message = rpc.message;
 
   if (rpc.code === -32005) {
-    const modelUnknownOnly = violations.length > 0 && violations.every(v => v && typeof v === 'object' && v.rule === 'MODEL_UNKNOWN');
+    const modelUnknownOnly = rawViolations.length > 0 && rawViolations.every(v => v && typeof v === 'object' && v.rule === 'MODEL_UNKNOWN');
     code = modelUnknownOnly ? 'model_unavailable' : 'invalid_request';
     category = 'request';
     validateGapViolations = violations;
@@ -51,16 +53,16 @@ function mapRunStartRpcError(rpc: JsonRpcErrorPayload): {
     category = 'request';
   }
 
-  const detail: Record<string, unknown> = { rpc_code: rpc.code, rpc_message: rpc.message };
+  const detail: Record<string, unknown> = { rpc_code: rpc.code, rpc_message: sanitizeText(rpc.message) };
   if (violations.length > 0) detail.violations = violations;
-  else if (rpc.data !== undefined && rpc.data !== null) detail.data = rpc.data;
+  else if (rpc.data !== undefined && rpc.data !== null) detail.data = sanitizeValue(rpc.data);
 
   return {
     error: {
       code,
       category,
       scope: code === 'model_unavailable' ? 'account' : 'run',
-      message,
+      message: sanitizeText(message),
       retryable: false,
       detail,
     },

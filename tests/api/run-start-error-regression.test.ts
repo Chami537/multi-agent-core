@@ -188,4 +188,65 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     expect(runBody.result.code).toBe(expectedCode);
     expect(runtime.store.get(runId).protocolViolation).toBeNull();
   });
+
+  it('sanitizes host absolute paths and credentials from state_reason message and detail (§16.3)', async () => {
+    const runId = await createRun();
+    const rpcError = {
+      code: -32603,
+      message: 'cannot launch in /home/private-user/work/project',
+      data: {
+        workspace: '/home/private-user/work/project',
+        nested: { worktree: 'file:///Users/alice/repo/worktree', url: 'https://api.openai.com/v1/responses' },
+        token: 'mact_SYNTHETIC_only_not_a_real_secret',
+        note: 'Bearer secret_header_token_123',
+      },
+    };
+    const stubScript = `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocol_version: '0.2', runner: { id: 'stub' }, extensions: [] } }) + '\\n');
+        else if (msg.method === 'capabilities') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { features: { cancel: { control_message: false, grace_s: 5 } } } }) + '\\n');
+        else if (msg.method === 'run.start') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: ${JSON.stringify(rpcError)} }) + '\\n');
+      });
+      rl.on('close', () => process.exit(0));
+    `;
+    const stubPath = join(root, 'stub-sanitize.cjs');
+    writeFileSync(stubPath, stubScript);
+
+    const origLaunch = runtime.host.launch.bind(runtime.host);
+    runtime.host.launch = req => origLaunch({ ...req, command: [process.execPath, stubPath] });
+
+    runtime.start(runId);
+    await waitTerminal(runId);
+
+    const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+    expect(runRes.status).toBe(200);
+    const runBody = await runRes.json() as {
+      state: string;
+      state_reason: {
+        code: string;
+        message: string;
+        detail: {
+          rpc_code: number;
+          rpc_message: string;
+          data: { workspace: string; nested: { worktree: string; url: string }; token: string; note: string };
+        };
+      };
+    };
+    expect(runBody.state).toBe('failed');
+    expect(runBody.state_reason.code).toBe('runner_internal');
+    const serialized = JSON.stringify(runBody.state_reason);
+    expect(serialized).not.toContain('/home/private-user');
+    expect(serialized).not.toContain('/Users/alice');
+    expect(serialized).not.toContain('mact_SYNTHETIC');
+    expect(serialized).not.toContain('secret_header_token_123');
+    expect(runBody.state_reason.message).toBe('cannot launch in [REDACTED_PATH]');
+    expect(runBody.state_reason.detail.rpc_message).toBe('cannot launch in [REDACTED_PATH]');
+    expect(runBody.state_reason.detail.data.workspace).toBe('[REDACTED_PATH]');
+    expect(runBody.state_reason.detail.data.nested.worktree).toBe('[REDACTED_PATH]');
+    expect(runBody.state_reason.detail.data.nested.url).toBe('https://api.openai.com/v1/responses');
+    expect(runBody.state_reason.detail.data.token).toBe('[REDACTED]');
+    expect(runBody.state_reason.detail.data.note).toBe('Bearer [REDACTED]');
+  });
 });

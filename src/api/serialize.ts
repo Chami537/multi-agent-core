@@ -1,3 +1,4 @@
+import { sanitizeText, sanitizeValue } from '../core/sanitize.js';
 import { emptyPolicyRecord } from '../core/model-policy-admission.js';
 import { buildModelAndEffortRecords } from '../core/model-records.js';
 import { isTerminal } from '../core/state-machine.js';
@@ -81,7 +82,7 @@ export function serializeRunResult(run: Run, meta: RunMetadata): Record<string, 
     preservation: {
       state: run.preservation.state === 'saved' ? 'ok' : run.preservation.state,
       kind: run.preservation.kind ?? 'none',
-      error: run.preservation.error,
+      error: run.preservation.error ? sanitizeText(run.preservation.error) : null,
       ignored_files: { count: 0, sample: [] },
     },
     commits: 0,
@@ -143,16 +144,16 @@ function serializeStateReason(run: Run): Record<string, unknown> | null {
     : (REASON_META[run.reason] ?? { category: 'framework', source: 'framework', retryable: false });
   const err = run.candidate?.data.error;
   const errMatches = err && (err.code ?? 'runner_internal') === run.reason;
-  const message = errMatches && typeof err.message === 'string' && err.message ? err.message : run.reason;
-  const detail = errMatches && err.detail && typeof err.detail === 'object' && !Array.isArray(err.detail) ? err.detail : null;
+  const rawMessage = errMatches && typeof err.message === 'string' && err.message ? err.message : run.reason;
+  const rawDetail = errMatches && err.detail && typeof err.detail === 'object' && !Array.isArray(err.detail) ? err.detail : null;
   return {
     code: run.reason,
     category: base.category,
     source: base.source,
-    message,
+    message: sanitizeText(rawMessage),
     retryable: base.retryable,
     retry_after_s: null,
-    detail,
+    detail: rawDetail ? (sanitizeValue(rawDetail) as Record<string, unknown>) : null,
   };
 }
 
