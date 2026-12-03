@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   admissionFromCertificationDoc,
@@ -295,13 +296,20 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
   it('rejects runs via dispatch loop when artifact is tampered or registration expires after queueing (MAC_ADMISSION_REGISTRY file)', async () => {
     await api.stopDispatchLoop();
 
-    // Create a mutable custom artifact directory to probe post-create tampering on the dispatch loop path
-    const artDir = join(root, 'claude-art');
-    mkdirSync(artDir, { recursive: true });
-    writeFileSync(join(artDir, 'claude.js'), 'export const v = 1;\n');
+    // Copy dist/ into an isolated directory so endpoint.ts resolves bridges inside tmpDist
+    const tmpDist = join(root, 'dist');
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    symlinkSync(resolve('src'), join(root, 'src'));
+    symlinkSync(resolve('docs'), join(root, 'docs'));
+    writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+    const tmpAdmission = await import(pathToFileURL(join(tmpDist, 'core/admission.js')).href) as typeof import('../dist/core/admission.js');
+    const tmpRuntimeMod = await import(pathToFileURL(join(tmpDist, 'core/runtime.js')).href) as typeof import('../dist/core/runtime.js');
+    const tmpApiMod = await import(pathToFileURL(join(tmpDist, 'api/index.js')).href) as typeof import('../dist/api/index.js');
 
     const regFile = join(root, 'admissions.json');
-    const customRec = admissionFromCertificationDoc('claude', { artifactPath: artDir });
+    const customRec = tmpAdmission.admissionFromCertificationDoc('claude', {
+      reportPath: resolve('docs/runner-certification.md'),
+    });
     writeFileSync(regFile, JSON.stringify({ records: [customRec] }));
 
     const prevEnv = process.env.MAC_ADMISSION_REGISTRY;
@@ -310,7 +318,7 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
     let fileApi: ApiServer | null = null;
     try {
       const acctHome = join(root, 'acct-home');
-      fileRt = new Runtime({
+      fileRt = new tmpRuntimeMod.Runtime({
         root: join(root, 'rt-file'),
         hostConfig: { claude: { accounts: { 'claude-live': acctHome } } },
         preserve: async () => ({ state: 'saved', kind: 'final', sha: git(repo, 'rev-parse', 'HEAD'), error: null }),
@@ -320,7 +328,7 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
 
       const policy = testPolicy();
       policy.classes.forEach(c => { c.tier.floor = 'low'; c.effort.floor = 'low'; });
-      fileApi = createApiServer({
+      fileApi = tmpApiMod.createApiServer({
         runtime: fileRt,
         modelPolicy: policy,
         runners: buildRunnerCaps(['claude']),
@@ -355,8 +363,9 @@ describe('API & Dispatch Loop Runner Admission Registry', () => {
       expect(createRes.status).toBe(201);
       const runId = ((await createRes.json()) as { runs: { id: string }[] }).runs[0]!.id;
 
-      // Tamper the bridge artifact on disk before dispatch runs
-      writeFileSync(join(artDir, 'claude.js'), 'export const v = 999;\n');
+      // Tamper a loaded host dependency on disk before dispatch runs
+      const logsPath = join(tmpDist, 'host/logs.js');
+      writeFileSync(logsPath, `${readFileSync(logsPath, 'utf8')}\n// tampered\n`);
       await fileRt.dispatchOnce();
 
       await until(() => fileRt!.store.get(runId).state === 'failed', 5_000);

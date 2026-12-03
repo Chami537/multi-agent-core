@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -184,17 +184,53 @@ describe('Core Runner Admission Registry', () => {
     });
     expect(forgedReportHash).toMatchObject({ ok: false, code: 'runner_admission_hash_mismatch', reason: 'report_hash_mismatch' });
 
-    // Custom artifact dir tampered after registration
-    const artDir = makeTmpDir('mac-art-');
-    writeFileSync(join(artDir, 'claude.js'), 'export const v = 1;\n');
-    const customRec = admissionFromCertificationDoc('claude', { artifactPath: artDir });
-    expect(verifyRunnerAdmission({ runner: 'claude', record: customRec, now }).ok).toBe(true);
-    writeFileSync(join(artDir, 'claude.js'), 'export const v = 2;\n');
-    expect(verifyRunnerAdmission({ runner: 'claude', record: customRec, now })).toMatchObject({
+    // Copied dist artifact tampered after registration (bridge or any loaded core/host module)
+    const tmpDist = makeTmpDir('mac-art-');
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    const runnersDir = join(tmpDist, 'runners');
+    const customRec = admissionFromCertificationDoc('claude', { runnersDir });
+    expect(verifyRunnerAdmission({ runner: 'claude', record: customRec, runnersDir, now }).ok).toBe(true);
+    for (const rel of ['runners/claude.js', 'core/types.js', 'host/logs.js', 'host/process.js']) {
+      const target = join(tmpDist, rel);
+      const original = readFileSync(target);
+      writeFileSync(target, Buffer.concat([original, Buffer.from('\n// tampered\n')]));
+      expect(verifyRunnerAdmission({ runner: 'claude', record: customRec, runnersDir, now })).toMatchObject({
+        ok: false,
+        code: 'runner_admission_hash_mismatch',
+        reason: 'artifact_changed',
+      });
+      writeFileSync(target, original);
+    }
+
+    // P33-F02: unrelated artifact directory, single-file artifact_path, or partial runners-only dir must be rejected
+    const unrelatedDir = makeTmpDir('mac-unrelated-');
+    writeFileSync(join(unrelatedDir, 'README'), 'not an executable bridge\n');
+    expect(() => computeBridgeArtifactSha256('claude', unrelatedDir)).toThrow('artifact_boundary_invalid');
+    expect(verifyRunnerAdmission({
+      runner: 'claude',
+      record: { ...base, artifact_path: unrelatedDir },
+      now,
+    })).toMatchObject({
       ok: false,
       code: 'runner_admission_hash_mismatch',
-      reason: 'artifact_changed',
+      reason: 'artifact_boundary_invalid',
     });
+
+    const singleFile = join(unrelatedDir, 'claude.js');
+    writeFileSync(singleFile, 'export const fake = true;\n');
+    expect(() => computeBridgeArtifactSha256('claude', singleFile)).toThrow('artifact_boundary_invalid');
+    expect(verifyRunnerAdmission({
+      runner: 'claude',
+      record: { ...base, artifact_path: singleFile },
+      now,
+    })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'artifact_boundary_invalid',
+    });
+
+    // runners/ subdirectory alone excludes core/types.js and host/* dependencies
+    expect(() => computeBridgeArtifactSha256('claude', runnersDir, runnersDir)).toThrow('artifact_boundary_invalid');
 
     const wrongSuite = verifyRunnerAdmission({
       runner: 'claude',

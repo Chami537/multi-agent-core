@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -70,13 +70,48 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 const ZERO_SHA256 = '0'.repeat(64);
 const SLUG_RE = /^[\w-]+$/;
 
-// Compiled files in dist/runners/ that constitute each bridge's executable artifact.
+// Compiled files relative to dist/ root that constitute each bridge's executable artifact closure.
 export const BRIDGE_ARTIFACT_FILES: Readonly<Record<string, readonly string[]>> = {
-  claude: ['bridge.js', 'claude-map.js', 'claude.js'],
-  codex: ['bridge.js', 'claude-map.js', 'codex-map.js', 'codex.js'],
-  copilot: ['bridge.js', 'claude-map.js', 'copilot-map.js', 'copilot.js'],
-  antigravity: ['bridge.js', 'claude-map.js', 'antigravity-map.js', 'antigravity.js'],
-  fake: ['fake.js', 'scenarios.js'],
+  claude: [
+    'runners/bridge.js',
+    'runners/claude-map.js',
+    'runners/claude.js',
+    'core/types.js',
+    'host/logs.js',
+    'host/process.js',
+  ],
+  codex: [
+    'runners/bridge.js',
+    'runners/claude-map.js',
+    'runners/codex-map.js',
+    'runners/codex.js',
+    'core/types.js',
+    'host/logs.js',
+    'host/process.js',
+  ],
+  copilot: [
+    'runners/bridge.js',
+    'runners/claude-map.js',
+    'runners/copilot-map.js',
+    'runners/copilot.js',
+    'core/types.js',
+    'host/logs.js',
+    'host/process.js',
+  ],
+  antigravity: [
+    'runners/bridge.js',
+    'runners/claude-map.js',
+    'runners/antigravity-map.js',
+    'runners/antigravity.js',
+    'core/types.js',
+    'host/logs.js',
+    'host/process.js',
+  ],
+  fake: [
+    'runners/fake.js',
+    'runners/scenarios.js',
+    'core/types.js',
+  ],
 };
 
 // Live smoke certifications recorded in docs/runner-certification.md (2026-12-02, baseline main=776b28d).
@@ -207,30 +242,279 @@ export function computeArtifactManifestSha256(
   return sha256Hex(entries.map(e => e.line).join(''));
 }
 
+function isWithinDir(parentReal: string, childReal: string): boolean {
+  const rel = relative(parentReal, childReal);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+// Extract static ESM import/export and dynamic import() specifiers outside comments and string/template literals.
+function extractModuleSpecifiers(code: string): string[] {
+  const specifiers: string[] = [];
+  const n = code.length;
+  let i = 0;
+
+  const skipQuoted = (quote: string): string => {
+    let val = '';
+    i++; // consume opening quote
+    while (i < n) {
+      const ch = code[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        i++;
+        return val;
+      }
+      val += ch;
+      i++;
+    }
+    return val;
+  };
+
+  const skipTemplate = (): void => {
+    i++; // consume opening backtick
+    while (i < n) {
+      const ch = code[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        i++;
+        return;
+      }
+      if (ch === '$' && code[i + 1] === '{') {
+        i += 2;
+        let depth = 1;
+        while (i < n && depth > 0) {
+          const c = code[i]!;
+          if (c === '\'' || c === '"') skipQuoted(c);
+          else if (c === '`') skipTemplate();
+          else if (c === '/' && code[i + 1] === '/') {
+            while (i < n && code[i] !== '\n') i++;
+          } else if (c === '/' && code[i + 1] === '*') {
+            i += 2;
+            while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
+            i += 2;
+          } else {
+            if (c === '{') depth++;
+            else if (c === '}') depth--;
+            i++;
+          }
+        }
+        continue;
+      }
+      i++;
+    }
+  };
+
+  const skipWhitespaceAndComments = (): void => {
+    while (i < n) {
+      const ch = code[i]!;
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+        i++;
+      } else if (ch === '/' && code[i + 1] === '/') {
+        while (i < n && code[i] !== '\n') i++;
+      } else if (ch === '/' && code[i + 1] === '*') {
+        i += 2;
+        while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
+        i += 2;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const isIdentChar = (ch: string | undefined): boolean =>
+    ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+
+  while (i < n) {
+    const ch = code[i]!;
+    if (ch === '\'' || ch === '"') {
+      skipQuoted(ch);
+      continue;
+    }
+    if (ch === '`') {
+      skipTemplate();
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      while (i < n && code[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    const isImport = code.startsWith('import', i) && !isIdentChar(code[i - 1]) && !isIdentChar(code[i + 6]);
+    const isExport = code.startsWith('export', i) && !isIdentChar(code[i - 1]) && !isIdentChar(code[i + 6]);
+    if (isImport || isExport) {
+      i += 6;
+      skipWhitespaceAndComments();
+      if (isImport && code[i] === '(') {
+        i++;
+        skipWhitespaceAndComments();
+        const q = code[i];
+        if (q === '\'' || q === '"') {
+          const spec = skipQuoted(q);
+          skipWhitespaceAndComments();
+          if (code[i] === ')') specifiers.push(spec);
+        }
+        continue;
+      }
+      if (isImport && (code[i] === '\'' || code[i] === '"')) {
+        specifiers.push(skipQuoted(code[i]!));
+        continue;
+      }
+      // Scan until statement end or `from '<spec>'`
+      while (i < n) {
+        const c = code[i]!;
+        if (c === ';' || c === '\n') {
+          if (c === ';') i++;
+          break;
+        }
+        if (c === '\'' || c === '"') {
+          skipQuoted(c);
+          continue;
+        }
+        if (c === '`') {
+          skipTemplate();
+          continue;
+        }
+        if (c === '/' && code[i + 1] === '/') {
+          while (i < n && code[i] !== '\n') i++;
+          continue;
+        }
+        if (c === '/' && code[i + 1] === '*') {
+          i += 2;
+          while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++;
+          i += 2;
+          continue;
+        }
+        if (c === '{') {
+          i++;
+          let depth = 1;
+          while (i < n && depth > 0) {
+            const ic = code[i]!;
+            if (ic === '\'' || ic === '"') skipQuoted(ic);
+            else if (ic === '{') { depth++; i++; }
+            else if (ic === '}') { depth--; i++; }
+            else i++;
+          }
+          continue;
+        }
+        if (code.startsWith('from', i) && !isIdentChar(code[i - 1]) && !isIdentChar(code[i + 4])) {
+          i += 4;
+          skipWhitespaceAndComments();
+          const q = code[i];
+          if (q === '\'' || q === '"') {
+            specifiers.push(skipQuoted(q));
+          }
+          break;
+        }
+        if (isExport && (c === '=' || c === '(')) break;
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+
+  return specifiers;
+}
+
+function resolveBridgeArtifactClosure(
+  bridge: string,
+  runnersDirOverride?: string,
+): { distRoot: string; realDistRoot: string; relFiles: Set<string>; absFiles: string[] } {
+  const runnersDir = runnersDirOverride ? resolveFilePath(runnersDirOverride) : dirname(bridgeScript(bridge));
+  const entryScript = join(runnersDir, `${bridge}.js`);
+  if (!existsSync(entryScript) || !statSync(entryScript).isFile()) {
+    throw new Error(`artifact_boundary_invalid: missing bridge artifact entrypoint ${entryScript}`);
+  }
+  const distRoot = basename(runnersDir) === 'runners' ? dirname(runnersDir) : runnersDir;
+  if (!existsSync(distRoot) || !statSync(distRoot).isDirectory()) {
+    throw new Error(`artifact_boundary_invalid: artifact root missing: ${distRoot}`);
+  }
+  const realDistRoot = realpathSync(distRoot);
+
+  const queue: string[] = [entryScript];
+  const expected = BRIDGE_ARTIFACT_FILES[bridge];
+  if (expected) {
+    for (const rel of expected) {
+      const full = join(distRoot, rel);
+      if (!existsSync(full) || !statSync(full).isFile()) {
+        throw new Error(`artifact_boundary_invalid: missing bridge artifact file ${full}`);
+      }
+      queue.push(full);
+    }
+  }
+
+  const visited = new Set<string>();
+  const relFiles = new Set<string>();
+  const absFiles: string[] = [];
+
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    const realFile = realpathSync(file);
+    if (visited.has(realFile)) continue;
+    if (!isWithinDir(realDistRoot, realFile)) {
+      throw new Error(`artifact_boundary_invalid: module ${file} escapes artifact root ${distRoot}`);
+    }
+    visited.add(realFile);
+    const rel = relative(realDistRoot, realFile).split(/[\\/]/).join(posix.sep);
+    relFiles.add(rel);
+    absFiles.push(realFile);
+
+    const code = readFileSync(realFile, 'utf8');
+    for (const spec of extractModuleSpecifiers(code)) {
+      if (spec.startsWith('node:')) continue;
+      if (!spec.startsWith('./') && !spec.startsWith('../')) {
+        throw new Error(`artifact_boundary_invalid: non-local module specifier '${spec}' in ${rel}`);
+      }
+      const target = resolve(dirname(realFile), spec);
+      if (!existsSync(target) || !statSync(target).isFile()) {
+        throw new Error(`artifact_boundary_invalid: missing imported module '${spec}' referenced by ${rel}`);
+      }
+      queue.push(target);
+    }
+  }
+
+  return { distRoot, realDistRoot, relFiles, absFiles };
+}
+
 export function computeBridgeArtifactSha256(
   bridge: string,
   artifactPath?: string | null,
   runnersDirOverride?: string,
 ): string {
-  if (artifactPath) {
+  const closure = resolveBridgeArtifactClosure(bridge, runnersDirOverride);
+  if (artifactPath !== undefined && artifactPath !== null) {
+    if (!artifactPath.trim()) {
+      throw new Error('artifact_boundary_invalid: artifact_path must be a non-empty directory path');
+    }
     const resolved = resolveFilePath(artifactPath);
     if (!existsSync(resolved)) {
       throw new Error(`artifact_boundary_invalid: artifact path missing: ${artifactPath}`);
     }
     const st = statSync(resolved);
-    if (st.isDirectory()) return computeArtifactManifestSha256(resolved);
-    const targetName = basename(resolved);
-    return computeArtifactManifestSha256(dirname(resolved), rel => rel === targetName);
-  }
-  const runnersDir = runnersDirOverride ? resolveFilePath(runnersDirOverride) : dirname(bridgeScript(bridge));
-  const files = BRIDGE_ARTIFACT_FILES[bridge] ?? [`${bridge}.js`];
-  for (const file of files) {
-    if (!existsSync(join(runnersDir, file))) {
-      throw new Error(`artifact_boundary_invalid: missing bridge artifact file ${join(runnersDir, file)}`);
+    if (!st.isDirectory()) {
+      throw new Error(`artifact_boundary_invalid: artifact_path must be a directory: ${artifactPath}`);
     }
+    const realArtifactRoot = realpathSync(resolved);
+    for (const absFile of closure.absFiles) {
+      if (!isWithinDir(realArtifactRoot, absFile)) {
+        throw new Error(
+          `artifact_boundary_invalid: bridge artifact ${absFile} is outside registered artifact_path ${artifactPath}`,
+        );
+      }
+    }
+    return computeArtifactManifestSha256(resolved);
   }
-  const allowed = new Set(files);
-  return computeArtifactManifestSha256(runnersDir, rel => allowed.has(rel));
+  return computeArtifactManifestSha256(closure.distRoot, rel => closure.relFiles.has(rel));
 }
 
 function majorMinor(version: string): string | null {
