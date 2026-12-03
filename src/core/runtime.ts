@@ -26,6 +26,8 @@ export interface RuntimeOptions {
   runners?: readonly RunnerCapability[];
   // Native account homes and binaries (docs/host-config.md); defaults to the MAC_HOST_CONFIG file, if any.
   hostConfig?: HostConfig;
+  // Default interval (ms) for the built-in dispatch loop when enabled.
+  dispatchPollMs?: number;
 }
 export interface CreateRun {
   id?: string; projectId?: string; taskId?: string; runner?: string; account?: string; workspace: string; prompt?: string;
@@ -51,9 +53,15 @@ export class Runtime {
   private readonly hostConfig: HostConfig;
   private projectLimits: Readonly<Record<string, number>> = {};
   private serverGlobalLimit: number | null = null;
+  private loopActive = false;
+  private loopIntervalMs = 50;
+  private dispatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private dispatchInFlight: Promise<void> | null = null;
   // Later sources win; an array is kept by reference, so later changes to it are seen.
   registerRunners(runners: readonly RunnerCapability[]): void { this.runnerSources.push(runners); }
   get configuredGlobalLimit(): number | undefined { return this.options.globalLimit; }
+  get configuredDispatchPollMs(): number | undefined { return this.options.dispatchPollMs; }
+  get dispatchLoopActive(): boolean { return this.loopActive; }
   setSchedulerLimits(limits: { globalLimit?: number; projectLimits?: Readonly<Record<string, number>> }): void {
     if (limits.globalLimit !== undefined) this.serverGlobalLimit = limits.globalLimit;
     if (limits.projectLimits !== undefined) this.projectLimits = { ...limits.projectLimits };
@@ -374,6 +382,7 @@ export class Runtime {
     let result: Preservation;
     try { result = await this.options.preserve(r, kind); }
     catch (error) { result = { state: 'failed', kind, sha: null, error: String(error) }; }
+    if (this.closed) return;
     this.store.transaction(() => {
       r = this.store.get(id); const from = r.state; r.preservation = result;
       this.finalizeRun(r, true, now);
@@ -387,8 +396,13 @@ export class Runtime {
     if (this.closed || this.ticking) throw new Error('runtime_closed_or_busy'); this.ticking = true;
     try {
       // Consume durable output first: an already committed candidate must win over a later clock check.
-      for (const r of this.store.list()) if (!isTerminal(r.state) && r.state !== 'paused') await this.tickRun(r.id, 'runner_crash', now);
+      for (const r of this.store.list()) {
+        if (this.closed) return;
+        if (!isTerminal(r.state) && r.state !== 'paused') await this.tickRun(r.id, 'runner_crash', now);
+      }
+      if (this.closed) return;
       for (const decision of decide(this.snapshot(), now)) {
+        if (this.closed) return;
         if (decision.action !== 'timeout' && decision.action !== 'pause_budget') continue;
         const r = this.store.get(decision.runId);
         const clock = Object.entries(this.deadlines(r)).find(([, at]) => at !== null && now >= at)?.[0] ?? 'total';
@@ -476,5 +490,109 @@ export class Runtime {
     }
     await this.preserveAndFinalize(id, choice.state === 'done' ? 'final' : 'wip', now);
   }
-  close(): void { if (!this.closed) { this.closed = true; this.store.close(); this.release(); } }
+  private handleDispatchStartError(runId: string, msg: string, now: number): boolean {
+    if (msg === 'capacity_or_state_unavailable' || msg === 'in_place_lease_conflict') return false;
+    const r = this.store.get(runId);
+    if (!['queued', 'leasing'].includes(r.state) && !(r.state === 'waiting' && r.inputMode === 'resume')) return false;
+    const reason = msg.startsWith('in_place_workspace_dirty') || msg.includes('worktree') || msg.includes('base')
+      ? 'workspace_error'
+      : 'launch_failed';
+    this.store.transaction(() => {
+      const latest = this.store.get(runId);
+      if (!['queued', 'leasing'].includes(latest.state) && !(latest.state === 'waiting' && latest.inputMode === 'resume')) return;
+      const from = latest.state;
+      latest.outputDrained = true;
+      latest.groupEmpty = true;
+      latest.finalizing = false;
+      move(latest, 'failed', reason, 'T13', now);
+      if (latest.intent) latest.intent.status = 'ended';
+      this.store.diagnostic(latest.id, 'dispatch_start_failed', { message: msg });
+      this.store.put(latest);
+      stateEvent(this.store, latest, from, now);
+      this.store.emit('run.result', { version: latest.version, preservation: latest.preservation, reason: latest.reason }, latest, now);
+      this.finalizedHook?.(latest, now);
+    });
+    return true;
+  }
+  async dispatchOnce(now = Date.now()): Promise<void> {
+    while (this.dispatchInFlight) await this.dispatchInFlight;
+    if (this.closed) return;
+    const runCycle = async (): Promise<void> => {
+      if (this.closed) return;
+      await this.tick(now);
+      if (this.closed) return;
+      if (this.prepareDispatchHook) {
+        const candidates = this.store.list().sort((a, b) => (b.priority ?? 50) - (a.priority ?? 50));
+        for (const run of candidates) {
+          if (this.closed) return;
+          if (run.state === 'queued' || run.state === 'held') {
+            try { this.prepareDispatchHook(run, now); } catch { /* keep current state for later retry */ }
+          }
+        }
+      }
+      const attempted = new Set<string>();
+      for (;;) {
+        if (this.closed) return;
+        const decisions = decide(this.snapshot(), now).filter(
+          d => (d.action === 'start' || d.action === 'deliver_input') && !attempted.has(d.runId),
+        );
+        if (decisions.length === 0) break;
+        let progressed = false;
+        for (const d of decisions) {
+          if (this.closed) return;
+          attempted.add(d.runId);
+          try {
+            this.start(d.runId, now);
+            progressed = true;
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            if (this.handleDispatchStartError(d.runId, msg, now)) progressed = true;
+          }
+        }
+        if (!progressed) break;
+      }
+    };
+    const active = runCycle();
+    this.dispatchInFlight = active;
+    try { await active; }
+    finally { if (this.dispatchInFlight === active) this.dispatchInFlight = null; }
+  }
+  startDispatchLoop(intervalMs = this.options.dispatchPollMs ?? 50): void {
+    if (this.closed) throw new Error('runtime_closed');
+    const ms = Math.max(5, Math.trunc(intervalMs));
+    this.loopIntervalMs = ms;
+    if (this.loopActive) return;
+    this.loopActive = true;
+    this.scheduleDispatchTimer(0);
+  }
+  private clearDispatchTimer(): void {
+    if (this.dispatchTimer !== null) { clearTimeout(this.dispatchTimer); this.dispatchTimer = null; }
+  }
+  private scheduleDispatchTimer(delayMs: number): void {
+    if (!this.loopActive || this.closed) return;
+    this.dispatchTimer = setTimeout(() => {
+      this.dispatchTimer = null;
+      if (!this.loopActive || this.closed) return;
+      void this.dispatchOnce().catch(() => {
+        // Keep background loop resilient; run states and diagnostics record failures.
+      }).finally(() => {
+        if (this.loopActive && !this.closed) this.scheduleDispatchTimer(this.loopIntervalMs);
+      });
+    }, delayMs);
+    this.dispatchTimer.unref?.();
+  }
+  async stopDispatchLoop(): Promise<void> {
+    this.loopActive = false;
+    this.clearDispatchTimer();
+    while (this.dispatchInFlight) await this.dispatchInFlight.catch(() => {});
+  }
+  close(): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.loopActive = false;
+      this.clearDispatchTimer();
+      this.store.close();
+      this.release();
+    }
+  }
 }
