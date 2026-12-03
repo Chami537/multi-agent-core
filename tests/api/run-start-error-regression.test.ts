@@ -249,4 +249,40 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     expect(runBody.state_reason.detail.data.token).toBe('[REDACTED]');
     expect(runBody.state_reason.detail.data.note).toBe('Bearer [REDACTED]');
   });
+
+  it('rejects id=3 JSON-RPC response containing both result and error as protocol_violation (P34-04)', async () => {
+    const runId = await createRun();
+    const stubScript = `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocol_version: '0.2', runner: { id: 'stub' }, extensions: [] } }) + '\\n');
+        else if (msg.method === 'capabilities') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { features: { cancel: { control_message: false, grace_s: 5 } } } }) + '\\n');
+        else if (msg.method === 'run.start') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { accepted: true }, error: { code: -32603, message: 'internal error' } }) + '\\n');
+      });
+      rl.on('close', () => process.exit(0));
+    `;
+    const stubPath = join(root, 'stub-both-result-error.cjs');
+    writeFileSync(stubPath, stubScript);
+
+    const origLaunch = runtime.host.launch.bind(runtime.host);
+    runtime.host.launch = req => origLaunch({ ...req, command: [process.execPath, stubPath] });
+
+    runtime.start(runId);
+    await waitTerminal(runId);
+
+    const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+    expect(runRes.status).toBe(200);
+    const runBody = await runRes.json() as {
+      state: string;
+      state_reason: { code: string; detail: unknown };
+      result: { code: string };
+    };
+    expect(runBody.state).toBe('failed');
+    expect(runBody.state_reason.code).toBe('protocol_violation');
+    expect(runBody.state_reason.detail).toBeNull();
+    expect(runBody.result.code).toBe('protocol_violation');
+    expect(runtime.store.get(runId).protocolViolation).toContain('unexpected_rpc_frame');
+    expect(runtime.store.db.prepare("SELECT kind FROM diagnostics WHERE run_id=? AND kind='protocol_violation'").all(runId)).toHaveLength(1);
+  });
 });

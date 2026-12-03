@@ -158,9 +158,13 @@ export function ingest(store: Store, runId: string, path: string, now = Date.now
         } else {
           // The shim's initial capabilities request is id 2; refusal keeps SIGTERM fallback.
           // run.start is id 3; a well-formed JSON-RPC error before session.started is a runner start rejection, not a protocol violation.
-          const capabilitiesError = frame.id === 2 && c.lastSeq === 0;
-          const runStartError = frame.id === 3 && c.lastSeq === 0 && !c.finished && !run.candidate && isJsonRpcError(frame.error);
-          if (!('id' in frame) || (frame.error && !capabilitiesError && !runStartError) || (c.finishedOffset !== null && offset > c.finishedOffset)) throw new ProtocolError('unexpected_rpc_frame');
+          // JSON-RPC 2.0 responses must carry either result or error, never both and never neither.
+          const hasResult = Object.prototype.hasOwnProperty.call(frame, 'result');
+          const hasError = Object.prototype.hasOwnProperty.call(frame, 'error');
+          if (!('id' in frame) || 'method' in frame || hasResult === hasError || (c.finishedOffset !== null && offset > c.finishedOffset)) throw new ProtocolError('unexpected_rpc_frame');
+          const capabilitiesError = hasError && frame.id === 2 && c.lastSeq === 0 && isJsonRpcError(frame.error);
+          const runStartError = hasError && frame.id === 3 && c.lastSeq === 0 && !c.finished && !run.candidate && isJsonRpcError(frame.error);
+          if (hasError && !capabilitiesError && !runStartError) throw new ProtocolError('unexpected_rpc_frame');
           if (runStartError) {
             const mapped = mapRunStartRpcError(frame.error as JsonRpcErrorPayload);
             recordCandidate(run, {

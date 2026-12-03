@@ -141,6 +141,15 @@ describe('SQLite event transaction and NDJSON recovery',()=>{
       expect(store.get(r.id).protocolViolation).toContain('unexpected_rpc_frame');
     }
   });
+  it('treats id=3 JSON-RPC frame carrying both result and error as protocol_violation (P34-04)',()=>{
+    const {store,r,path}=fixture();
+    writeFileSync(path,JSON.stringify({jsonrpc:'2.0',id:3,result:{accepted:true},error:{code:-32603,message:'internal error'}})+'\n');
+    ingest(store,r.id,path);
+    const updated=store.get(r.id);
+    expect(updated.protocolViolation).toContain('unexpected_rpc_frame');
+    expect(updated.candidate).toBeNull();
+    expect(store.db.prepare("SELECT kind FROM diagnostics WHERE run_id=? AND kind='protocol_violation'").all(r.id)).toHaveLength(1);
+  });
   it('repairs a partial tail only after writer lock is free AND producer/group are gone',()=>{
     const {dir,path}=fixture(); const text=start(); writeFileSync(path,text+'partial秘密');
     const producer={shim:{pid:999_999_999,start:'0',boot:bootId()},pgid:null,boot:bootId()};
