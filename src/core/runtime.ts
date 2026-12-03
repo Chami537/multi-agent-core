@@ -17,6 +17,20 @@ import { candidateOutcome, cleanupAction, defaultTiming, finalize, move, recordC
 import { assertTransition, isTerminal } from './state-machine.js';
 import { unsupported } from './unsupported.js';
 import { aggregateUsage } from './usage.js';
+import {
+  deleteAdmission,
+  ensureAdmissionSchema,
+  getAdmission,
+  listAdmissions,
+  loadAdmissionRegistry,
+  parseAdmissionRegistry,
+  upsertAdmission,
+  verifyRunnerAdmission,
+  type AdmissionCheckResult,
+  type AdmissionRecord,
+  type AdmissionRecordInput,
+  type AdmissionRegistryInput,
+} from './admission.js';
 import { emptyUsage, type Finished, type InputMode, type Preservation, type Role, type Run, type StartParams, type StopKind, type Timeouts } from './types.js';
 
 export type Preserver = (run: Readonly<Run>, kind: 'wip' | 'final') => Promise<Preservation>;
@@ -26,6 +40,10 @@ export interface RuntimeOptions {
   runners?: readonly RunnerCapability[];
   // Native account homes and binaries (docs/host-config.md); defaults to the MAC_HOST_CONFIG file, if any.
   hostConfig?: HostConfig;
+  // Runner admission registry entries (or MAC_ADMISSION_REGISTRY); providing a registry enables admission checks unless enforceAdmission=false.
+  admissionRegistry?: AdmissionRegistryInput;
+  // Explicitly enable/disable runner admission registry enforcement at create/start/dispatch time.
+  enforceAdmission?: boolean;
   // Default interval (ms) for the built-in dispatch loop when enabled.
   dispatchPollMs?: number;
 }
@@ -51,6 +69,7 @@ export class Runtime {
   private readonly timing: Timing;
   private readonly runnerSources: (readonly RunnerCapability[])[];
   private readonly hostConfig: HostConfig;
+  private enforceAdmission = false;
   private projectLimits: Readonly<Record<string, number>> = {};
   private serverGlobalLimit: number | null = null;
   private loopActive = false;
@@ -62,6 +81,34 @@ export class Runtime {
   get configuredGlobalLimit(): number | undefined { return this.options.globalLimit; }
   get configuredDispatchPollMs(): number | undefined { return this.options.dispatchPollMs; }
   get dispatchLoopActive(): boolean { return this.loopActive; }
+  get admissionEnforced(): boolean { return this.enforceAdmission; }
+  get configuredHostConfig(): HostConfig { return this.hostConfig; }
+  setAdmissionEnforcement(enabled: boolean): void { this.enforceAdmission = enabled; }
+  registerAdmission(input: AdmissionRecordInput): AdmissionRecord {
+    return this.store.transaction(() => upsertAdmission(this.store.db, input));
+  }
+  registerAdmissions(input: AdmissionRegistryInput): AdmissionRecord[] {
+    const records = parseAdmissionRegistry(input);
+    return this.store.transaction(() => records.map(r => upsertAdmission(this.store.db, r)));
+  }
+  removeAdmission(runner: string): boolean {
+    return this.store.transaction(() => deleteAdmission(this.store.db, runner));
+  }
+  getAdmission(runner: string): AdmissionRecord | null {
+    return getAdmission(this.store.db, runner);
+  }
+  admissions(): AdmissionRecord[] {
+    return listAdmissions(this.store.db);
+  }
+  verifyAdmission(runner: string, now = Date.now(), runnerCap = this.findRunnerCapability(runner)): AdmissionCheckResult {
+    return verifyRunnerAdmission({
+      runner,
+      record: getAdmission(this.store.db, runner),
+      runnerCap,
+      hostConfig: this.hostConfig,
+      now,
+    });
+  }
   setSchedulerLimits(limits: { globalLimit?: number; projectLimits?: Readonly<Record<string, number>> }): void {
     if (limits.globalLimit !== undefined) this.serverGlobalLimit = limits.globalLimit;
     if (limits.projectLimits !== undefined) this.projectLimits = { ...limits.projectLimits };
@@ -125,6 +172,17 @@ export class Runtime {
       this.runnerSources = [options.runners ?? defaultFakeCapabilities()];
       this.hostConfig = options.hostConfig ? parseHostConfig(options.hostConfig) : loadHostConfig();
       this.store = new Store(join(this.root, 'state.sqlite'));
+      ensureAdmissionSchema(this.store.db);
+      const initialAdmissions = options.admissionRegistry !== undefined
+        ? parseAdmissionRegistry(options.admissionRegistry)
+        : loadAdmissionRegistry();
+      if (initialAdmissions) {
+        this.store.transaction(() => {
+          for (const record of initialAdmissions) upsertAdmission(this.store.db, record);
+        });
+      }
+      this.enforceAdmission = options.enforceAdmission
+        ?? (options.admissionRegistry !== undefined || Boolean(process.env.MAC_ADMISSION_REGISTRY) || process.env.MAC_ENFORCE_ADMISSION === '1');
       const info = this.store.beginEpoch(options.boot ?? bootId()); this.epoch = info.epoch; this.hostRestart = info.hostRestart;
     } catch (error) { release(); throw error; }
   }
@@ -133,6 +191,11 @@ export class Runtime {
     for (const key of Object.keys(options)) if (!allowed.includes(key)) unsupported(key, ['budget', 'max_steps'].includes(key) ? 'Phase 3' : 'D2 or later');
     if (options.role && !['dev', 'design'].includes(options.role)) unsupported(`role:${options.role}`, 'Phase 4');
     const runner = options.runner ?? 'fake';
+    bridgeOf(runner, this.hostConfig);
+    if (this.enforceAdmission) {
+      const admission = this.verifyAdmission(runner);
+      if (!admission.ok) throw new Error(`${admission.code}: ${admission.message}`);
+    }
     const runnerCap = this.runnerCapability(runner);
     if (options.account !== undefined && !/^[\w-]+$/.test(options.account)) throw new Error('invalid_account');
     const account = options.account ?? (runner === 'fake' ? 'fake' : runnerCap.accounts[0]?.id ?? 'default');
@@ -213,6 +276,10 @@ export class Runtime {
     const r = this.store.get(id);
     if (r.state === 'waiting' && r.inputMode === 'stdin') { this.deliverStdin(r, now); return; }
     if (!['queued','leasing','waiting'].includes(r.state)) throw new Error('invalid_start_state');
+    if (this.enforceAdmission) {
+      const admission = this.verifyAdmission(r.runner, now);
+      if (!admission.ok) throw new Error(`${admission.code}: ${admission.message}`);
+    }
     const isResume = r.state === 'waiting';
     const endpoint = this.endpoint(r);
     if (!isResume && r.segment === 0 && this.prepareStartHook) {
@@ -495,6 +562,7 @@ export class Runtime {
     const r = this.store.get(runId);
     if (!['queued', 'leasing'].includes(r.state) && !(r.state === 'waiting' && r.inputMode === 'resume')) return false;
     const isDirtyRepoRoot = msg.startsWith('in_place_workspace_dirty');
+    const admissionMatch = /^(runner_unadmitted|runner_admission_[a-z_]+):/.exec(msg);
     const reason = isDirtyRepoRoot || msg.includes('worktree') || msg.includes('base')
       ? 'workspace_error'
       : 'launch_failed';
@@ -507,6 +575,7 @@ export class Runtime {
       latest.finalizing = false;
       move(latest, 'failed', reason, 'T13', now);
       if (isDirtyRepoRoot) latest.reasonDetail = { reason: 'dirty_repo_root' };
+      else if (admissionMatch) latest.reasonDetail = { reason: admissionMatch[1], message: msg };
       if (latest.intent) latest.intent.status = 'ended';
       this.store.diagnostic(latest.id, 'dispatch_start_failed', { message: msg });
       this.store.put(latest);

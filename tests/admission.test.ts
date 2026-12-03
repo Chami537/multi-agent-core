@@ -19,8 +19,10 @@ import {
   Store,
   upsertAdmission,
   verifyRunnerAdmission,
+  Runtime,
 } from '../dist/index.js';
 import { defaultFakeCapabilities } from '../dist/api/capabilities.js';
+import { markerPreserver } from './helpers/runtime.js';
 
 const temps: string[] = [];
 function makeTmpDir(prefix = 'mac-adm-'): string {
@@ -207,5 +209,87 @@ describe('Core Runner Admission Registry', () => {
       now,
     });
     expect(suspended).toMatchObject({ ok: false, code: 'runner_admission_suspended', reason: 'suspended' });
+  });
+
+  it('enforces admission registry on Runtime.create, Runtime.start, and Runtime.dispatchOnce', async () => {
+    const dir = makeTmpDir('mac-rt-adm-');
+    const ws = join(dir, 'ws');
+    const claudeHome = join(dir, 'claude-home');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(claudeHome, { recursive: true });
+
+    const caps = defaultFakeCapabilities();
+    const mkCap = (id: string) => {
+      const c = structuredClone(caps[0]!);
+      c.id = id;
+      c.accounts[0]!.id = `${id}-live`;
+      c.accounts[0]!.models[0]!.id = `${id}-model`;
+      return c;
+    };
+    const allCaps = [mkCap('claude'), mkCap('codex'), mkCap('copilot'), mkCap('antigravity')];
+
+    // 1) Without enforcement (default fake mode), Runtime.create behaves identically to baseline
+    const unforced = new Runtime({ root: join(dir, 'rt-unforced'), preserve: markerPreserver });
+    expect(unforced.admissionEnforced).toBe(false);
+    expect(unforced.create({ workspace: ws }).runner).toBe('fake');
+    unforced.close();
+
+    // 2) With enforceAdmission=true and empty registry: all runners rejected at create, never falls back to fake
+    const rt = new Runtime({
+      root: join(dir, 'rt-enforced'),
+      preserve: markerPreserver,
+      enforceAdmission: true,
+      runners: allCaps,
+      hostConfig: {
+        claude: { accounts: { 'claude-live': claudeHome } },
+        codex: { accounts: { 'codex-live': claudeHome } },
+        copilot: { accounts: { 'copilot-live': claudeHome } },
+        antigravity: { accounts: { 'antigravity-live': claudeHome } },
+      },
+    });
+    try {
+      expect(() => rt.create({ runner: 'claude', account: 'claude-live', model: 'claude-model', workspace: ws }))
+        .toThrow('runner_unadmitted');
+
+      // 3) Forged hash rejected
+      const claudeRec = admissionFromCertificationDoc('claude');
+      rt.registerAdmission({ ...claudeRec, artifact_sha256: 'a'.repeat(64) });
+      expect(() => rt.create({ runner: 'claude', account: 'claude-live', model: 'claude-model', workspace: ws }))
+        .toThrow('runner_admission_hash_mismatch');
+
+      // 4) Expired registration rejected
+      rt.registerAdmission({ ...claudeRec, expires_at: '2020-01-01T00:00:00.000Z' });
+      expect(() => rt.create({ runner: 'claude', account: 'claude-live', model: 'claude-model', workspace: ws }))
+        .toThrow('runner_admission_expired');
+
+      // 5) Register all 4 certified runners -> Runtime.create succeeds for all 4
+      rt.registerAdmissions(defaultCertifiedAdmissions());
+      for (const id of ['claude', 'codex', 'copilot', 'antigravity']) {
+        const created = rt.create({ runner: id, account: `${id}-live`, model: `${id}-model`, workspace: ws });
+        expect(created.runner).toBe(id);
+      }
+
+      // 6) If registration expires/invalidates after create, Runtime.start & dispatchOnce reject cleanly
+      const claudeRun = rt.store.list().find(r => r.runner === 'claude')!;
+      rt.registerAdmission({ ...claudeRec, expires_at: '2020-01-01T00:00:00.000Z' });
+      expect(() => rt.start(claudeRun.id)).toThrow('runner_admission_expired');
+      await rt.dispatchOnce();
+      const failed = rt.store.get(claudeRun.id);
+      expect(failed.state).toBe('failed');
+      expect(failed.reason).toBe('launch_failed');
+      expect(failed.reasonDetail).toMatchObject({ reason: 'runner_admission_expired' });
+    } finally {
+      rt.close();
+    }
+
+    // 7) Persisted admissions survive Runtime reopen
+    const reopened = new Runtime({ root: join(dir, 'rt-enforced'), preserve: markerPreserver, enforceAdmission: true, runners: allCaps });
+    try {
+      expect(reopened.admissions().map(a => a.runner).sort()).toEqual(['antigravity', 'claude', 'codex', 'copilot']);
+      expect(() => reopened.create({ runner: 'claude', account: 'claude-live', model: 'claude-model', workspace: ws }))
+        .toThrow('runner_admission_expired');
+    } finally {
+      reopened.close();
+    }
   });
 });
