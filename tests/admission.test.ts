@@ -733,4 +733,98 @@ describe('Core Runner Admission Registry', () => {
       runnersDir: decoy.runnersDir,
     }).ok).toBe(true);
   });
+
+  it('tracks literal dynamic import after {} division inside template interpolation (P33-F04)', () => {
+    const tmpDist = makeTmpDir('mac-tpl-bdiv-literal-');
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    const runnersDir = join(tmpDist, 'runners');
+    const bridgeFile = join(runnersDir, 'claude.js');
+    const extraFile = join(runnersDir, 'closure-extra.js');
+    writeFileSync(extraFile, 'export const version = 1;\n');
+    writeFileSync(
+      bridgeFile,
+      `const _t = \`\${ {} / (await import('./closure-extra.js'), 1) / 2 }\`;\n${readFileSync(bridgeFile, 'utf8')}`,
+    );
+    const shaBefore = computeBridgeArtifactSha256('claude', undefined, runnersDir);
+    const reportPath = join(tmpDist, 'report.json');
+    const report = {
+      schema: 'mac.conformance-report/0.2',
+      suite: 'mac.runner',
+      suite_version: '0.2.0',
+      protocol_version: '0.2',
+      subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: shaBefore },
+      profiles: [
+        { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+        { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+      ],
+      cases: [],
+      result: 'pass',
+      finished_at: '2026-12-03T00:00:00.000Z',
+    };
+    writeFileSync(reportPath, JSON.stringify(report));
+    const record = admissionFromConformanceReport(report, { reportPath, runnersDir });
+    expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir }).ok).toBe(true);
+
+    writeFileSync(extraFile, 'export const version = 2;\n');
+    expect(computeBridgeArtifactSha256('claude', undefined, runnersDir)).not.toBe(shaBefore);
+    expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir })).toMatchObject({
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'artifact_changed',
+    });
+  });
+
+  it.each([
+    ['tpl-head-obj-div-computed', "const p = './closure-extra.js'; const _t = `${ {} / (await import(p), 1) / 2 }`;"],
+    ['tpl-middle-obj-div-computed', "const p = './closure-extra.js'; const _t = `${ 1 }${ {} / (await import(p), 1) / 2 }`;"],
+    ['tpl-head-obj-props-div-computed', "const p = './closure-extra.js'; const _t = `${ { a: 1 } / (await import(p), 1) / 2 }`;"],
+    ['tpl-head-fn-expr-div-computed', "const p = './closure-extra.js'; const _t = `${ function() {} / (await import(p), 1) / 2 }`;"],
+    ['tpl-head-class-expr-div-computed', "const p = './closure-extra.js'; const _t = `${ class {} / (await import(p), 1) / 2 }`;"],
+    ['tpl-head-regex-quote', "const _t = `${ /'/ }`; const p = './closure-extra.js'; await import(p);"],
+  ] as const)('rejects unresolvable dynamic import in template interpolation: %s (P33-F04)', (label, prefix) => {
+    const tmpDist = makeTmpDir(`mac-tpl-bdiv-unres-${label}-`);
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    const runnersDir = join(tmpDist, 'runners');
+    const bridgeFile = join(runnersDir, 'claude.js');
+    writeFileSync(join(runnersDir, 'closure-extra.js'), 'export const version = 1;\n');
+    writeFileSync(bridgeFile, `${prefix}\n${readFileSync(bridgeFile, 'utf8')}`);
+    expect(() => computeBridgeArtifactSha256('claude', undefined, runnersDir), `${label}: hash must throw`)
+      .toThrow('artifact_boundary_invalid');
+    const base = admissionFromCertificationDoc('claude');
+    expect(verifyRunnerAdmission({ runner: 'claude', record: base, runnersDir }), `${label}: verify must reject`).toMatchObject({
+      ok: false,
+      code: 'runner_admission_hash_mismatch',
+      reason: 'artifact_boundary_invalid',
+    });
+  });
+
+  it('allows legitimate template interpolation with object division and regex decoy (P33-F04)', () => {
+    const tmpDist = makeTmpDir('mac-tpl-bdiv-decoy-');
+    cpSync(resolve('dist'), tmpDist, { recursive: true });
+    const runnersDir = join(tmpDist, 'runners');
+    const bridgeFile = join(runnersDir, 'claude.js');
+    writeFileSync(
+      bridgeFile,
+      `const _t = \`\${ {} / 2 }\${ 1 }\${ /import\\(p\\)/ }\`;\n${readFileSync(bridgeFile, 'utf8')}`,
+    );
+    const shaBefore = computeBridgeArtifactSha256('claude', undefined, runnersDir);
+    const reportPath = join(tmpDist, 'report.json');
+    const report = {
+      schema: 'mac.conformance-report/0.2',
+      suite: 'mac.runner',
+      suite_version: '0.2.0',
+      protocol_version: '0.2',
+      subject: { runner_id: 'claude', impl_version: '0.1.0', artifact_sha256: shaBefore },
+      profiles: [
+        { features_sha256: 'a'.repeat(64), id: 'core', required: true, status: 'pass' },
+        { features_sha256: 'a'.repeat(64), id: 'live', required: true, status: 'pass' },
+      ],
+      cases: [],
+      result: 'pass',
+      finished_at: '2026-12-03T00:00:00.000Z',
+    };
+    writeFileSync(reportPath, JSON.stringify(report));
+    const record = admissionFromConformanceReport(report, { reportPath, runnersDir });
+    expect(verifyRunnerAdmission({ runner: 'claude', record, runnersDir }).ok).toBe(true);
+  });
 });

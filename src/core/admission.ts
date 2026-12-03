@@ -327,7 +327,7 @@ function decodeEscape(code: string, pos: number): { char: string; next: number }
 function tokenizeJs(code: string): JsToken[] {
   const tokens: JsToken[] = [];
   type ScopeFrame =
-    | { kind: 'template'; ternaryCount: number }
+    | { kind: 'template'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
     | { kind: 'brace'; braceKind: 'block' | 'expr'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
     | { kind: 'bracket'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
     | { kind: 'paren'; parenKind: 'expr' | 'stmt_header' | 'fn_decl_params' | 'fn_expr_params'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null };
@@ -398,7 +398,7 @@ function tokenizeJs(code: string): JsToken[] {
       }
       if (ch === '$' && code[i + 1] === '{') {
         i += 2;
-        scopeStack.push({ kind: 'template', ternaryCount: 0 });
+        scopeStack.push({ kind: 'template', ternaryCount: 0, pendingFn: null, pendingClass: null });
         pushToken(isStart ? 'template_head' : 'template_middle', val);
         return;
       }
@@ -422,6 +422,7 @@ function tokenizeJs(code: string): JsToken[] {
     }
     const p = tokens[checkIdx];
     if (!p) return false;
+    if (p.type === 'template_head' || p.type === 'template_middle') return true;
     if (p.type === 'ident') {
       if (isMemberNameAt(checkIdx)) return false;
       if (p.value === 'default' && tokens[checkIdx - 1]?.type === 'ident' && tokens[checkIdx - 1]!.value === 'export') {
@@ -445,6 +446,7 @@ function tokenizeJs(code: string): JsToken[] {
   const canStartRegex = (): boolean => {
     const prev = tokens[tokens.length - 1];
     if (!prev) return true;
+    if (prev.type === 'template_head' || prev.type === 'template_middle') return true;
     if (prev.type === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value);
     if (prev.type === 'punct') {
       if (prev.value === '}') return !lastClosedBraceWasExpr;
@@ -522,15 +524,13 @@ function tokenizeJs(code: string): JsToken[] {
       let braceKind: 'block' | 'expr';
       if (prev?.type === 'punct' && prev.value === ')' && lastClosedParenFnKind !== null) {
         braceKind = lastClosedParenFnKind === 'expr' ? 'expr' : 'block';
-      } else if (top.kind !== 'template' && top.pendingClass !== null) {
+      } else if (top.pendingClass !== null) {
         braceKind = top.pendingClass === 'expr' ? 'expr' : 'block';
       } else {
         braceKind = isExprPosition(true) ? 'expr' : 'block';
       }
-      if (top.kind !== 'template') {
-        top.pendingFn = null;
-        top.pendingClass = null;
-      }
+      top.pendingFn = null;
+      top.pendingClass = null;
       scopeStack.push({ kind: 'brace', braceKind, ternaryCount: 0, pendingFn: null, pendingClass: null });
       pushToken('punct', '{');
       i++;
@@ -557,7 +557,7 @@ function tokenizeJs(code: string): JsToken[] {
       const top = topFrame();
       const prev = tokens[tokens.length - 1];
       let parenKind: 'expr' | 'stmt_header' | 'fn_decl_params' | 'fn_expr_params' = 'expr';
-      if (top.kind !== 'template' && top.pendingFn !== null) {
+      if (top.pendingFn !== null) {
         parenKind = top.pendingFn === 'expr' ? 'fn_expr_params' : 'fn_decl_params';
         top.pendingFn = null;
       } else if (prev?.type === 'ident' && !isMemberNameAt(tokens.length - 1) && STMT_HEADER_KEYWORDS.has(prev.value)) {
@@ -626,7 +626,7 @@ function tokenizeJs(code: string): JsToken[] {
       const prev = tokens[tokens.length - 1];
       const isMember = prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.');
       const top = topFrame();
-      if (!isMember && top.kind !== 'template') {
+      if (!isMember) {
         if (word === 'function') {
           top.pendingFn = isExprPosition(false) ? 'expr' : 'decl';
         } else if (word === 'class') {
@@ -658,10 +658,8 @@ function tokenizeJs(code: string): JsToken[] {
     } else if (ch === ';') {
       const top = topFrame();
       top.ternaryCount = 0;
-      if (top.kind !== 'template') {
-        top.pendingFn = null;
-        top.pendingClass = null;
-      }
+      top.pendingFn = null;
+      top.pendingClass = null;
     }
     pushToken('punct', ch);
     i++;
