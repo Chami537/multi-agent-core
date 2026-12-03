@@ -384,6 +384,20 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     expect(internalErr?.detail?.data?.workspace).toBe('/home/测试/项目');
     expect(internalErr?.detail?.data?.token).toBe('mact_SYNTHETIC_alert_secret');
 
+    const internalAlert = runtime.store
+      .eventsSince(0, 1000)
+      .events.find(e => e.run_id === runId && e.type === 'alert' && e.data.kind === 'runner_validate_gap');
+    expect(internalAlert).toBeDefined();
+    expect(internalAlert?.data.message).toBe('invalid cwd /workspace and /home/测试/项目');
+    expect(internalAlert?.data.detail).toMatchObject({
+      rpc_code: -32602,
+      rpc_message: 'invalid cwd /workspace and /home/测试/项目',
+      data: {
+        workspace: '/home/测试/项目',
+        token: 'mact_SYNTHETIC_alert_secret',
+      },
+    });
+
     // External GET /v0/runs/:id and GET /v0/events must be sanitized.
     const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
     const runBody = await runRes.json() as { state_reason: { message: string; detail: { rpc_message: string; data: { workspace: string; token: string } } } };
@@ -400,7 +414,207 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     expect(alertJson).not.toContain('/workspace');
     expect(alertJson).not.toContain('/home/测试/项目');
     expect(alertJson).not.toContain('mact_SYNTHETIC_alert_secret');
+
+    // Reading external endpoints must not mutate internal persisted alert/candidate.
+    const internalAlertAfter = runtime.store
+      .eventsSince(0, 1000)
+      .events.find(e => e.run_id === runId && e.type === 'alert' && e.data.kind === 'runner_validate_gap');
+    expect(internalAlertAfter?.data).toEqual(internalAlert?.data);
   });
+
+  it.each([
+    {
+      name: 'Chinese text adjacent to ASCII path',
+      path: '/home/private-user/work/project',
+      rawMessage: '无法打开/home/private-user/work/project',
+      remoteUrl: 'https://api.openai.com/v1/responses',
+    },
+    {
+      name: 'Chinese text adjacent to non-ASCII path',
+      path: '/home/测试/项目',
+      rawMessage: '无法打开/home/测试/项目',
+      remoteUrl: 'wss://example.com/v1/stream',
+    },
+  ])(
+    'sanitizes $name across run JSON, alert JSON/SSE, and activity JSON/NDJSON/SSE while preserving internal records (P34-01)',
+    async ({ path, rawMessage, remoteUrl }) => {
+      const readSse = async (urlStr: string, minCount: number): Promise<{ type: string; data: Record<string, unknown> }[]> => {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 3000);
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+        try {
+          const res = await fetch(urlStr, {
+            headers: { ...hdrs(), Accept: 'text/event-stream' },
+            signal: ac.signal,
+          });
+          expect(res.status).toBe(200);
+          reader = res.body!.getReader();
+          const dec = new TextDecoder();
+          let wire = '';
+          while ((wire.match(/^data: /gm) ?? []).length < minCount) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            wire += dec.decode(value, { stream: true });
+          }
+          return wire
+            .split('\n')
+            .filter(line => line.startsWith('data: '))
+            .map(line => JSON.parse(line.slice(6)) as { type: string; data: Record<string, unknown> });
+        } finally {
+          clearTimeout(timer);
+          await reader?.cancel().catch(() => {});
+          ac.abort();
+        }
+      };
+
+      const runId = await createRun();
+      const relativeSample = 'read_only/advisory ./relative/path relative/path';
+      const rpcError = {
+        code: -32602,
+        message: rawMessage,
+        data: {
+          workspace: path,
+          url: remoteUrl,
+          relative: relativeSample,
+        },
+      };
+      const stubScript = `
+        const rl = require('node:readline').createInterface({ input: process.stdin });
+        rl.on('line', line => {
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocol_version: '0.2', runner: { id: 'stub' }, extensions: [] } }) + '\\n');
+          else if (msg.method === 'capabilities') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { features: { cancel: { control_message: false, grace_s: 5 } } } }) + '\\n');
+          else if (msg.method === 'run.start') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: ${JSON.stringify(rpcError)} }) + '\\n');
+        });
+        rl.on('close', () => process.exit(0));
+      `;
+      const stubPath = join(root, `stub-cn-adj-${Math.random().toString(36).slice(2)}.cjs`);
+      writeFileSync(stubPath, stubScript);
+
+      const origLaunch = runtime.host.launch.bind(runtime.host);
+      runtime.host.launch = req => origLaunch({ ...req, command: [process.execPath, stubPath] });
+
+      runtime.start(runId);
+      await waitTerminal(runId);
+
+      // Inject actual mapped candidate.error into activity table & global run.activity stream.
+      const storedRun = runtime.store.get(runId);
+      const mappedError = storedRun.candidate?.data.error;
+      expect(mappedError).toBeDefined();
+      runtime.store.transaction(() => {
+        for (const evType of ['error', 'run.finished'] as const) {
+          const data = evType === 'error'
+            ? (mappedError as Record<string, unknown>)
+            : { error: mappedError, outcome: 'failed' };
+          const ts = new Date().toISOString();
+          const runSeq = runtime.store.activity(storedRun, storedRun.segment, evType, data, ts);
+          runtime.store.emit('run.activity', { segment: storedRun.segment, run_seq: runSeq, event: { type: evType, data, ts } }, storedRun);
+        }
+      });
+
+      // 1) Non-admin run JSON
+      const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+      expect(runRes.status).toBe(200);
+      const runBody = await runRes.json() as {
+        state_reason: {
+          message: string;
+          detail: { rpc_message: string; data: { workspace: string; url: string; relative: string } };
+        };
+      };
+      expect(runBody.state_reason.message).toBe('无法打开[REDACTED_PATH]');
+      expect(runBody.state_reason.detail.rpc_message).toBe('无法打开[REDACTED_PATH]');
+      expect(runBody.state_reason.detail.data.workspace).toBe('[REDACTED_PATH]');
+      expect(runBody.state_reason.detail.data.url).toBe(remoteUrl);
+      expect(runBody.state_reason.detail.data.relative).toBe(relativeSample);
+      expect(JSON.stringify(runBody.state_reason)).not.toContain(path);
+
+      // 2) Global alert & run.activity (JSON and SSE)
+      const globalPath = `/v0/events?since=0&run_id=${runId}&types=alert,run.activity`;
+      const globalJsonRes = await fetch(`${baseUrl}${globalPath}`, { headers: hdrs() });
+      expect(globalJsonRes.status).toBe(200);
+      const globalJsonBody = await globalJsonRes.json() as { events: { type: string; data: Record<string, unknown> }[] };
+      const globalSseEvents = await readSse(`${baseUrl}${globalPath}`, globalJsonBody.events.length);
+
+      for (const streamEvents of [globalJsonBody.events, globalSseEvents]) {
+        const alertEv = streamEvents.find(e => e.type === 'alert' && e.data.kind === 'runner_validate_gap');
+        expect(alertEv).toBeDefined();
+        expect(alertEv?.data.message).toBe('无法打开[REDACTED_PATH]');
+        expect(alertEv?.data.detail).toMatchObject({
+          rpc_code: -32602,
+          rpc_message: '无法打开[REDACTED_PATH]',
+          data: { workspace: '[REDACTED_PATH]', url: remoteUrl, relative: relativeSample },
+        });
+        expect(JSON.stringify(alertEv)).not.toContain(path);
+
+        const activityErrEv = streamEvents.find(
+          e => e.type === 'run.activity' && (e.data.event as { type?: string } | undefined)?.type === 'error',
+        );
+        const activityFinEv = streamEvents.find(
+          e => e.type === 'run.activity' && (e.data.event as { type?: string } | undefined)?.type === 'run.finished',
+        );
+        expect(activityErrEv).toBeDefined();
+        expect(activityFinEv).toBeDefined();
+        for (const actEv of [activityErrEv, activityFinEv]) {
+          const actStr = JSON.stringify(actEv);
+          expect(actStr).not.toContain(path);
+          expect(actStr).toContain('无法打开[REDACTED_PATH]');
+          expect(actStr).toContain(remoteUrl);
+          expect(actStr).toContain(relativeSample);
+        }
+      }
+
+      // 3) Run-level activity (NDJSON and SSE)
+      const ndjsonRes = await fetch(`${baseUrl}/v0/runs/${runId}/events?since=0`, { headers: hdrs() });
+      expect(ndjsonRes.status).toBe(200);
+      const ndjsonEvents = (await ndjsonRes.text())
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map(line => JSON.parse(line) as { type: string; data: Record<string, unknown> });
+      const runSseEvents = await readSse(`${baseUrl}/v0/runs/${runId}/events?since=0&format=sse`, ndjsonEvents.length);
+
+      for (const runStream of [ndjsonEvents, runSseEvents]) {
+        const errEv = runStream.find(e => e.type === 'error');
+        const finEv = runStream.find(e => e.type === 'run.finished');
+        expect(errEv).toBeDefined();
+        expect(finEv).toBeDefined();
+        expect(errEv?.data.message).toBe('无法打开[REDACTED_PATH]');
+        expect((finEv?.data.error as { message?: string } | undefined)?.message).toBe('无法打开[REDACTED_PATH]');
+        for (const ev of [errEv, finEv]) {
+          const evStr = JSON.stringify(ev);
+          expect(evStr).not.toContain(path);
+          expect(evStr).toContain('无法打开[REDACTED_PATH]');
+          expect(evStr).toContain(remoteUrl);
+          expect(evStr).toContain(relativeSample);
+        }
+      }
+
+      // 4) Internal store records (candidate, alert, activity) retain original unsanitized values.
+      const internalErrAfter = runtime.store.get(runId).candidate?.data.error as {
+        message?: string;
+        detail?: { rpc_message?: string; data?: { workspace?: string } };
+      } | undefined;
+      expect(internalErrAfter?.message).toBe(rawMessage);
+      expect(internalErrAfter?.detail?.rpc_message).toBe(rawMessage);
+      expect(internalErrAfter?.detail?.data?.workspace).toBe(path);
+
+      const internalAlertAfter = runtime.store
+        .eventsSince(0, 1000)
+        .events.find(e => e.run_id === runId && e.type === 'alert' && e.data.kind === 'runner_validate_gap');
+      expect(internalAlertAfter?.data.message).toBe(rawMessage);
+      expect(internalAlertAfter?.data.detail).toMatchObject({
+        rpc_code: -32602,
+        rpc_message: rawMessage,
+        data: { workspace: path },
+      });
+
+      const internalActivities = runtime.store.runActivitySince(runId).events;
+      const internalErrAct = internalActivities.find(e => e.type === 'error');
+      const internalFinAct = internalActivities.find(e => e.type === 'run.finished');
+      expect(internalErrAct?.data.message).toBe(rawMessage);
+      expect((internalFinAct?.data.error as { message?: string } | undefined)?.message).toBe(rawMessage);
+    },
+  );
 
   it('rejects id=3 JSON-RPC response containing both result and error as protocol_violation (P34-04)', async () => {
     const runId = await createRun();
