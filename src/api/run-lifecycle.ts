@@ -152,6 +152,27 @@ export function configureRunLifecycle(params: {
     store.db.prepare('UPDATE api_runs SET payload=? WHERE id=?').run(JSON.stringify(meta), run.id);
     // Dependent validation reads the terminal SHA from this same transaction.
     store.put(run);
+    if (
+      run.state === 'failed' &&
+      (run.reason === 'model_unavailable' || (run.candidate?.data.outcome === 'failed' && run.candidate.data.error?.code === 'model_unavailable'))
+    ) {
+      const runnerCap = params.runners.find(rc => rc.id === meta.placement.runner);
+      const accountId = meta.placement.account ?? run.account;
+      const accountCap = runnerCap?.accounts.find(ac => ac.id === accountId);
+      const modelCap = accountCap?.models.find(mc => mc.id === run.model || mc.aliases.includes(run.model));
+      if (runnerCap && accountCap && modelCap && modelCap.availability !== 'unavailable') {
+        modelCap.availability = 'unavailable';
+        store.emit('capabilities.changed', {
+          changed: {
+            runner: runnerCap.id,
+            account: accountCap.id,
+            fields: ['models'],
+          },
+          model: modelCap.id,
+          availability: 'unavailable',
+        }, run, now);
+      }
+    }
     // Resolve implicit review dependencies in the same terminal transaction.
     const dependents=store.db.prepare('SELECT payload FROM api_runs WHERE project_id=?').all(run.projectId) as {payload:string}[];
     for(const row of dependents) {

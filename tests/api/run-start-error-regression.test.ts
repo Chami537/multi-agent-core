@@ -322,4 +322,87 @@ describe('Ingest regression: well-formed JSON-RPC error on run.start', () => {
     expect(gapAlerts).toHaveLength(1);
     expect(gapAlerts[0]!.data.detail).toMatchObject({ rpc_code: rpcError.code });
   });
+
+  it('marks model unavailable in capabilities catalog and emits capabilities.changed on MODEL_UNKNOWN (P34-02)', async () => {
+    const capBeforeRes = await fetch(`${baseUrl}/v0/capabilities`, { headers: hdrs() });
+    expect(capBeforeRes.status).toBe(200);
+    const etagBefore = capBeforeRes.headers.get('etag')!;
+    const capBefore = await capBeforeRes.json() as {
+      runners: { id: string; accounts: { id: string; models: { id: string; availability: string }[] }[] }[];
+    };
+    expect(capBefore.runners[0]!.accounts[0]!.models.find(m => m.id === 'fake-high')?.availability).toBe('verified');
+
+    const runId = await createRun();
+    const rpcError = {
+      code: -32005,
+      message: 'rejected',
+      data: { violations: [{ rule: 'MODEL_UNKNOWN', path: 'model.id', message: 'unknown model' }] },
+    };
+    const stubScript = `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocol_version: '0.2', runner: { id: 'stub' }, extensions: [] } }) + '\\n');
+        else if (msg.method === 'capabilities') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { features: { cancel: { control_message: false, grace_s: 5 } } } }) + '\\n');
+        else if (msg.method === 'run.start') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: ${JSON.stringify(rpcError)} }) + '\\n');
+      });
+      rl.on('close', () => process.exit(0));
+    `;
+    const stubPath = join(root, 'stub-model-unknown-cap.cjs');
+    writeFileSync(stubPath, stubScript);
+
+    const origLaunch = runtime.host.launch.bind(runtime.host);
+    runtime.host.launch = req => origLaunch({ ...req, command: [process.execPath, stubPath] });
+
+    runtime.start(runId);
+    await waitTerminal(runId);
+
+    const runRes = await fetch(`${baseUrl}/v0/runs/${runId}`, { headers: hdrs() });
+    const runBody = await runRes.json() as { state: string; state_reason: { code: string } };
+    expect(runBody.state).toBe('failed');
+    expect(runBody.state_reason.code).toBe('model_unavailable');
+
+    const capAfterRes = await fetch(`${baseUrl}/v0/capabilities`, { headers: { ...hdrs(), 'If-None-Match': etagBefore } });
+    expect(capAfterRes.status).toBe(200);
+    const etagAfter = capAfterRes.headers.get('etag')!;
+    expect(etagAfter).not.toBe(etagBefore);
+    const capAfter = await capAfterRes.json() as typeof capBefore;
+    expect(capAfter.runners[0]!.accounts[0]!.models.find(m => m.id === 'fake-high')?.availability).toBe('unavailable');
+
+    const evRes = await fetch(`${baseUrl}/v0/events?since=0&run_id=${runId}`, { headers: hdrs() });
+    const evBody = await evRes.json() as { events: { type: string; data: Record<string, unknown> }[] };
+    const capChanged = evBody.events.filter(e => e.type === 'capabilities.changed');
+    expect(capChanged).toHaveLength(1);
+    expect(capChanged[0]!.data).toMatchObject({
+      changed: { runner: 'fake', account: 'fake', fields: ['models'] },
+      model: 'fake-high',
+      availability: 'unavailable',
+    });
+    expect(evBody.events.some(e => e.type === 'alert' && e.data.kind === 'runner_validate_gap')).toBe(false);
+
+    // Subsequent submission targeting the unavailable model must be rejected at admission.
+    const nextRes = await fetch(`${baseUrl}/v0/tasks`, {
+      method: 'POST',
+      headers: hdrs('k-after-unavailable'),
+      body: JSON.stringify({
+        project_id: 'site',
+        title: 'After model unavailable',
+        goal: 'Should fail validation',
+        level: 'L2',
+        runs: [{
+          role: 'dev',
+          title: 'R2',
+          instructions: 'do work',
+          runner: 'fake',
+          model: 'fake-high',
+          task_class: 'complex',
+          reasoning_effort: 'low',
+          tier_rationale: 'regression test',
+        }],
+      }),
+    });
+    expect(nextRes.status).toBe(422);
+    const nextBody = await nextRes.json() as { error: { violations: { rule: string }[] } };
+    expect(nextBody.error.violations.some(v => v.rule === 'MODEL_UNAVAILABLE')).toBe(true);
+  });
 });
