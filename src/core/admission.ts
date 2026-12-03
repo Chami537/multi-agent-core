@@ -329,11 +329,13 @@ function decodeEscape(code: string, pos: number): { char: string; next: number }
 
 function tokenizeJs(code: string): JsToken[] {
   const tokens: JsToken[] = [];
+  type PendingFnState = { kind: 'decl' | 'expr'; stage: 'after_fn' | 'after_star' | 'after_name' } | null;
+  type PendingClassState = { kind: 'decl' | 'expr'; stage: 'after_class' | 'after_name' | 'after_extends' } | null;
   type ScopeFrame =
-    | { kind: 'template'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
-    | { kind: 'brace'; braceKind: BraceKind; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
-    | { kind: 'bracket'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null }
-    | { kind: 'paren'; parenKind: 'expr' | 'stmt_header' | 'fn_decl_params' | 'fn_expr_params'; ternaryCount: number; pendingFn: 'decl' | 'expr' | null; pendingClass: 'decl' | 'expr' | null };
+    | { kind: 'template'; ternaryCount: number; pendingFn: PendingFnState; pendingClass: PendingClassState }
+    | { kind: 'brace'; braceKind: BraceKind; ternaryCount: number; pendingFn: PendingFnState; pendingClass: PendingClassState }
+    | { kind: 'bracket'; ternaryCount: number; pendingFn: PendingFnState; pendingClass: PendingClassState }
+    | { kind: 'paren'; parenKind: 'expr' | 'stmt_header' | 'fn_decl_params' | 'fn_expr_params'; ternaryCount: number; pendingFn: PendingFnState; pendingClass: PendingClassState };
   const scopeStack: ScopeFrame[] = [
     { kind: 'brace', braceKind: 'block', ternaryCount: 0, pendingFn: null, pendingClass: null },
   ];
@@ -350,7 +352,40 @@ function tokenizeJs(code: string): JsToken[] {
   const isLineTerminator = (ch: string): boolean =>
     ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
 
+  const advancePendingStates = (type: JsToken['type'], value: string): void => {
+    const top = topFrame();
+    if (top.pendingFn !== null) {
+      if (top.pendingFn.stage === 'after_fn' && type === 'punct' && value === '*') {
+        top.pendingFn.stage = 'after_star';
+      } else if ((top.pendingFn.stage === 'after_fn' || top.pendingFn.stage === 'after_star') && type === 'ident') {
+        top.pendingFn.stage = 'after_name';
+      } else {
+        top.pendingFn = null;
+      }
+    }
+    if (top.pendingClass !== null) {
+      if (top.pendingClass.stage === 'after_class') {
+        if (type === 'ident' && value === 'extends') {
+          top.pendingClass.stage = 'after_extends';
+        } else if (type === 'ident') {
+          top.pendingClass.stage = 'after_name';
+        } else {
+          top.pendingClass = null;
+        }
+      } else if (top.pendingClass.stage === 'after_name') {
+        if (type === 'ident' && value === 'extends') {
+          top.pendingClass.stage = 'after_extends';
+        } else {
+          top.pendingClass = null;
+        }
+      } else if (type === 'punct' && (value === ';' || value === ',' || value === '=' || value === ':')) {
+        top.pendingClass = null;
+      }
+    }
+  };
+
   const pushToken = (type: JsToken['type'], value: string): void => {
+    advancePendingStates(type, value);
     const top = topFrame();
     tokens.push({
       type,
@@ -419,7 +454,7 @@ function tokenizeJs(code: string): JsToken[] {
 
   const isMemberNameAt = (idx: number): boolean => {
     const before = tokens[idx - 1];
-    return before?.type === 'punct' && (before.value === '.' || before.value === '?.');
+    return before?.type === 'punct' && (before.value === '.' || before.value === '?.' || before.value === '#');
   };
 
   const isExprPosition = (forBrace: boolean): boolean => {
@@ -446,6 +481,10 @@ function tokenizeJs(code: string): JsToken[] {
       if (p.value === ':') {
         const top = topFrame();
         return checkIdx === lastTernaryColonIdx || (top.kind === 'brace' && top.braceKind === 'object');
+      }
+      if (p.value === ',') {
+        const top = topFrame();
+        if (top.kind === 'brace' && top.braceKind === 'object') return false;
       }
       return true;
     }
@@ -534,7 +573,7 @@ function tokenizeJs(code: string): JsToken[] {
       if (prev?.type === 'punct' && prev.value === ')' && lastClosedParenFnKind !== null) {
         braceKind = lastClosedParenFnKind === 'expr' ? 'fn_expr' : 'block';
       } else if (top.pendingClass !== null) {
-        braceKind = top.pendingClass === 'expr' ? 'class_expr' : 'class_decl';
+        braceKind = top.pendingClass.kind === 'expr' ? 'class_expr' : 'class_decl';
       } else {
         braceKind = isExprPosition(true) ? 'object' : 'block';
       }
@@ -567,10 +606,13 @@ function tokenizeJs(code: string): JsToken[] {
       const prev = tokens[tokens.length - 1];
       let parenKind: 'expr' | 'stmt_header' | 'fn_decl_params' | 'fn_expr_params' = 'expr';
       if (top.pendingFn !== null) {
-        parenKind = top.pendingFn === 'expr' ? 'fn_expr_params' : 'fn_decl_params';
+        parenKind = top.pendingFn.kind === 'expr' ? 'fn_expr_params' : 'fn_decl_params';
         top.pendingFn = null;
       } else if (prev?.type === 'ident' && !isMemberNameAt(tokens.length - 1) && STMT_HEADER_KEYWORDS.has(prev.value)) {
         parenKind = 'stmt_header';
+      }
+      if (top.pendingClass !== null && top.pendingClass.stage !== 'after_extends') {
+        top.pendingClass = null;
       }
       scopeStack.push({ kind: 'paren', parenKind, ternaryCount: 0, pendingFn: null, pendingClass: null });
       pushToken('punct', '(');
@@ -593,6 +635,11 @@ function tokenizeJs(code: string): JsToken[] {
       continue;
     }
     if (ch === '[') {
+      const top = topFrame();
+      top.pendingFn = null;
+      if (top.pendingClass !== null && top.pendingClass.stage !== 'after_extends') {
+        top.pendingClass = null;
+      }
       scopeStack.push({ kind: 'bracket', ternaryCount: 0, pendingFn: null, pendingClass: null });
       pushToken('punct', '[');
       i++;
@@ -633,16 +680,21 @@ function tokenizeJs(code: string): JsToken[] {
       while (i < n && isIdentPart(code[i]!)) i++;
       const word = code.slice(start, i);
       const prev = tokens[tokens.length - 1];
-      const isMember = prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.');
+      const isMember = prev?.type === 'punct' && (prev.value === '.' || prev.value === '?.' || prev.value === '#');
       const top = topFrame();
-      if (!isMember) {
+      const inMemberContainer = top.kind === 'brace'
+        && (top.braceKind === 'object' || top.braceKind === 'class_decl' || top.braceKind === 'class_expr');
+      const expr = !isMember && (word === 'function' || word === 'class') ? isExprPosition(false) : false;
+      pushToken('ident', word);
+      // Object literals and class bodies cannot directly host FunctionDeclaration/ClassDeclaration statements;
+      // a non-expression `class`/`function` there is a member name, not a header keyword.
+      if (!isMember && (expr || !inMemberContainer)) {
         if (word === 'function') {
-          top.pendingFn = isExprPosition(false) ? 'expr' : 'decl';
+          top.pendingFn = { kind: expr ? 'expr' : 'decl', stage: 'after_fn' };
         } else if (word === 'class') {
-          top.pendingClass = isExprPosition(false) ? 'expr' : 'decl';
+          top.pendingClass = { kind: expr ? 'expr' : 'decl', stage: 'after_class' };
         }
       }
-      pushToken('ident', word);
       continue;
     }
     if (ch === '?' && code[i + 1] === '.' && !(i + 2 < n && /[0-9]/.test(code[i + 2]!))) {
