@@ -4,7 +4,7 @@ const SENSITIVE_KEY_RE =
   /^(?:.*[_-])?(?:token|secret|password|passwd|passphrase|api_?key|authorization|cookie|cookies|credential|credentials|private_?key|session_?key|email)$/i;
 
 const URL_OR_UNIX_ABS_PATH_RE =
-  /\b(?:https?|wss?):\/\/[^\s"'`,;)}\]>]+|\bfile:\/\/[^\s"'`,;)}\]>]+|(?<![\p{L}\p{N}_.-])~\/[^\s"'`,;)}\]>]+|(?<![\p{L}\p{N}_.-/~])\/[^/\s"'`,;)}\]>][^\s"'`,;)}\]>]*/giu;
+  /\b(?:https?|wss?):\/\/[^\s"'`,;)}\]>]+|\bfile:\/\/[^\s"'`,;)}\]>]+|(?<![A-Za-z0-9_.-])~\/[^\s"'`,;)}\]>]+|(?<![A-Za-z0-9_.\/~-])\/[^/\s"'`,;)}\]>][^\s"'`,;)}\]>]*/gi;
 
 const WINDOWS_ABS_PATH_RE = /\b[A-Za-z]:[\\/][^\s"'`,;)}\]>]*/g;
 
