@@ -166,7 +166,7 @@ export class Runtime {
     return run;
   }
   private snapshot(): Snapshot {
-    const globalLimit = this.options.globalLimit ?? this.serverGlobalLimit ?? 1;
+    const globalLimit = this.serverGlobalLimit ?? this.options.globalLimit ?? 1;
     const accounts: Snapshot['accounts'] & Record<string, { limit: number; healthy: boolean; frozenUntil: number | null }> = {};
     const runs = this.store.list().sort((a,b)=>(b.priority??50)-(a.priority??50)).map(run => {
       const facts = run.segment ? this.host.facts(run.runDir, run.segment) : null;

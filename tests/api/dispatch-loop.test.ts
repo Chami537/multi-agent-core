@@ -398,4 +398,108 @@ printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"
     await api.stopDispatchLoop();
     expect(runtime.dispatchLoopActive).toBe(false);
   });
+
+  it('honors explicit API globalLimit over Runtime globalLimit in built-in dispatch loop (P32-R01)', async () => {
+    const localRoot = mkdtempSync(join(tmpdir(), 'mac-p32-r01-'));
+    const localRepo = join(localRoot, 'repo');
+    mkdirSync(localRepo, { recursive: true });
+    git(localRepo, 'init', '-q', '-b', 'main');
+    git(localRepo, 'config', 'user.email', 'test@example.invalid');
+    git(localRepo, 'config', 'user.name', 'Test');
+    writeFileSync(join(localRepo, 'README.md'), 'probe\n');
+    git(localRepo, 'add', '.');
+    git(localRepo, 'commit', '-q', '-m', 'base');
+
+    const localCaps = defaultFakeCapabilities();
+    localCaps[0]!.accounts[0]!.concurrency.limit = 4;
+
+    const rt = new Runtime({
+      root: join(localRoot, 'rt'),
+      globalLimit: 4,
+      runners: localCaps,
+      preserve: gitPreserver,
+      timing: { exitMs: 250, graceMs: 80, killMs: 80 },
+    });
+
+    const localApi = createApiServer({
+      runtime: rt,
+      runners: localCaps,
+      globalLimit: 1,
+      autoDispatch: true,
+      dispatchPollMs: 15,
+      modelPolicy: testPolicy(),
+      tokens: [{ token: 'probe', token_id: 'probe', principal: 'probe', scopes: ['read', 'submit', 'control'], projects: ['p'] }],
+      projects: [{
+        id: 'p',
+        name: 'P',
+        default_branch: 'main',
+        workspace_path: localRepo,
+        max_level: 'L3',
+        forbidden: [],
+        limits: { concurrency: 4 },
+        defaults: { timeouts: { total_s: 60, idle_s: 30 }, reclaim_after_s: 3600 },
+      }],
+    });
+
+    try {
+      const { url: localUrl } = await localApi.listen(0, '127.0.0.1');
+      let seq = 0;
+      const localHdrs = () => ({
+        Authorization: 'Bearer probe',
+        'Supervisor-Protocol': '0.3',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': `p32-r01-${++seq}`,
+      });
+      const res = await fetch(`${localUrl}/v0/tasks`, {
+        method: 'POST',
+        headers: localHdrs(),
+        body: JSON.stringify({
+          project_id: 'p',
+          title: 'Global limit precedence',
+          goal: 'API globalLimit=1 must cap Runtime globalLimit=4',
+          level: 'L2',
+          runs: [1, 2, 3].map(i => ({
+            role: 'dev',
+            title: `r${i}`,
+            runner: 'fake',
+            model: '@high',
+            reasoning_effort: 'medium',
+            task_class: 'standard',
+            tier_rationale: 'probe',
+            instructions: prompt({ schema: 'mac.fake-scenario/0.2', steps: [{ op: 'sleep', ms: 250 }, { op: 'complete' }] }),
+          })),
+        }),
+      });
+      expect(res.status).toBe(201);
+      const created = (await res.json()) as { runs: { id: string }[] };
+      const runIds = created.runs.map(r => r.id);
+
+      let maxCapRunning = 0;
+      let maxStoreRunning = 0;
+      let observedCapLimit: number | null = null;
+      await until(async () => {
+        const cap = await (await fetch(`${localUrl}/v0/capabilities`, { headers: localHdrs() })).json() as {
+          scheduler: { global: { limit: number; running: number } };
+        };
+        observedCapLimit = cap.scheduler.global.limit;
+        if (cap.scheduler.global.running > maxCapRunning) maxCapRunning = cap.scheduler.global.running;
+        const storeRunning = runIds.filter(id => rt.store.get(id).reservation).length;
+        if (storeRunning > maxStoreRunning) maxStoreRunning = storeRunning;
+        return runIds.every(id => rt.store.get(id).state === 'done');
+      }, 10_000);
+
+      expect(observedCapLimit).toBe(1);
+      expect(maxCapRunning).toBeLessThanOrEqual(1);
+      expect(maxStoreRunning).toBeLessThanOrEqual(1);
+    } finally {
+      for (const r of rt.store.list()) {
+        if (r.segment && !['done', 'failed', 'cancelled', 'interrupted'].includes(r.state)) {
+          rt.host.signal(r.runDir, r.segment, 'SIGKILL');
+        }
+      }
+      await localApi.close();
+      rt.close();
+      rmSync(localRoot, { recursive: true, force: true });
+    }
+  });
 });
