@@ -9,7 +9,7 @@ import { loadModelPolicy, type ModelPolicyInput } from '../core/model-policy.js'
 import { type ModelPolicyRecord, type PolicyDecision } from '../core/model-policy-admission.js';
 import { validateSelection, decisionJournal } from './model-policy.js';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
 import { InvalidState, move } from '../core/lifecycle.js';
@@ -19,7 +19,7 @@ import { aggregateUsage } from '../core/usage.js';
 import { stateEvent } from '../store/ingest.js';
 import { TokenRegistry, type AuthPrincipal } from './auth.js';
 import { buildCapabilitiesPayload } from './capabilities.js';
-import { handleEventsEndpoint } from './events.js';
+import { handleEventsEndpoint, handleRunEventsEndpoint } from './events.js';
 import {
   computeRequestFingerprint,
   DEFAULT_IDEMPOTENCY_WINDOW_MS,
@@ -479,9 +479,6 @@ export function createApiServer(config: ServerConfig): ApiServer {
       }
       if (method === 'GET' && /^\/v0\/runs\/[^/]+\/artifacts(\/[^/]+)?$/.test(path)) {
         return { op: 'GET /v0/runs/{run_id}/artifacts', availableIn: 'Phase 4', scope: 'read' };
-      }
-      if (method === 'GET' && /^\/v0\/runs\/[^/]+\/events$/.test(path)) {
-        return { op: 'GET /v0/runs/{run_id}/events', availableIn: 'Phase 4', scope: 'read' };
       }
       if (method === 'GET' && /^\/v0\/runs\/[^/]+\/raw$/.test(path)) {
         return { op: 'GET /v0/runs/{run_id}/raw', availableIn: 'Phase 4', scope: 'admin' };
@@ -1693,6 +1690,38 @@ export function createApiServer(config: ServerConfig): ApiServer {
         return;
       }
       sendJson(res, 200, result, { ...respHeaders, 'Event-Seq': String(seq) });
+      return;
+    }
+
+    // O-24: GET /v0/runs/:id/events
+    const runEventsMatch = /^\/v0\/runs\/([^/]+)\/events$/.exec(path);
+    if (method === 'GET' && runEventsMatch) {
+      if (!requireScope('read')) return;
+      const runId = runEventsMatch[1]!;
+      const exists = store.transaction(() => {
+        const meta = getRunMeta(runId);
+        if (!meta || !tokens.allowsProject(principal, meta.project_id)) return false;
+        const row = store.db.prepare('SELECT payload FROM runs WHERE id=?').get(runId) as { payload: string } | undefined;
+        if (!row) return false;
+        const run = JSON.parse(row.payload) as Run;
+        return existsSync(run.runDir);
+      });
+      if (!exists) {
+        sendError(res, { status: 404, code: 'not_found', message: 'Run not found', requestId, headers: respHeaders });
+        return;
+      }
+      handleRunEventsEndpoint({
+        req,
+        res,
+        url,
+        runId,
+        store,
+        effectiveVersion: ver.effective,
+        requestId,
+        extraHeaders: respHeaders,
+        ...(config.keepaliveMs !== undefined ? { keepaliveMs: config.keepaliveMs } : {}),
+        ...(config.ssePollMs !== undefined ? { pollMs: config.ssePollMs } : {}),
+      });
       return;
     }
 

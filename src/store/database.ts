@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { Run } from '../core/types.js';
 
 export interface GlobalEvent { seq: number; type: string; ts: string; project_id: string | null; task_id: string | null; run_id: string | null; data: Record<string, unknown> }
+export interface RunActivityEvent { run_seq: number; segment: number; ts: string; type: string; data: Record<string, unknown> }
 export interface EventTarget { projectId: string | null; taskId?: string | null; id?: string | null }
 export class Store {
   readonly db: DatabaseSync;
@@ -78,6 +79,24 @@ export class Store {
       const reset = since + 1 < complete;
       const rows = reset ? [] : this.db.prepare('SELECT payload FROM events WHERE seq>? ORDER BY seq LIMIT ?').all(since, limit);
       return { reset, complete_from_seq: complete, event_seq: high, events: rows.map(r => JSON.parse(r.payload as string) as GlobalEvent) };
+    });
+  }
+  runActivityMaxSeq(runId: string): { max_seq: number; event_seq: number } {
+    return this.transaction(() => {
+      const high = this.meta().high;
+      const row = this.db.prepare('SELECT COALESCE(MAX(run_seq),0) AS max_seq FROM activity WHERE run_id=?').get(runId)!;
+      return { max_seq: Number(row.max_seq), event_seq: high };
+    });
+  }
+  runActivitySince(runId: string, since = 0, limit?: number): { events: RunActivityEvent[]; event_seq: number } {
+    if (!Number.isSafeInteger(since) || since < 0) throw new Error('invalid_event_cursor');
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)) throw new Error('invalid_event_cursor');
+    return this.transaction(() => {
+      const high = this.meta().high;
+      const rows = limit !== undefined
+        ? this.db.prepare('SELECT payload FROM activity WHERE run_id=? AND run_seq>? ORDER BY run_seq ASC LIMIT ?').all(runId, since, limit)
+        : this.db.prepare('SELECT payload FROM activity WHERE run_id=? AND run_seq>? ORDER BY run_seq ASC').all(runId, since);
+      return { event_seq: high, events: rows.map(r => JSON.parse(r.payload as string) as RunActivityEvent) };
     });
   }
   prune(before: number, now: number, retentionMs = 14 * 86_400_000): void {
